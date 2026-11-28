@@ -8,9 +8,13 @@
  * than a growing backlog. Each running browser's status and last frame are also republished every
  * minute and on every reconnect, because the API keeps them only briefly and forgets them when it
  * restarts, and a still page sends no new frame for a watcher who arrives later.
+ *
+ * Start and stop run on their own, since a start can take a minute. Everything else the user does
+ * from the pane (navigation, input, taking and handing back control) runs in order per task, so a
+ * click lands after the move before it.
  */
-import type { BrowserEvent, BrowserHostCommand } from '@devflow/api-contract/lib/browser'
-import { Clock, Data, Duration, Effect, Exit, Stream } from 'effect'
+import type { BrowserCommand, BrowserEvent, BrowserHostCommand } from '@devflow/api-contract/lib/browser'
+import { Clock, Data, Duration, Effect, Exit, Queue, Stream } from 'effect'
 
 import { BrowserService } from '@/effects/services/browser/browser.service'
 import type { ORPCClient } from '@/orpc/client'
@@ -46,6 +50,10 @@ const PUBLISH_BATCH = 64
 /** Statuses waiting while the API is unreachable; the minute refresh replaces any dropped. */
 const MAX_PENDING = 512
 const FINAL_FLUSH_TIMEOUT = Duration.seconds(2)
+/** A pane command that takes longer than this is abandoned, so the task's later ones still run. */
+const PANE_COMMAND_TIMEOUT = Duration.seconds(10)
+
+type PaneCommand = Exclude<BrowserCommand, { readonly type: 'start' | 'stop' }>
 
 export const makeOrpcBrowserRelayTransport = (orpc: ORPCClient): BrowserRelayTransport => ({
 	// The relay retries on its own schedule, so the client's retry plugin stays out of it.
@@ -121,13 +129,11 @@ export const runBrowserRelayClient = (options: BrowserRelayClientOptions) =>
 			),
 		)
 
-		const handle = (message: BrowserHostCommand) => {
-			const { taskId, command } = message
-			const action = command.type === 'start' ? browser.start(taskId) : browser.stop(taskId)
+		const runLifecycle = (taskId: string, command: { readonly type: 'start' | 'stop' }) =>
 			// A failed start already reads as a stopped status with its reason; the log is for us.
-			return Effect.logInfo('Task browser command received').pipe(
+			Effect.logInfo('Task browser command received').pipe(
 				Effect.annotateLogs({ taskId, command: command.type }),
-				Effect.andThen(action),
+				Effect.andThen(command.type === 'start' ? browser.start(taskId) : browser.stop(taskId)),
 				Effect.catchCause((cause) =>
 					Effect.logWarning('Task browser command failed').pipe(
 						Effect.annotateLogs({ taskId, command: command.type, cause }),
@@ -135,6 +141,58 @@ export const runBrowserRelayClient = (options: BrowserRelayClientOptions) =>
 				),
 				// A start can take a minute (the first one downloads Chromium); later commands do not wait.
 				Effect.forkIn(scope),
+				Effect.asVoid,
+			)
+
+		const runPaneCommand = (taskId: string, command: PaneCommand) => {
+			const action = (() => {
+				switch (command.type) {
+					case 'take-control':
+						return browser.takeControl(taskId).pipe(Effect.as('done'))
+					case 'release-control':
+						return browser.releaseControl(taskId).pipe(Effect.as('done'))
+					default:
+						return browser.userAction(taskId, command)
+				}
+			})()
+			return action.pipe(
+				Effect.timeout(PANE_COMMAND_TIMEOUT),
+				Effect.tap((outcome) =>
+					outcome === 'done' || command.type === 'input'
+						? Effect.void
+						: Effect.logDebug('Task browser command not carried out').pipe(
+								Effect.annotateLogs({ taskId, command: command.type, outcome }),
+							),
+				),
+				Effect.catchCause((cause) =>
+					Effect.logWarning('Task browser command failed').pipe(
+						Effect.annotateLogs({ taskId, command: command.type, cause }),
+					),
+				),
+			)
+		}
+
+		// One queue per task, worked in order.
+		const paneQueues = new Map<string, Queue.Queue<PaneCommand>>()
+		const paneQueue = (taskId: string) =>
+			Effect.gen(function* () {
+				const existing = paneQueues.get(taskId)
+				if (existing !== undefined) return existing
+				const queue = yield* Queue.unbounded<PaneCommand>()
+				paneQueues.set(taskId, queue)
+				yield* Queue.take(queue).pipe(
+					Effect.flatMap((command) => runPaneCommand(taskId, command)),
+					Effect.forever,
+					Effect.forkIn(scope),
+				)
+				return queue
+			})
+
+		const handle = (message: BrowserHostCommand) => {
+			const { taskId, command } = message
+			if (command.type === 'start' || command.type === 'stop') return runLifecycle(taskId, command)
+			return paneQueue(taskId).pipe(
+				Effect.flatMap((queue) => Queue.offer(queue, command)),
 				Effect.asVoid,
 			)
 		}

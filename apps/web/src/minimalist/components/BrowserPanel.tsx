@@ -1,14 +1,19 @@
-import { Globe, Square } from 'lucide-react'
+import type { BrowserCommand } from '@devflow/api-contract/lib/browser'
+import { ArrowLeft, ArrowRight, Globe, RotateCw, Square } from 'lucide-react'
 import { useRef, useState } from 'react'
 
-import { type BrowserFrame, type BrowserStatus, useTaskBrowser, useTaskBrowserFrames } from '@/minimalist/lib/browser'
+import { agentName, type BrowserStatus, browserDriver, useTaskBrowser } from '@/minimalist/lib/browser'
+
+import { BrowserViewport } from './BrowserViewport'
 
 /**
  * The task's browser in the center of the task page: the daemon's Chromium as a live screencast.
- * The agent and the user share it; here the user can start and stop it.
+ * The agent and the user share it. Here the user starts and stops it, and browses in it while no
+ * agent is using it.
  */
 export function BrowserPanel({ taskId }: { taskId: string }) {
 	const { status, connected, unavailable, send } = useTaskBrowser(taskId)
+	const driver = browserDriver(status)
 	const [request, setRequest] = useState<{ readonly pending: boolean; readonly undelivered: boolean }>({
 		pending: false,
 		undelivered: false,
@@ -23,15 +28,50 @@ export function BrowserPanel({ taskId }: { taskId: string }) {
 			setRequest({ pending: false, undelivered: false })
 		}
 	}
+	/** Toolbar actions; the API client tells the user if one fails to go out. */
+	const browse = (next: BrowserCommand) => void send(next).catch(() => undefined)
 	const state = status?.state
 	const live = state === 'running' || state === 'starting'
+	// While an agent drives, the daemon ignores the user's navigation, so the toolbar says so.
+	const canBrowse = state === 'running' && driver.kind !== 'agent'
 	return (
 		<section className="browser-pane" aria-label="Task browser">
 			<div className="browser-toolbar">
-				<div className="browser-url mono" title={status?.url}>
-					<Globe className="i sm" strokeWidth={1.6} />
-					<span className="t">{state === 'running' ? status?.url || 'about:blank' : ''}</span>
-				</div>
+				<button
+					type="button"
+					className="iconbtn"
+					aria-label="Back"
+					title="Back"
+					disabled={!canBrowse}
+					onClick={() => browse({ type: 'back' })}
+				>
+					<ArrowLeft className="i sm" strokeWidth={1.6} />
+				</button>
+				<button
+					type="button"
+					className="iconbtn"
+					aria-label="Forward"
+					title="Forward"
+					disabled={!canBrowse}
+					onClick={() => browse({ type: 'forward' })}
+				>
+					<ArrowRight className="i sm" strokeWidth={1.6} />
+				</button>
+				<button
+					type="button"
+					className="iconbtn"
+					aria-label="Reload"
+					title="Reload"
+					disabled={!canBrowse}
+					onClick={() => browse({ type: 'reload' })}
+				>
+					<RotateCw className="i sm" strokeWidth={1.6} />
+				</button>
+				<UrlBar
+					url={state === 'running' ? status?.url || 'about:blank' : ''}
+					disabled={!canBrowse}
+					onNavigate={(url) => browse({ type: 'navigate', url })}
+				/>
 				<span className="browser-status" role="status">
 					{statusLabel(status, connected, unavailable)}
 				</span>
@@ -49,7 +89,7 @@ export function BrowserPanel({ taskId }: { taskId: string }) {
 				) : null}
 			</div>
 			{state === 'running' ? (
-				<BrowserViewport taskId={taskId} title={status?.title} />
+				<BrowserViewport taskId={taskId} title={status?.title} driver={driver} send={send} />
 			) : (
 				<div className="browser-empty">
 					<BrowserIdle
@@ -69,7 +109,12 @@ function statusLabel(status: BrowserStatus | null, connected: boolean, unavailab
 	if (unavailable) return 'Unavailable'
 	if (status === null) return 'Connecting…'
 	if (!connected) return 'Reconnecting…'
-	if (status.state === 'running') return 'Running'
+	if (status.state === 'running') {
+		const driver = browserDriver(status)
+		if (driver.kind === 'agent') return `${agentName(driver.agent)} is driving`
+		if (driver.kind === 'user') return "You're in control"
+		return 'Running'
+	}
 	if (status.state === 'starting') return 'Starting…'
 	return 'Off'
 }
@@ -130,53 +175,46 @@ function BrowserIdle({
 	)
 }
 
-/** The live frames, drawn as they arrive; a frame that decodes after a newer one is skipped. */
-function BrowserViewport({ taskId, title }: { taskId: string; title?: string }) {
-	const canvas = useRef<HTMLCanvasElement>(null)
-	const drawn = useRef(0)
-	const [size, setSize] = useState<{ width: number; height: number } | null>(null)
-	useTaskBrowserFrames(taskId, (frame) => {
-		const token = ++drawn.current
-		void decodeFrame(frame).then((bitmap) => {
-			const target = canvas.current
-			if (bitmap === null) return
-			if (token !== drawn.current || target === null) {
-				bitmap.close?.()
-				return
-			}
-			if (target.width !== frame.width) target.width = frame.width
-			if (target.height !== frame.height) target.height = frame.height
-			target.getContext('2d')?.drawImage(bitmap, 0, 0, frame.width, frame.height)
-			bitmap.close?.()
-			setSize((current) =>
-				current?.width === frame.width && current.height === frame.height
-					? current
-					: { width: frame.width, height: frame.height },
-			)
-		})
-	})
+/**
+ * The address bar: the page's URL, editable while the user may browse. Enter opens what was typed
+ * (a bare `localhost:5173` gets `http://`); Escape or leaving the field puts the URL back.
+ */
+function UrlBar({ url, disabled, onNavigate }: { url: string; disabled: boolean; onNavigate: (url: string) => void }) {
+	const [draft, setDraft] = useState<string | null>(null)
+	const input = useRef<HTMLInputElement>(null)
 	return (
-		<>
-			<div className="browser-viewport">
-				<canvas
-					ref={canvas}
-					className="browser-canvas"
-					role="img"
-					aria-label={title ? `Live view of ${title}` : 'Live view of the task browser'}
-				/>
-			</div>
-			<div className="browser-foot mono">{size ? <span>{`${size.width}×${size.height}`}</span> : null}</div>
-		</>
+		<form
+			className="browser-url mono"
+			title={url}
+			onSubmit={(event) => {
+				event.preventDefault()
+				const target = (draft ?? url).trim()
+				setDraft(null)
+				input.current?.blur()
+				if (target) onNavigate(target)
+			}}
+		>
+			<Globe className="i sm" strokeWidth={1.6} />
+			<input
+				ref={input}
+				className="t"
+				aria-label="Address"
+				spellCheck={false}
+				autoComplete="off"
+				disabled={disabled}
+				value={draft ?? url}
+				onFocus={(event) => {
+					setDraft(url)
+					event.currentTarget.select()
+				}}
+				onChange={(event) => setDraft(event.currentTarget.value)}
+				onBlur={() => setDraft(null)}
+				onKeyDown={(event) => {
+					if (event.key !== 'Escape') return
+					setDraft(null)
+					event.currentTarget.blur()
+				}}
+			/>
+		</form>
 	)
-}
-
-async function decodeFrame(frame: BrowserFrame): Promise<ImageBitmap | null> {
-	try {
-		const binary = atob(frame.jpegBase64)
-		const bytes = new Uint8Array(binary.length)
-		for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index)
-		return await createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }))
-	} catch {
-		return null
-	}
 }

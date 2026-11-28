@@ -1,6 +1,6 @@
-import type { BrowserEvent, BrowserHostCommand } from '@devflow/api-contract/lib/browser'
+import type { BrowserCommand, BrowserEvent, BrowserHostCommand } from '@devflow/api-contract/lib/browser'
 import { describe, expect, it } from '@effect/vitest'
-import { Effect, Fiber, Layer, PubSub, Stream } from 'effect'
+import { type Duration, Effect, Fiber, Layer, PubSub, Stream } from 'effect'
 
 import { type BrowserRelayTransport, runBrowserRelayClient } from '@/browser/relay-client'
 import { BrowserService, type TaskBrowserStatus } from '@/effects/services/browser/browser.service'
@@ -97,6 +97,8 @@ const makeFakeBrowser = Effect.gen(function* () {
 	const events = yield* PubSub.unbounded<BrowserEvent>()
 	const calls: string[] = []
 	const running: TaskBrowserStatus[] = []
+	/** Makes each input batch take this long, to show later commands wait their turn. */
+	let userActionDelay: Duration.Input | undefined
 	const service = BrowserService.of({
 		start: (taskId) =>
 			Effect.sync(() => {
@@ -106,6 +108,16 @@ const makeFakeBrowser = Effect.gen(function* () {
 		stop: (taskId) => Effect.sync(() => void calls.push(`stop ${taskId}`)),
 		status: () => Effect.succeed({ state: 'stopped' as const }),
 		page: () => Effect.die('unused'),
+		withAgentLease: () => Effect.die('unused'),
+		turnEnded: () => Effect.void,
+		takeControl: (taskId) => Effect.sync(() => void calls.push(`take-control ${taskId}`)),
+		releaseControl: (taskId) => Effect.sync(() => void calls.push(`release-control ${taskId}`)),
+		userAction: (taskId, action) =>
+			Effect.gen(function* () {
+				if (action.type === 'input' && userActionDelay !== undefined) yield* Effect.sleep(userActionDelay)
+				calls.push(`${action.type} ${taskId}`)
+				return 'done' as const
+			}),
 		stopAll: Effect.void,
 		list: Effect.sync(() => [...running]),
 		events: Stream.fromPubSub(events),
@@ -115,6 +127,9 @@ const makeFakeBrowser = Effect.gen(function* () {
 		calls,
 		running,
 		emit: (event: BrowserEvent) => PubSub.publishUnsafe(events, event),
+		slowInput: (delay: Duration.Input) => {
+			userActionDelay = delay
+		},
 	}
 })
 
@@ -155,6 +170,39 @@ describe('browser relay client', () => {
 
 			yield* Fiber.interrupt(client)
 			expect(feed.returned).toBe(true)
+		}).pipe(Effect.scoped),
+	)
+
+	it.live("runs each task's pane commands in order, while start and stop run on their own", () =>
+		Effect.gen(function* () {
+			const browser = yield* makeFakeBrowser
+			browser.slowInput('30 millis')
+			const api = makeFakeTransport()
+			const feed = api.queueStream()
+			yield* runBrowserRelayClient({ ...FAST, transport: api.transport, enabled: Effect.succeed(true) }).pipe(
+				Effect.provide(browser.layer),
+				Effect.forkScoped,
+			)
+
+			const input: BrowserCommand = { type: 'input', events: [{ type: 'text', text: 'hi' }] }
+			feed.push({ taskId: TASK_ID, command: { type: 'take-control' } })
+			feed.push({ taskId: TASK_ID, command: input })
+			feed.push({ taskId: TASK_ID, command: { type: 'navigate', url: 'http://localhost:5173/' } })
+			feed.push({ taskId: TASK_ID, command: { type: 'release-control' } })
+			// Another task's commands, and lifecycle commands, do not wait behind the slow input.
+			feed.push({ taskId: OTHER_TASK_ID, command: { type: 'reload' } })
+			feed.push({ taskId: TASK_ID, command: { type: 'stop' } })
+			yield* waitUntil(() => browser.calls.length === 6, 'every command')
+			expect(browser.calls.filter((call) => call.endsWith(TASK_ID) && !call.startsWith('stop'))).toEqual([
+				`take-control ${TASK_ID}`,
+				`input ${TASK_ID}`,
+				`navigate ${TASK_ID}`,
+				`release-control ${TASK_ID}`,
+			])
+			expect(browser.calls.indexOf(`reload ${OTHER_TASK_ID}`)).toBeLessThan(
+				browser.calls.indexOf(`input ${TASK_ID}`),
+			)
+			expect(browser.calls.indexOf(`stop ${TASK_ID}`)).toBeLessThan(browser.calls.indexOf(`input ${TASK_ID}`))
 		}).pipe(Effect.scoped),
 	)
 

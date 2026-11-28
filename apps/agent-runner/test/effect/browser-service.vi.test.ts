@@ -79,7 +79,7 @@ describe('BrowserService', () => {
 				expect(yield* service.status(TASK_ID)).toEqual({ state: 'stopped' })
 
 				const status = yield* service.start(TASK_ID)
-				expect(status).toEqual({ state: 'running', url: 'about:blank', title: '' })
+				expect(status).toEqual({ state: 'running', url: 'about:blank', title: '', driver: { kind: 'idle' } })
 				expect(fake.installs()).toBe(1)
 				expect(fake.launches).toHaveLength(1)
 				expect(fake.launches[0]?.profileDir).toBe(join(home, 'browser', TASK_ID, 'profile'))
@@ -109,7 +109,12 @@ describe('BrowserService', () => {
 				const [first, second] = yield* Effect.all([service.start(TASK_ID), service.start(TASK_ID)], {
 					concurrency: 'unbounded',
 				})
-				expect(first).toEqual({ state: 'running', url: 'http://localhost:5173/', title: 'Vite App' })
+				expect(first).toEqual({
+					state: 'running',
+					url: 'http://localhost:5173/',
+					title: 'Vite App',
+					driver: { kind: 'idle' },
+				})
 				expect(second).toEqual(first)
 				expect(fake.launches).toHaveLength(1)
 			}).pipe(Effect.scoped),
@@ -349,7 +354,7 @@ describe('BrowserService events', () => {
 				yield* settle
 				expect(statuses(events)).toEqual([
 					{ state: 'starting' },
-					{ state: 'running', url: 'about:blank', title: '' },
+					{ state: 'running', url: 'about:blank', title: '', driver: { kind: 'idle' } },
 					{ state: 'stopped' },
 				])
 				expect(events.every((event) => event.taskId === TASK_ID)).toBe(true)
@@ -394,6 +399,7 @@ describe('BrowserService events', () => {
 					state: 'running',
 					url: 'http://localhost:5173/signup',
 					title: 'Sign up',
+					driver: { kind: 'idle' },
 				})
 			}).pipe(Effect.scoped),
 		),
@@ -475,7 +481,10 @@ describe('BrowserService events', () => {
 				yield* service.start(OTHER_TASK_ID)
 				yield* service.stop(OTHER_TASK_ID)
 				expect(yield* service.list).toEqual([
-					{ taskId: TASK_ID, status: { state: 'running', url: 'about:blank', title: '' } },
+					{
+						taskId: TASK_ID,
+						status: { state: 'running', url: 'about:blank', title: '', driver: { kind: 'idle' } },
+					},
 				])
 			}).pipe(Effect.scoped),
 		),

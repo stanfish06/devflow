@@ -3,6 +3,10 @@
  * wire format: an SDK MCP tool for Claude (`mcp__browser__<name>`), a dynamic tool for Codex.
  * Results are plain text plus an optional image, and a failure is a result with `isError`, never a
  * failed Effect, so each adapter reports it to the model the same way.
+ *
+ * Tools that act on or read the page run under the agent's driver lease (BrowserService), so the
+ * user's pane shows the agent at work, and they wait while the user has taken control. The
+ * lifecycle tools (start, stop, status) never wait.
  */
 import { Effect } from 'effect'
 import * as z from 'zod'
@@ -11,6 +15,9 @@ import { BrowserPageError, describeCause } from '@/effects/services/browser/brow
 import type { BrowserService, BrowserStatus } from '@/effects/services/browser/browser.service'
 
 import { formatSnapshot } from './snapshot'
+import { normalizeBrowserUrl } from './url'
+
+export { normalizeBrowserUrl } from './url'
 
 export interface BrowserToolContext {
 	readonly taskId: string
@@ -84,38 +91,25 @@ function describeStatus(status: BrowserStatus): string {
 			return 'The task browser is stopped. Call browser_start to start it.'
 		case 'starting':
 			return 'The task browser is starting.'
-		case 'running':
-			return [
+		case 'running': {
+			const lines = [
 				`The task browser is running.`,
 				`URL: ${status.url ?? 'about:blank'}`,
 				`Title: ${status.title || '(untitled)'}`,
-			].join('\n')
+			]
+			if (status.driver?.kind === 'user') {
+				lines.push('The user has taken control of it; page actions wait until they hand it back.')
+			}
+			return lines.join('\n')
+		}
 	}
 }
 
-/**
- * An http(s) URL to open, or why it cannot be opened. A bare `localhost:5173` gets `http://`.
- * Other schemes are refused: the browser runs on the daemon host, so `file:` would read the host's
- * files rather than the sandbox's.
- */
-export function normalizeBrowserUrl(input: string): { readonly url: string } | { readonly error: string } {
-	const trimmed = input.trim()
-	if (trimmed === 'about:blank') return { url: trimmed }
-	const hasScheme =
-		/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ||
-		/^(?:about|data|javascript|file|blob|chrome|view-source):/i.test(trimmed)
-	const candidate = hasScheme ? trimmed : `http://${trimmed}`
-	let url: URL
-	try {
-		url = new URL(candidate)
-	} catch {
-		return { error: `"${input}" is not a valid URL.` }
-	}
-	if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-		return { error: `Only http and https URLs can be opened in the task browser, not ${url.protocol} URLs.` }
-	}
-	return { url: url.href }
-}
+/** Runs a page tool under the agent lease; a user who keeps control fails it with a message. */
+const asAgent = (browser: BrowserServiceShape, ctx: BrowserToolContext, effect: Effect.Effect<BrowserToolResult>) =>
+	browser
+		.withAgentLease({ taskId: ctx.taskId, sessionId: ctx.sessionId, agent: ctx.agent }, effect)
+		.pipe(Effect.catchTag('BrowserUserInControlError', failWith))
 
 function navigationHint(error: BrowserPageError): string {
 	const text = describeCause(error.cause)
@@ -166,29 +160,35 @@ const navigate = defineBrowserTool({
 	input: z.object({
 		url: z.string().min(1).describe('The http or https URL to open, e.g. http://localhost:5173/signup'),
 	}),
-	run: (browser, ctx, args) =>
-		Effect.gen(function* () {
-			const target = normalizeBrowserUrl(args.url)
-			if ('error' in target) return failure(target.error)
-			const page = yield* browser.page(ctx.taskId)
-			const navigation = yield* Effect.tryPromise({
-				try: () => page.goto(target.url, NAVIGATION_TIMEOUT_MS),
-				catch: (cause) => new BrowserPageError({ taskId: ctx.taskId, action: `Opening ${target.url}`, cause }),
-			})
-			const title = yield* Effect.tryPromise(() => page.title()).pipe(Effect.orElseSucceed(() => ''))
-			return success(
-				[
-					`Opened ${navigation.url}`,
-					`Status: ${navigation.status ?? 'none'}`,
-					`Title: ${title || '(untitled)'}`,
-				].join('\n'),
-			)
-		}).pipe(
-			Effect.catchTags({
-				BrowserNotRunningError: failWith,
-				BrowserPageError: (error) => Effect.succeed(failure(`${error.message}${navigationHint(error)}`)),
-			}),
-		),
+	run: (browser, ctx, args) => {
+		const target = normalizeBrowserUrl(args.url)
+		if ('error' in target) return Effect.succeed(failure(target.error))
+		return asAgent(
+			browser,
+			ctx,
+			Effect.gen(function* () {
+				const page = yield* browser.page(ctx.taskId)
+				const navigation = yield* Effect.tryPromise({
+					try: () => page.goto(target.url, NAVIGATION_TIMEOUT_MS),
+					catch: (cause) =>
+						new BrowserPageError({ taskId: ctx.taskId, action: `Opening ${target.url}`, cause }),
+				})
+				const title = yield* Effect.tryPromise(() => page.title()).pipe(Effect.orElseSucceed(() => ''))
+				return success(
+					[
+						`Opened ${navigation.url}`,
+						`Status: ${navigation.status ?? 'none'}`,
+						`Title: ${title || '(untitled)'}`,
+					].join('\n'),
+				)
+			}).pipe(
+				Effect.catchTags({
+					BrowserNotRunningError: failWith,
+					BrowserPageError: (error) => Effect.succeed(failure(`${error.message}${navigationHint(error)}`)),
+				}),
+			),
+		)
+	},
 })
 
 const snapshot = defineBrowserTool({
@@ -197,15 +197,19 @@ const snapshot = defineBrowserTool({
 		"Read the page in this task's browser as an accessibility snapshot: roles, names, text and values, with a [ref=eN] marker on each element. Prefer this to screenshots for checking content and finding elements.",
 	input: z.object({}),
 	run: (browser, ctx) =>
-		Effect.gen(function* () {
-			const page = yield* browser.page(ctx.taskId)
-			const tree = yield* Effect.tryPromise({
-				try: () => page.snapshot(SNAPSHOT_TIMEOUT_MS),
-				catch: (cause) => new BrowserPageError({ taskId: ctx.taskId, action: 'Reading the page', cause }),
-			})
-			const title = yield* Effect.tryPromise(() => page.title()).pipe(Effect.orElseSucceed(() => ''))
-			return success(formatSnapshot({ url: page.url(), title, snapshot: tree }))
-		}).pipe(Effect.catchTags({ BrowserNotRunningError: failWith, BrowserPageError: failWith })),
+		asAgent(
+			browser,
+			ctx,
+			Effect.gen(function* () {
+				const page = yield* browser.page(ctx.taskId)
+				const tree = yield* Effect.tryPromise({
+					try: () => page.snapshot(SNAPSHOT_TIMEOUT_MS),
+					catch: (cause) => new BrowserPageError({ taskId: ctx.taskId, action: 'Reading the page', cause }),
+				})
+				const title = yield* Effect.tryPromise(() => page.title()).pipe(Effect.orElseSucceed(() => ''))
+				return success(formatSnapshot({ url: page.url(), title, snapshot: tree }))
+			}).pipe(Effect.catchTags({ BrowserNotRunningError: failWith, BrowserPageError: failWith })),
+		),
 })
 
 export const BROWSER_TOOLS: ReadonlyArray<BrowserTool> = [start, stop, status, navigate, snapshot]

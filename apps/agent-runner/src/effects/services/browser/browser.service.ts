@@ -1,4 +1,4 @@
-import type { BrowserEvent } from '@devflow/api-contract/lib/browser'
+import type { BrowserAgent, BrowserDriver, BrowserEvent, BrowserInputEvent } from '@devflow/api-contract/lib/browser'
 import { Context, type Effect, type Stream } from 'effect'
 
 import type { BrowserPage } from '@/browser/browser-launcher'
@@ -8,7 +8,10 @@ import type {
 	BrowserNotRunningError,
 	BrowserSandboxUnavailableError,
 	BrowserTaskUnknownError,
+	BrowserUserInControlError,
 } from './browser.errors'
+
+export type { BrowserAgent, BrowserDriver } from '@devflow/api-contract/lib/browser'
 
 export type BrowserState = 'stopped' | 'starting' | 'running'
 
@@ -18,7 +21,30 @@ export interface BrowserStatus {
 	readonly title?: string
 	/** Why the last start failed, on the `stopped` status that start leaves behind. */
 	readonly error?: string
+	/** Who drives a running browser. */
+	readonly driver?: BrowserDriver
 }
+
+/** The agent call that wants the page. */
+export interface AgentLeaseRequest {
+	readonly taskId: string
+	readonly sessionId: string
+	readonly agent: BrowserAgent
+}
+
+/** What the user does to the page from the pane. */
+export type BrowserUserAction =
+	| { readonly type: 'navigate'; readonly url: string }
+	| { readonly type: 'back' }
+	| { readonly type: 'forward' }
+	| { readonly type: 'reload' }
+	| { readonly type: 'input'; readonly events: ReadonlyArray<BrowserInputEvent> }
+
+/**
+ * `dropped`: an agent holds the page, so the user's action was ignored. `invalid`: a URL the
+ * browser does not open. `not-running`: there is no page to act on.
+ */
+export type BrowserUserActionOutcome = 'done' | 'dropped' | 'invalid' | 'not-running'
 
 export interface TaskBrowserStatus {
 	readonly taskId: string
@@ -41,6 +67,24 @@ export class BrowserService extends Context.Service<
 		readonly status: (taskId: string) => Effect.Effect<BrowserStatus>
 		/** The running browser's page. */
 		readonly page: (taskId: string) => Effect.Effect<BrowserPage, BrowserNotRunningError>
+		/**
+		 * Runs an agent's browser call holding the driver lease, so the user's pane shows that the
+		 * agent is driving and ignores the user's input. The lease outlives the call by a few
+		 * seconds, so a run of calls holds it throughout; it ends sooner when the session's turn
+		 * ends. While the user has control the call waits, and fails if the user keeps it.
+		 * A browser that is not running takes no lease: the call reports that itself.
+		 */
+		readonly withAgentLease: <A, E, R>(
+			request: AgentLeaseRequest,
+			effect: Effect.Effect<A, E, R>,
+		) => Effect.Effect<A, E | BrowserUserInControlError, R>
+		/** The session's turn ended: its agent lease, if it holds one, ends now. */
+		readonly turnEnded: (sessionId: string) => Effect.Effect<void>
+		/** The user takes the page from the agent; it ends on release or when the user goes quiet. */
+		readonly takeControl: (taskId: string) => Effect.Effect<void>
+		readonly releaseControl: (taskId: string) => Effect.Effect<void>
+		/** The user's navigation or input from the pane, ignored while an agent drives. */
+		readonly userAction: (taskId: string, action: BrowserUserAction) => Effect.Effect<BrowserUserActionOutcome>
 		/** Closes every browser, for daemon shutdown. */
 		readonly stopAll: Effect.Effect<void>
 		/** The status of every browser that is starting or running. */

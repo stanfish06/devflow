@@ -3,9 +3,11 @@
  * lifecycle tests use a fake launcher and never start a real browser. The Playwright implementation
  * runs one persistent Chromium context per task profile.
  */
+import type { BrowserInputEvent } from '@devflow/api-contract/lib/browser'
 import type { BrowserContext, Page } from 'playwright-core'
 
 import { ensureChromium, loadPlaywright } from './browser-install'
+import { makeInputDispatcher } from './input'
 import { type Screencast, type ScreencastFrame, startScreencast } from './screencast'
 import { takeAiSnapshot } from './snapshot'
 
@@ -34,11 +36,24 @@ export interface BrowserNavigation {
 	readonly status: number | null
 }
 
+/**
+ * When a navigation counts as done: `load` waits for the page to load, which is what the agent
+ * needs before it reads the page; `commit` returns once the new document starts arriving, which is
+ * all the user's pane needs, since it watches the page load anyway.
+ */
+export type BrowserWaitUntil = 'load' | 'commit'
+
 /** The one page of a task browser. */
 export interface BrowserPage {
 	url(): string
 	title(): Promise<string>
-	goto(url: string, timeoutMs: number): Promise<BrowserNavigation>
+	goto(url: string, timeoutMs: number, waitUntil?: BrowserWaitUntil): Promise<BrowserNavigation>
+	/** History and reload for the user's toolbar; they resolve once the new document commits. */
+	goBack(timeoutMs: number): Promise<void>
+	goForward(timeoutMs: number): Promise<void>
+	reload(timeoutMs: number): Promise<void>
+	/** Replays one of the user's inputs from the pane (input.ts). */
+	dispatchInput(event: BrowserInputEvent): Promise<void>
 	/** An AI snapshot with `[ref=eN]` markers (snapshot.ts). */
 	snapshot(timeoutMs: number): Promise<string>
 	/**
@@ -71,6 +86,7 @@ export interface BrowserLauncher {
 function makePageAdapter(context: BrowserContext, first: Page): BrowserPage {
 	let page = first
 	const navigationListeners = new Set<() => void>()
+	const input = makeInputDispatcher()
 	let screencast: { readonly onFrame: (frame: ScreencastFrame) => void; running: Promise<Screencast> } | null = null
 	const notify = () => {
 		for (const listener of navigationListeners) listener()
@@ -99,11 +115,21 @@ function makePageAdapter(context: BrowserContext, first: Page): BrowserPage {
 	return {
 		url: () => page.url(),
 		title: async () => (await current()).title(),
-		goto: async (url, timeoutMs) => {
+		goto: async (url, timeoutMs, waitUntil = 'load') => {
 			const target = await current()
-			const response = await target.goto(url, { waitUntil: 'load', timeout: timeoutMs })
+			const response = await target.goto(url, { waitUntil, timeout: timeoutMs })
 			return { url: target.url(), status: response?.status() ?? null }
 		},
+		goBack: async (timeoutMs) => {
+			await (await current()).goBack({ waitUntil: 'commit', timeout: timeoutMs })
+		},
+		goForward: async (timeoutMs) => {
+			await (await current()).goForward({ waitUntil: 'commit', timeout: timeoutMs })
+		},
+		reload: async (timeoutMs) => {
+			await (await current()).reload({ waitUntil: 'commit', timeout: timeoutMs })
+		},
+		dispatchInput: async (event) => input.dispatch(await current(), event),
 		snapshot: async (timeoutMs) => takeAiSnapshot(await current(), timeoutMs),
 		startScreencast: async (onFrame) => {
 			const entry = { onFrame, running: startScreencast(await current(), onFrame) }

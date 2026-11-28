@@ -54,10 +54,50 @@ describe('browser relay schemas', () => {
 		expect(BrowserEventSchema.safeParse(event).success).toBe(false)
 	})
 
-	test('commands are start and stop for now', () => {
-		expect(BrowserCommandSchema.parse({ type: 'start' })).toEqual({ type: 'start' })
-		expect(BrowserCommandSchema.parse({ type: 'stop' })).toEqual({ type: 'stop' })
-		expect(BrowserCommandSchema.safeParse({ type: 'navigate', url: 'http://localhost' }).success).toBe(false)
+	test('a running status says who drives the browser', () => {
+		for (const driver of [{ kind: 'idle' }, { kind: 'agent', agent: 'codex' }, { kind: 'user' }]) {
+			expect(BrowserStatusSchema.parse({ state: 'running', driver })).toEqual({ state: 'running', driver })
+		}
+		expect(BrowserStatusSchema.safeParse({ state: 'running', driver: { kind: 'agent' } }).success).toBe(false)
+		expect(
+			BrowserStatusSchema.safeParse({ state: 'running', driver: { kind: 'agent', agent: 'gpt' } }).success,
+		).toBe(false)
+	})
+
+	test.each([
+		{ type: 'start' },
+		{ type: 'stop' },
+		{ type: 'navigate', url: 'http://localhost:5173/signup' },
+		{ type: 'back' },
+		{ type: 'forward' },
+		{ type: 'reload' },
+		{ type: 'take-control' },
+		{ type: 'release-control' },
+		{
+			type: 'input',
+			events: [
+				{ type: 'mouse', action: 'down', x: 10.5, y: 20, button: 'left', clickCount: 1, modifiers: 0 },
+				{ type: 'mouse', action: 'move', x: 11, y: 21, modifiers: 8 },
+				{ type: 'wheel', x: 10, y: 20, deltaX: 0, deltaY: 120, modifiers: 0 },
+				{ type: 'key', action: 'down', key: 'Enter', modifiers: 2 },
+				{ type: 'text', text: 'pasted' },
+			],
+		},
+	])('accepts the $type command', (command) => {
+		expect(BrowserCommandSchema.parse(command)).toEqual(command)
+	})
+
+	test.each([
+		{ type: 'navigate', url: '' },
+		{ type: 'input', events: [] },
+		{ type: 'input', events: Array(65).fill({ type: 'text', text: 'x' }) },
+		{ type: 'input', events: [{ type: 'mouse', action: 'click', x: 0, y: 0, modifiers: 0 }] },
+		{ type: 'input', events: [{ type: 'mouse', action: 'move', x: Number.NaN, y: 0, modifiers: 0 }] },
+		{ type: 'input', events: [{ type: 'key', action: 'down', key: 'a', modifiers: 16 }] },
+		{ type: 'input', events: [{ type: 'key', action: 'down', key: '', modifiers: 0 }] },
+		{ type: 'scroll' },
+	])('rejects malformed commands: %#', (command) => {
+		expect(BrowserCommandSchema.safeParse(command).success).toBe(false)
 	})
 
 	test('a host command names the task it is for', () => {

@@ -572,7 +572,7 @@ describe('Codex task browser', () => {
 				{ tool: 'devflow_browser_navigate', arguments: { url: 'localhost:5173' } },
 			])
 			vi.stubEnv('HOME', dir)
-			const { browser, page } = makeFakeBrowserService()
+			const { browser, page, leases, endedTurns } = makeFakeBrowserService()
 			page.currentTitle = 'Vite App'
 			const github = GithubCredentials.of({
 				prepare: () => Effect.succeed(null),
@@ -651,6 +651,7 @@ describe('Codex task browser', () => {
 					})
 				}
 				expect(page.visited).toEqual([])
+				expect(endedTurns).toEqual([])
 				expect(create).toHaveBeenCalledWith(
 					expect.objectContaining({
 						eventType: 'tool_result',
@@ -665,6 +666,10 @@ describe('Codex task browser', () => {
 				{ type: 'inputText', text: expect.stringContaining('Opened http://localhost:5173/') },
 			])
 			expect(page.visited).toEqual(['http://localhost:5173/'])
+			// The page call drives the browser as Codex; start does not take the lease.
+			expect(leases).toEqual([{ taskId: task.id, sessionId: 'browser-session', agent: 'codex' }])
+			// The turn's end hands the browser back to the user.
+			expect(endedTurns).toEqual(['browser-session'])
 			// No approval row: the fake services have no approvals collection to write one to.
 			expect(create).toHaveBeenCalledWith(
 				expect.objectContaining({

@@ -690,6 +690,21 @@ export async function executeCodexAppServer(
 		)
 	}
 
+	// The turn is over, so the agent no longer drives the task browser; the user's pane is free.
+	const releaseBrowser = () => {
+		if (!browserEnabled || !session.task_id) return
+		services.daemonRuntime
+			.runPromise(
+				Effect.gen(function* () {
+					const browser = yield* BrowserService
+					yield* browser.turnEnded(session.id)
+				}),
+			)
+			.catch((error: unknown) =>
+				logger.warn({ sessionId: session.id, error }, 'Could not hand the task browser back after the turn'),
+			)
+	}
+
 	// Approvals go through devflow's approval rows, so the UI's approval card works unchanged.
 	const abort = new AbortController()
 	client.onRequest(async (method, params) => {
@@ -980,6 +995,7 @@ export async function executeCodexAppServer(
 		if (slot.wasCancelled()) return
 		if (!(await Effect.runPromise(interruptState.wasInterrupted))) throw error
 	} finally {
+		releaseBrowser()
 		unsubscribeInterrupt?.()
 		abort.abort()
 		client.clearTurnHandlers()

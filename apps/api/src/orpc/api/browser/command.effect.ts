@@ -9,8 +9,8 @@ import { effectOrpcBaseOrganizationRequired } from '../../effect-base'
 import { ORPCForbiddenError, ORPCNotFoundError } from '../../effect-errors'
 
 /**
- * Starting and stopping a task's browser is acting on the task, so it takes edit access, the same
- * access that lets a user prompt the task's sessions.
+ * Driving a task's browser (starting it, browsing in it, taking it from the agent) is acting on
+ * the task, so it takes edit access, the same access that lets a user prompt the task's sessions.
  */
 export const browserCommandProcedure = effectOrpcBaseOrganizationRequired.browser.command.effect(function* ({
 	input,
@@ -35,7 +35,9 @@ export const browserCommandProcedure = effectOrpcBaseOrganizationRequired.browse
 	const delivered = yield* relay
 		.sendCommand(hostId, { taskId, command })
 		.pipe(Effect.catchTag('BrowserRelayError', () => Effect.fail(errors.SERVICE_UNAVAILABLE())))
-	yield* Effect.logInfo('Task browser command sent').pipe(
+	// The pane sends input several times a second while the user works in it.
+	const log = command.type === 'input' ? Effect.logDebug : Effect.logInfo
+	yield* log('Task browser command sent').pipe(
 		Effect.annotateLogs({ taskId, hostId, command: command.type, delivered }),
 	)
 	return { delivered }

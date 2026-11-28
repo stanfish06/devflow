@@ -4684,9 +4684,27 @@
 		color: var(--fg-3);
 	}
 	.browser-url .t {
-		overflow: hidden;
+		flex: 1;
+		min-width: 0;
+		height: 100%;
+		padding: 0;
+		border: 0;
+		outline: none;
+		background: transparent;
+		color: inherit;
+		font: inherit;
 		text-overflow: ellipsis;
-		white-space: nowrap;
+	}
+	.browser-url:focus-within {
+		box-shadow: 0 0 0 2px color-mix(in srgb, var(--info) 45%, transparent);
+	}
+	.browser-url .t:disabled {
+		color: var(--fg-2);
+	}
+	.browser-toolbar .iconbtn:disabled {
+		opacity: 0.4;
+		cursor: default;
+		background: none;
 	}
 	.browser-status {
 		display: inline-flex;
@@ -4700,11 +4718,91 @@
 		white-space: nowrap;
 	}
 	.browser-viewport {
+		position: relative;
 		flex: 1;
 		min-height: 0;
 		display: flex;
 		padding: 14px;
 		background: var(--surface-2);
+	}
+	/* The page: focus it (click) and the keyboard goes to the page, as in a browser tab. */
+	.browser-surface {
+		flex: 1;
+		min-width: 0;
+		min-height: 0;
+		display: flex;
+		border-radius: var(--r-sm);
+		outline: none;
+	}
+	.browser-surface:focus-visible {
+		box-shadow: 0 0 0 2px color-mix(in srgb, var(--info) 60%, transparent);
+	}
+	/* The agent-in-use shader: tints the page and takes the pointer, so input cannot reach it. */
+	.browser-shader {
+		position: absolute;
+		inset: 14px;
+		display: flex;
+		align-items: flex-start;
+		justify-content: center;
+		padding-top: 12px;
+		border-radius: var(--r-sm);
+		background: color-mix(in oklab, var(--info) 10%, transparent);
+		box-shadow: inset 0 0 0 2px color-mix(in oklab, var(--info) 70%, transparent);
+		cursor: not-allowed;
+		animation: browser-shader-breathe 2.4s ease-in-out infinite;
+	}
+	@keyframes browser-shader-breathe {
+		50% {
+			background: color-mix(in oklab, var(--info) 4%, transparent);
+		}
+	}
+	/* While the user has control: only the badge, which leaves the page usable around it. */
+	.browser-control {
+		position: absolute;
+		top: 26px;
+		left: 50%;
+		transform: translateX(-50%);
+	}
+	.browser-chip {
+		display: inline-flex;
+		align-items: center;
+		gap: 8px;
+		padding: 6px 6px 6px 12px;
+		border-radius: 999px;
+		background: #171717;
+		color: #fff;
+		font-size: 12px;
+		white-space: nowrap;
+		box-shadow: 0 8px 24px rgb(0 0 0 / 18%);
+		cursor: default;
+	}
+	.browser-chip button {
+		height: 22px;
+		padding: 0 10px;
+		border: 0;
+		border-radius: 999px;
+		background: #fff;
+		color: #171717;
+		font: inherit;
+		cursor: pointer;
+	}
+	.browser-chip-dot {
+		width: 7px;
+		height: 7px;
+		border-radius: 50%;
+		background: #5b9cec;
+		animation: browser-chip-pulse 1.4s infinite;
+	}
+	@keyframes browser-chip-pulse {
+		50% {
+			opacity: 0.35;
+		}
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.browser-shader,
+		.browser-chip-dot {
+			animation: none;
+		}
 	}
 	/* Letterboxed: the page keeps its aspect ratio whatever the pane's size. */
 	.browser-canvas {

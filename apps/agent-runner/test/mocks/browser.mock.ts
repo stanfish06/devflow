@@ -1,4 +1,4 @@
-import type { BrowserEvent } from '@devflow/api-contract/lib/browser'
+import type { BrowserEvent, BrowserInputEvent } from '@devflow/api-contract/lib/browser'
 import { Effect, Layer, Stream } from 'effect'
 
 import type {
@@ -21,6 +21,12 @@ export function makeUnusedBrowserService() {
 			stop: () => Effect.die('unused BrowserService.stop'),
 			status: () => Effect.die('unused BrowserService.status'),
 			page: () => Effect.die('unused BrowserService.page'),
+			withAgentLease: () => Effect.die('unused BrowserService.withAgentLease'),
+			// Every Claude turn hands the browser back, whether or not the session used it.
+			turnEnded: () => Effect.void,
+			takeControl: () => Effect.die('unused BrowserService.takeControl'),
+			releaseControl: () => Effect.die('unused BrowserService.releaseControl'),
+			userAction: () => Effect.die('unused BrowserService.userAction'),
 			stopAll: Effect.void,
 			list: Effect.succeed([]),
 			events: Stream.empty,
@@ -30,10 +36,13 @@ export function makeUnusedBrowserService() {
 
 /**
  * A BrowserService over one fake page, for adapter tests: stopped until `start`, and `page` fails
- * the way the real service does while it is stopped.
+ * the way the real service does while it is stopped. Agent calls run without a lease; the leases
+ * asked for and the turns ended are recorded.
  */
 export function makeFakeBrowserService() {
 	const page = new FakeBrowserPage()
+	const leases: Array<{ readonly taskId: string; readonly sessionId: string; readonly agent: string }> = []
+	const endedTurns: string[] = []
 	let running = false
 	const browser = BrowserService.of({
 		start: () =>
@@ -51,11 +60,20 @@ export function makeFakeBrowserService() {
 			),
 		page: (taskId) =>
 			running ? Effect.succeed<BrowserPage>(page) : Effect.fail(new BrowserNotRunningError({ taskId })),
+		withAgentLease: (request, effect) =>
+			Effect.suspend(() => {
+				leases.push({ ...request })
+				return effect
+			}),
+		turnEnded: (sessionId) => Effect.sync(() => void endedTurns.push(sessionId)),
+		takeControl: () => Effect.void,
+		releaseControl: () => Effect.void,
+		userAction: () => Effect.succeed('done' as const),
 		stopAll: Effect.void,
 		list: Effect.succeed([]),
 		events: Stream.empty as Stream.Stream<BrowserEvent>,
 	})
-	return { browser, page }
+	return { browser, page, leases, endedTurns }
 }
 
 /** A page that records navigations and answers snapshots from a script. */
@@ -80,6 +98,31 @@ export class FakeBrowserPage implements BrowserPage {
 		if (this.onGoto) return this.onGoto(url)
 		this.currentUrl = url
 		return { url, status: 200 }
+	}
+
+	/** History moves, reloads and replayed inputs, in order: `back`, `reload`, `input:mouse`, … */
+	readonly actions: string[] = []
+	readonly inputs: BrowserInputEvent[] = []
+
+	goBack() {
+		this.actions.push('back')
+		return Promise.resolve()
+	}
+
+	goForward() {
+		this.actions.push('forward')
+		return Promise.resolve()
+	}
+
+	reload() {
+		this.actions.push('reload')
+		return Promise.resolve()
+	}
+
+	dispatchInput(event: BrowserInputEvent) {
+		this.actions.push(`input:${event.type}`)
+		this.inputs.push(event)
+		return Promise.resolve()
 	}
 
 	snapshot() {

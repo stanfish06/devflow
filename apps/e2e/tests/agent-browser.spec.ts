@@ -47,14 +47,50 @@ const browsePrompt = (serve: string, port: number) =>
 	].join(' ')
 
 /**
+ * Opened while the turn runs, the pane covers the page with the agent shader once the agent uses
+ * the browser, and offers Take control. Then back to the thread, whose Stop button tells when the
+ * turn ends.
+ *
+ * The shader lasts only while the agent's calls run, and until the turn ends (at most 5 s after
+ * its last call), which a polling `expect` can miss. So the page checks on every animation frame
+ * and reads the shader and the toolbar status together, in the frame the shader first appears.
+ */
+async function expectAgentShaderDuringTurn(page: Page, timeout: number): Promise<void> {
+	await page.getByRole('button', { name: /^Browser, / }).click()
+	const pane = page.getByRole('main', { name: 'Browser' })
+	await expect(pane).toBeVisible()
+	const seen = await page.waitForFunction(
+		() => {
+			const shader = document.querySelector('main[aria-label="Browser"] .browser-shader')
+			if (!shader) return null
+			return {
+				shader: shader.textContent ?? '',
+				status: document.querySelector('main[aria-label="Browser"] .browser-status')?.textContent ?? '',
+			}
+		},
+		undefined,
+		{ polling: 'raf', timeout },
+	)
+	const { shader, status } = (await seen.jsonValue()) as { shader: string; status: string }
+	expect(shader).toContain('Claude is using the browser')
+	expect(shader).toContain('Take control')
+	expect(status).toBe('Claude is driving')
+	await page.goBack()
+	await expect(pane).toHaveCount(0)
+}
+
+/**
  * The task sidebar's Browser row opens the live pane beside the session: it shows the page the
- * agent opened, and its canvas has drawn a frame. Stop from the pane turns the browser off.
+ * agent opened, and its canvas has drawn a frame. The turn has ended, so the agent no longer
+ * drives it and the user may. Stop from the pane turns the browser off.
  */
 async function expectLiveBrowserPane(page: Page, port: number): Promise<void> {
 	await page.getByRole('button', { name: 'Browser, running' }).click()
 	const pane = page.getByRole('main', { name: 'Browser' })
 	await expect(pane.getByRole('status')).toHaveText('Running')
-	await expect(pane.getByText(`http://localhost:${port}/`)).toBeVisible()
+	await expect(pane.getByRole('textbox', { name: 'Address' })).toHaveValue(`http://localhost:${port}/`)
+	await expect(pane.getByText('Claude is using the browser')).toHaveCount(0)
+	await expect(pane.getByRole('button', { name: 'Reload' })).toBeEnabled()
 	await expect(page.locator('.task-thread.task-right')).toBeVisible()
 	// The canvas takes the frame's size once it has drawn one.
 	await expect(pane.locator('canvas.browser-canvas')).toHaveAttribute('width', /^[1-9]\d*$/, { timeout: 30_000 })
@@ -99,6 +135,7 @@ test.describe('Agent browser', () => {
 			prompt: browsePrompt('Run `docker run -d -p 18080:80 --name e2e-browser-web nginx:alpine`.', 18080),
 			vm: 'Own VM',
 		})
+		await expectAgentShaderDuringTurn(page, 40 * 60_000)
 		await waitForTurnEnd(page, 40 * 60_000)
 		// The browser runs on the host, where nothing listens on 18080: only the bridge into the VM
 		// can have served nginx's page.
@@ -122,6 +159,7 @@ test.describe('Agent browser', () => {
 				18081,
 			),
 		})
+		await expectAgentShaderDuringTurn(page, 240_000)
 		await waitForTurnEnd(page)
 		await expect(page.getByText('Opened localhost:18081').first()).toBeVisible()
 		await expect(page.getByText(/^"?Agent browser e2e"?\.?$/).first()).toBeVisible()

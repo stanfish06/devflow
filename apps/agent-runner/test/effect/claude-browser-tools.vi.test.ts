@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest'
 import { createBrowserMcpServer, createClaudeBrowserTools } from '@/agents/claudecode/mcp/browser-server'
 import { BROWSER_TOOLS, normalizeBrowserUrl } from '@/browser/browser-tools'
 import { makeNetworkBridge } from '@/browser/network-bridge'
-import { BrowserTaskUnknownError } from '@/effects/services/browser/browser.errors'
+import { BrowserTaskUnknownError, BrowserUserInControlError } from '@/effects/services/browser/browser.errors'
 import { makeBrowserService } from '@/effects/services/browser/browser.layer'
 import type { BrowserService } from '@/effects/services/browser/browser.service'
 
@@ -189,6 +189,50 @@ describe('Claude browser tools', () => {
 			isError: true,
 		})
 		expect(fake.launches).toHaveLength(0)
+	})
+
+	test('navigate and snapshot drive the page as the agent; lifecycle tools do not', async () => {
+		const { call } = tools()
+		await call('start')
+		await call('status')
+		expect((await Effect.runPromise(browser.status(TASK_ID))).driver).toEqual({ kind: 'idle' })
+		await call('navigate', { url: 'localhost:5173' })
+		expect((await Effect.runPromise(browser.status(TASK_ID))).driver).toEqual({ kind: 'agent', agent: 'claude' })
+		await Effect.runPromise(browser.turnEnded(SESSION_ID))
+		await call('snapshot')
+		expect((await Effect.runPromise(browser.status(TASK_ID))).driver).toEqual({ kind: 'agent', agent: 'claude' })
+	})
+
+	test('a call that waited out the user in control tells the agent to try again', async () => {
+		const userInControl: BrowserService['Service'] = {
+			...browser,
+			withAgentLease: (request) => Effect.fail(new BrowserUserInControlError({ taskId: request.taskId })),
+		}
+		const byName = new Map(
+			createClaudeBrowserTools(userInControl, { taskId: TASK_ID, sessionId: SESSION_ID, agent: 'claude' }).map(
+				(tool) => [tool.name, tool],
+			),
+		)
+		const expected = {
+			content: [{ type: 'text', text: 'The user is controlling the browser. Try again shortly.' }],
+			isError: true,
+		}
+		expect(await byName.get('navigate')?.handler({ url: 'http://localhost:5173' }, {})).toEqual(expected)
+		expect(await byName.get('snapshot')?.handler({}, {})).toEqual(expected)
+	})
+
+	test('status says when the user has taken control', async () => {
+		const { call } = tools()
+		await call('start')
+		await Effect.runPromise(browser.takeControl(TASK_ID))
+		expect(await call('status')).toEqual({
+			content: [
+				{
+					type: 'text',
+					text: 'The task browser is running.\nURL: about:blank\nTitle: (untitled)\nThe user has taken control of it; page actions wait until they hand it back.',
+				},
+			],
+		})
 	})
 
 	test('invalid arguments are a tool error, not a thrown exception', async () => {

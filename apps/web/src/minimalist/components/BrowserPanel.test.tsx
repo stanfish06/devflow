@@ -146,7 +146,7 @@ describe('BrowserPanel', () => {
 
 		await emit(status({ state: 'running', url: 'http://localhost:5173/signup', title: 'Sign up' }))
 		expect(screen.getByRole('status')).toHaveTextContent('Running')
-		expect(screen.getByText('http://localhost:5173/signup')).toBeVisible()
+		expect(screen.getByRole('textbox', { name: 'Address' })).toHaveValue('http://localhost:5173/signup')
 		const canvas = screen.getByRole('img', { name: 'Live view of Sign up' })
 
 		await emit(frame(0))
@@ -205,5 +205,120 @@ describe('BrowserPanel', () => {
 		} finally {
 			vi.useRealTimers()
 		}
+	})
+
+	describe('driving the page', () => {
+		/** A running page whose 1280×800 frame is drawn at half size in a 640×400 canvas box. */
+		const running = async (driver?: Extract<BrowserEvent, { type: 'status' }>['status']['driver']) => {
+			vi.spyOn(HTMLCanvasElement.prototype, 'getBoundingClientRect').mockReturnValue({
+				left: 0,
+				top: 0,
+				width: 640,
+				height: 400,
+				right: 640,
+				bottom: 400,
+				x: 0,
+				y: 0,
+				toJSON: () => ({}),
+			})
+			render(<BrowserPanel taskId={TASK_ID} />)
+			await waitFor(() => expect(api.watch).toHaveBeenCalled())
+			await emit(
+				status({ state: 'running', url: 'http://localhost:5173/', title: 'App', ...(driver && { driver }) }),
+			)
+			await emit(frame(0))
+			await waitFor(() => expect(drawImage).toHaveBeenCalled())
+			return screen.getByLabelText(/^Task browser page/)
+		}
+		const sentCommands = () => api.command.mock.calls.map(([input]) => (input as { command: unknown }).command)
+		const inputs = () =>
+			api.command.mock.calls.flatMap(([input]) => {
+				const { command } = input as { command: { type: string; events?: unknown[] } }
+				return command.type === 'input' ? (command.events ?? []) : []
+			})
+
+		it('sends clicks in page pixels, and keys and pastes while the page has focus', async () => {
+			const page = await running()
+			fireEvent.mouseDown(page, { clientX: 100, clientY: 50, button: 0, detail: 1 })
+			fireEvent.mouseUp(window, { clientX: 100, clientY: 50, button: 0, detail: 1 })
+			expect(page).toHaveFocus()
+			fireEvent.keyDown(page, { key: 'a' })
+			fireEvent.keyUp(page, { key: 'a' })
+			fireEvent.keyDown(page, { key: 'Enter', shiftKey: true })
+			fireEvent.paste(page, { clipboardData: { getData: () => 'hunter2' } })
+			await waitFor(() => expect(inputs()).toHaveLength(6))
+			expect(inputs()).toEqual([
+				{ type: 'mouse', action: 'down', x: 200, y: 100, button: 'left', clickCount: 1, modifiers: 0 },
+				{ type: 'mouse', action: 'up', x: 200, y: 100, button: 'left', clickCount: 1, modifiers: 0 },
+				{ type: 'key', action: 'down', key: 'a', modifiers: 0 },
+				{ type: 'key', action: 'up', key: 'a', modifiers: 0 },
+				{ type: 'key', action: 'down', key: 'Enter', modifiers: 8 },
+				{ type: 'text', text: 'hunter2' },
+			])
+			// Input failures are not worth an error toast.
+			expect(api.command).toHaveBeenCalledWith(expect.anything(), { context: { silent: true } })
+		})
+
+		it('a drag released outside the page still releases the button on the page', async () => {
+			const page = await running()
+			fireEvent.mouseDown(page, { clientX: 100, clientY: 50, button: 0, detail: 1 })
+			fireEvent.mouseMove(window, { clientX: 700, clientY: 50 })
+			fireEvent.mouseUp(window, { clientX: 700, clientY: -10, button: 0, detail: 1 })
+			await waitFor(() => expect(inputs()).toHaveLength(3))
+			expect(inputs()).toEqual([
+				{ type: 'mouse', action: 'down', x: 200, y: 100, button: 'left', clickCount: 1, modifiers: 0 },
+				{ type: 'mouse', action: 'move', x: 1280, y: 100, modifiers: 0 },
+				{ type: 'mouse', action: 'up', x: 1280, y: 0, button: 'left', clickCount: 1, modifiers: 0 },
+			])
+		})
+
+		it('opens a typed address, and goes back, forward and reload from the toolbar', async () => {
+			await running()
+			const address = screen.getByRole('textbox', { name: 'Address' })
+			fireEvent.focus(address)
+			fireEvent.change(address, { target: { value: 'localhost:3000/login' } })
+			fireEvent.submit(address)
+			fireEvent.click(screen.getByRole('button', { name: 'Back' }))
+			fireEvent.click(screen.getByRole('button', { name: 'Forward' }))
+			fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
+			await waitFor(() => expect(api.command).toHaveBeenCalledTimes(4))
+			expect(sentCommands()).toEqual([
+				{ type: 'navigate', url: 'localhost:3000/login' },
+				{ type: 'back' },
+				{ type: 'forward' },
+				{ type: 'reload' },
+			])
+			// Once submitted, the bar shows the page's URL again.
+			expect(address).toHaveValue('http://localhost:5173/')
+		})
+
+		it('covers the page while the agent drives: input and navigation are blocked until Take control', async () => {
+			const page = await running({ kind: 'agent', agent: 'claude' })
+			expect(screen.getByText('Claude is using the browser')).toBeVisible()
+			expect(screen.getByRole('status')).toHaveTextContent('Claude is driving')
+			expect(screen.getByRole('textbox', { name: 'Address' })).toBeDisabled()
+			for (const name of ['Back', 'Forward', 'Reload'])
+				expect(screen.getByRole('button', { name })).toBeDisabled()
+
+			fireEvent.mouseDown(page, { clientX: 100, clientY: 50, button: 0, detail: 1 })
+			fireEvent.keyDown(page, { key: 'a' })
+			fireEvent.click(screen.getByRole('button', { name: 'Take control' }))
+			await waitFor(() => expect(api.command).toHaveBeenCalledOnce())
+			expect(sentCommands()).toEqual([{ type: 'take-control' }])
+
+			await emit(status({ state: 'running', url: 'http://localhost:5173/', driver: { kind: 'user' } }))
+			expect(screen.queryByText('Claude is using the browser')).toBeNull()
+			expect(screen.getByRole('status')).toHaveTextContent("You're in control")
+			fireEvent.keyDown(page, { key: 'b' })
+			await waitFor(() => expect(inputs()).toEqual([{ type: 'key', action: 'down', key: 'b', modifiers: 0 }]))
+		})
+
+		it('names Codex when it drives, and Done hands the page back', async () => {
+			await running({ kind: 'agent', agent: 'codex' })
+			expect(screen.getByText('Codex is using the browser')).toBeVisible()
+			await emit(status({ state: 'running', url: 'http://localhost:5173/', driver: { kind: 'user' } }))
+			fireEvent.click(screen.getByRole('button', { name: 'Done' }))
+			await waitFor(() => expect(sentCommands()).toEqual([{ type: 'release-control' }]))
+		})
 	})
 })

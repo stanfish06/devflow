@@ -12,6 +12,15 @@ export class BrowserNotRunningError extends Data.TaggedError('BrowserNotRunningE
 	}
 }
 
+/** The user took control of the browser, and kept it longer than an agent call waits. */
+export class BrowserUserInControlError extends Data.TaggedError('BrowserUserInControlError')<{
+	readonly taskId: string
+}> {
+	override get message() {
+		return 'The user is controlling the browser. Try again shortly.'
+	}
+}
+
 /** The browser cannot reach into the task's sandbox right now; `reason` says why and what to do. */
 export class BrowserSandboxUnavailableError extends Data.TaggedError('BrowserSandboxUnavailableError')<{
 	readonly taskId: string
