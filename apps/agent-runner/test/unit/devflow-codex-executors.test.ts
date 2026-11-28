@@ -20,9 +20,13 @@ import {
 	UNSUPPORTED_AGENT_MESSAGE,
 } from '@/devflow/codex-app-server'
 import { type VmLease, vmManager } from '@/devflow/vm-sandbox'
+import { BrowserService } from '@/effects/services/browser/browser.service'
+import { GithubCredentials } from '@/effects/services/github-credentials/github-credentials.service'
+
+import { makeFakeBrowserService } from '../mocks/browser.mock'
 
 afterEach(async () => {
-	await Promise.all(['session', 'receiver'].map(closeCodexAppServer))
+	await Promise.all(['session', 'receiver', 'browser-session'].map(closeCodexAppServer))
 })
 
 /** Only `session.id`, `session.provider` and `orpc.sessions.update` are read on the fail-fast path. */
@@ -501,4 +505,214 @@ test('Stop during artifact upload skips the remaining files and the workflow rea
 		vi.unstubAllEnvs()
 		rmSync(dir, { recursive: true, force: true })
 	}
+})
+
+/**
+ * A fake app-server whose every turn calls the given dynamic tools in order through
+ * `item/tool/call`, logs devflow's replies to tool-replies.jsonl, and reports each call as a
+ * completed `dynamicToolCall` item carrying the reply, as Codex does.
+ */
+function installBrowserTestAppServer(dir: string, calls: ReadonlyArray<{ tool: string; arguments: unknown }>) {
+	writeFileSync(
+		join(dir, 'codex'),
+		`#!/usr/bin/env node
+const fs = require('node:fs')
+const calls = ${JSON.stringify(calls)}
+const send = (message) => console.log(JSON.stringify(message))
+const waiting = new Map()
+let nextId = 1000
+const callTool = (tool, args) => new Promise((resolve) => {
+	const id = nextId++
+	waiting.set(id, resolve)
+	send({ id, method: 'item/tool/call', params: { threadId: 'thread', turnId: 'turn', callId: 'call-' + id, namespace: null, tool, arguments: args } })
+})
+require('node:readline').createInterface({ input: process.stdin }).on('line', async (line) => {
+	const message = JSON.parse(line)
+	if (message.id !== undefined && message.method === undefined) return waiting.get(message.id)?.(message)
+	const { id, method, params } = message
+	if (id === undefined) return
+	fs.appendFileSync('requests.jsonl', JSON.stringify({ method, params }) + '\\n')
+	if (method !== 'turn/start') return send({ id, result: { thread: { id: 'thread' } } })
+	send({ id, result: { turn: { id: 'turn' } } })
+	for (const [index, call] of calls.entries()) {
+		const reply = await callTool(call.tool, call.arguments)
+		fs.appendFileSync('tool-replies.jsonl', JSON.stringify({ tool: call.tool, reply }) + '\\n')
+		const result = reply.result ?? {}
+		send({ method: 'item/completed', params: { item: {
+			type: 'dynamicToolCall', id: 'call-' + index, namespace: null, tool: call.tool, arguments: call.arguments,
+			status: reply.error ? 'failed' : 'completed', contentItems: result.contentItems ?? null, success: result.success ?? false,
+		} } })
+	}
+	send({ method: 'turn/completed', params: { turn: { status: 'completed' } } })
+})
+`,
+		{ mode: 0o700 },
+	)
+	vi.stubEnv('PATH', dir + delimiter + process.env.PATH)
+	vi.stubEnv('DEVFLOW_AGENT_SANDBOX', 'none')
+	vi.stubEnv('DEVFLOW_DAEMON_FORCE_LOCAL_PLUGIN', 'true')
+}
+
+const readJsonLines = (path: string) =>
+	readFileSync(path, 'utf8')
+		.trim()
+		.split('\n')
+		.map((line) => JSON.parse(line))
+
+describe('Codex task browser', () => {
+	test.each([
+		{ enabled: true, thread: null },
+		{ enabled: true, thread: 'existing-thread' },
+		{ enabled: false, thread: null },
+	])('browser tools with the experiment $enabled on thread $thread', async ({ enabled, thread }) => {
+		const dir = mkdtempSync(join(tmpdir(), 'devflow-codex-browser-'))
+		try {
+			installBrowserTestAppServer(dir, [
+				{ tool: 'devflow_browser_start', arguments: {} },
+				{ tool: 'devflow_browser_navigate', arguments: { url: 'localhost:5173' } },
+			])
+			vi.stubEnv('HOME', dir)
+			const { browser, page } = makeFakeBrowserService()
+			page.currentTitle = 'Vite App'
+			const github = GithubCredentials.of({
+				prepare: () => Effect.succeed(null),
+				release: () => Effect.void,
+			} as unknown as GithubCredentials['Service'])
+			const runPromise = vi.fn((effect: Effect.Effect<unknown, unknown, BrowserService | GithubCredentials>) =>
+				Effect.runPromise(
+					effect.pipe(
+						Effect.provideService(BrowserService, browser),
+						Effect.provideService(GithubCredentials, github),
+					),
+				),
+			)
+			const task = { id: 'task', sandbox: 'none' }
+			const create = vi.fn(async () => ({}))
+			const settings = vi.fn(async () => ({ agentBrowserEnabled: enabled }))
+			const ctx = {
+				session: {
+					id: 'browser-session',
+					provider: 'codex',
+					task_id: task.id,
+					working_directory: dir,
+					coding_agent_session_id: thread,
+					prompt: 'open the dev server',
+				},
+				interruptState: await createInterruptState(),
+				services: {
+					daemonRuntime: { runPromise },
+					orpc: {
+						settings: { get: settings },
+						sessions: {
+							update: vi.fn(),
+							workflowSkill: vi.fn(async () => ({ skill: null, conversation: [] })),
+							events: { create },
+						},
+					},
+					collections: {
+						tasks: { get: () => task },
+						sessions: {
+							get: () => ({ status: 'running' }),
+							subscribeChanges: () => ({ unsubscribe: vi.fn() }),
+						},
+					},
+					syncService: { ensureTaskSync: async () => null },
+				},
+			} as unknown as SessionContext
+			await executeCodelayerSlot(ctx, thread ? 'browser-session' : undefined)
+
+			const requests = readJsonLines(join(dir, 'requests.jsonl'))
+			expect(requests.find((rpc) => rpc.method === 'initialize').params.capabilities).toEqual({
+				experimentalApi: true,
+			})
+			const opened = requests.find((rpc) => rpc.method === (thread ? 'thread/resume' : 'thread/start')).params
+			if (enabled && !thread) {
+				expect(opened.dynamicTools.map((tool: { name: string }) => tool.name)).toEqual([
+					'devflow_browser_start',
+					'devflow_browser_stop',
+					'devflow_browser_status',
+					'devflow_browser_navigate',
+					'devflow_browser_snapshot',
+				])
+			} else {
+				// A resumed thread keeps the tools it started with; thread/resume cannot add any.
+				expect(opened).not.toHaveProperty('dynamicTools')
+			}
+
+			const replies = readJsonLines(join(dir, 'tool-replies.jsonl'))
+			if (!enabled) {
+				// A thread that started with the tools can still call them after the user turns the experiment off.
+				for (const { reply } of replies) {
+					expect(reply.result).toEqual({
+						success: false,
+						contentItems: [
+							{ type: 'inputText', text: expect.stringContaining('task browser is turned off') },
+						],
+					})
+				}
+				expect(page.visited).toEqual([])
+				expect(create).toHaveBeenCalledWith(
+					expect.objectContaining({
+						eventType: 'tool_result',
+						toolResultForId: 'call-1',
+						toolResultContent: expect.stringContaining('task browser is turned off'),
+					}),
+				)
+				return
+			}
+			expect(replies.map(({ reply }) => reply.result.success)).toEqual([true, true])
+			expect(replies[1].reply.result.contentItems).toEqual([
+				{ type: 'inputText', text: expect.stringContaining('Opened http://localhost:5173/') },
+			])
+			expect(page.visited).toEqual(['http://localhost:5173/'])
+			// No approval row: the fake services have no approvals collection to write one to.
+			expect(create).toHaveBeenCalledWith(
+				expect.objectContaining({
+					eventType: 'tool_call',
+					toolCallId: 'call-1',
+					toolName: 'mcp__browser__navigate',
+					toolInputJson: { url: 'localhost:5173' },
+				}),
+			)
+			expect(create).toHaveBeenCalledWith(
+				expect.objectContaining({
+					eventType: 'tool_result',
+					toolResultForId: 'call-1',
+					toolResultContent: expect.stringMatching(
+						/^Opened http:\/\/localhost:5173\/\nStatus: 200\nTitle: Vite App$/,
+					),
+				}),
+			)
+			expect(create).toHaveBeenCalledWith(
+				expect.objectContaining({ eventType: 'tool_call', toolName: 'mcp__browser__start' }),
+			)
+		} finally {
+			vi.unstubAllEnvs()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
+	test('a session without a task gets no browser tools', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'devflow-codex-browser-taskless-'))
+		try {
+			installTestAppServer(dir)
+			const settings = vi.fn(async () => ({ agentBrowserEnabled: true }))
+			const ctx = {
+				session: { id: 'browser-session', provider: 'codex', working_directory: dir, prompt: 'hello' },
+				interruptState: await createInterruptState(),
+				services: {
+					daemonRuntime: { runPromise: vi.fn().mockResolvedValue(null) },
+					orpc: { settings: { get: settings }, sessions: { update: vi.fn(), events: { create: vi.fn() } } },
+					collections: { sessions: { subscribeChanges: () => ({ unsubscribe: vi.fn() }) } },
+				},
+			} as unknown as SessionContext
+			await executeCodelayerSlot(ctx)
+			const start = readJsonLines(join(dir, 'requests.jsonl')).find((rpc) => rpc.method === 'thread/start')
+			expect(start.params).not.toHaveProperty('dynamicTools')
+			expect(settings).not.toHaveBeenCalled()
+		} finally {
+			vi.unstubAllEnvs()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
 })
