@@ -238,9 +238,111 @@ function summarizeBrowserStep(tool: string, step: ToolStep): StepSummary | null 
 				meta: null,
 			}
 		}
+		case 'back':
+		case 'forward':
+		case 'reload': {
+			// "Went back to http://localhost:5173/", "Reloaded http://localhost:5173/"
+			const verbs = {
+				back: ['Went back to', 'Went back', 'Going back'],
+				forward: ['Went forward to', 'Went forward', 'Going forward'],
+				reload: ['Reloaded', 'Reloaded the page', 'Reloading the page'],
+			} as const
+			const [to, past, present] = verbs[tool]
+			const page = displayUrl(
+				step.isError ? null : (step.result?.match(/^(?:Went (?:back|forward) to|Reloaded) (\S+)/)?.[1] ?? null),
+			)
+			return page
+				? { icon: 'globe', verb: to, target: page, meta: null }
+				: { icon: 'globe', verb: done ? past : present, target: null, meta: null }
+		}
+		case 'wait_for': {
+			const ms = typeof step.input.ms === 'number' ? step.input.ms : null
+			const target = str(step.input.text) ?? displayUrl(str(step.input.url)) ?? (ms === null ? null : `${ms} ms`)
+			return {
+				icon: 'globe',
+				verb: verb(ms === null ? 'Waited for' : 'Waited', 'Waiting for'),
+				target,
+				meta: null,
+			}
+		}
+		case 'console': {
+			// "Console errors on the current page: 2."
+			const errors = Number(step.result?.match(/^Console errors on the current page: (\d+)\./)?.[1] ?? 0)
+			return {
+				icon: 'globe',
+				verb: verb('Read the console', 'Reading the console'),
+				target: null,
+				meta: errors > 0 ? plural(errors, 'error') : null,
+			}
+		}
+		case 'network': {
+			const failed = Number(step.result?.match(/^Failed requests on the current page: (\d+)\./)?.[1] ?? 0)
+			return {
+				icon: 'globe',
+				verb: step.input.failedOnly
+					? verb('Checked failed requests', 'Checking failed requests')
+					: verb('Checked network requests', 'Checking network requests'),
+				target: null,
+				meta: failed > 0 ? `${failed} failed` : null,
+			}
+		}
+		case 'click':
+			return { icon: 'globe', verb: verb('Clicked', 'Clicking'), target: browserElement(step), meta: null }
+		case 'type':
+			return { icon: 'globe', verb: verb('Typed into', 'Typing into'), target: browserElement(step), meta: null }
+		case 'hover':
+			return {
+				icon: 'globe',
+				verb: verb('Hovered over', 'Hovering over'),
+				target: browserElement(step),
+				meta: null,
+			}
+		case 'press':
+			return { icon: 'globe', verb: verb('Pressed', 'Pressing'), target: str(step.input.key), meta: null }
+		case 'select': {
+			const element = browserElement(step)
+			return {
+				icon: 'globe',
+				verb: verb('Selected', 'Selecting'),
+				target: str(step.input.value),
+				meta: element ? `in ${element}` : null,
+			}
+		}
+		case 'resize': {
+			const { width, height } = step.input
+			const size = typeof width === 'number' && typeof height === 'number' ? `${width}×${height}` : null
+			return {
+				icon: 'globe',
+				verb: size
+					? verb('Resized the browser to', 'Resizing the browser to')
+					: verb('Resized the browser', 'Resizing the browser'),
+				target: size,
+				meta: null,
+			}
+		}
+		case 'evaluate': {
+			const expression = str(step.input.expression)?.trim().split('\n')[0] ?? null
+			return {
+				icon: 'globe',
+				verb: verb('Ran JavaScript', 'Running JavaScript'),
+				target: expression && expression.length > 60 ? `${expression.slice(0, 60)}…` : expression,
+				meta: null,
+			}
+		}
 		default:
 			return null
 	}
+}
+
+/**
+ * The element a browser action targeted, as people name it: `“Sign up” button`. The result names
+ * it as the page snapshot did (`Clicked button "Sign up" [ref=e5]`); without that, its ref.
+ */
+function browserElement(step: ToolStep): string | null {
+	const firstLine = step.isError ? null : (step.result?.split('\n')[0] ?? null)
+	const named = firstLine?.match(/ ([a-z]+)(?: "((?:[^"\\]|\\.)*)")? \[ref=[^\]]+\]/)
+	if (named?.[1]) return named[2] ? `“${named[2]}” ${named[1]}` : named[1]
+	return str(step.input.ref)
 }
 
 /**

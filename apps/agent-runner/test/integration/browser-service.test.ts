@@ -64,8 +64,51 @@ const SIGNUP_PAGE = `<!doctype html>
 	<a href="/about">About us</a>
 </body></html>`
 
+/** A form whose page logs an error and makes a failing request and a missing image as it loads. */
+const FORM_PAGE = `<!doctype html>
+<html><head><title>Join</title></head>
+<body>
+	<h1>Join the beta</h1>
+	<form action="/welcome" method="get">
+		<label>Email <input name="email" type="email"></label>
+		<label>Plan <select name="plan"><option value="free">Free</option><option value="pro">Pro</option></select></label>
+		<button type="submit">Join</button>
+	</form>
+	<a href="/about" title="Read about us">About us</a>
+	<img src="/missing.png" alt="logo">
+	<script>
+		console.error('boom on load')
+		console.warn('careful')
+		fetch('/api/fail').catch(() => undefined)
+	</script>
+</body></html>`
+
 function startStaticServer(): Promise<Server> {
 	const server = createServer((request, response) => {
+		const url = new URL(request.url ?? '/', 'http://localhost')
+		if (url.pathname === '/form') {
+			response.writeHead(200, { 'content-type': 'text/html' })
+			response.end(FORM_PAGE)
+			return
+		}
+		if (url.pathname === '/welcome') {
+			response.writeHead(200, { 'content-type': 'text/html' })
+			const who = `${url.searchParams.get('email')} (${url.searchParams.get('plan')})`
+			response.end(
+				`<title>Welcome</title><p id="who"></p><script>setTimeout(() => { document.getElementById('who').textContent = 'Welcome ' + ${JSON.stringify(who)} }, 300)</script>`,
+			)
+			return
+		}
+		if (url.pathname === '/api/fail') {
+			response.writeHead(500, { 'content-type': 'application/json' })
+			response.end('{"error":"nope"}')
+			return
+		}
+		if (url.pathname === '/missing.png') {
+			response.writeHead(404)
+			response.end()
+			return
+		}
 		if (request.url === '/whoami') {
 			response.writeHead(200, { 'content-type': 'text/html' })
 			response.end(`<title>Who</title><p>cookie: ${request.headers.cookie ?? 'none'}</p>`)
@@ -177,8 +220,106 @@ describe.skipIf(!ENABLED)('task browser with real Chromium', () => {
 			url: `${origin}/signup`,
 			title: 'Sign up',
 			driver: { kind: 'agent', agent: 'claude' },
+			diagnostics: { consoleErrors: 0, failedRequests: 0 },
 		})
 		expect(statuses.at(-1)).toEqual({ state: 'stopped' })
+	}, 120_000)
+
+	test('fills and submits a form with refs, and reads the console and network', async () => {
+		const refOf = (snapshot: string, pattern: RegExp) => {
+			const ref = snapshot.match(pattern)?.[1]
+			if (!ref) throw new Error(`no ${pattern} in\n${snapshot}`)
+			return ref
+		}
+		await call('start')
+		const opened = await call('navigate', { url: `${origin}/form` })
+		expect(opened.isError).toBe(false)
+		expect(opened.text).toContain(`Opened ${origin}/form`)
+
+		// The script's fetch finishes after the load event, so wait for it to be counted.
+		const deadline = Date.now() + 10_000
+		while (Date.now() < deadline) {
+			const counts = (await Effect.runPromise(browser.status(TASK_ID))).diagnostics
+			if ((counts?.failedRequests ?? 0) >= 2) break
+			await new Promise((resolveWait) => setTimeout(resolveWait, 100))
+		}
+		const diagnostics = (await Effect.runPromise(browser.status(TASK_ID))).diagnostics
+		expect(diagnostics?.failedRequests).toBe(2)
+		// Chromium logs each failed resource as a console error too, besides the page's own.
+		expect(diagnostics?.consoleErrors).toBeGreaterThanOrEqual(1)
+
+		const consoleResult = await call('console')
+		expect(consoleResult.text).toContain(`--- loaded ${origin}/form ---`)
+		expect(consoleResult.text).toMatch(/\[error\] boom on load \(http:\/\/localhost:\d+\/form:\d+\)/)
+		expect(consoleResult.text).toContain('[warning] careful')
+		const network = await call('network', { failedOnly: true })
+		expect(network.text).toContain(`GET ${origin}/api/fail → 500 (fetch)`)
+		expect(network.text).toContain(`GET ${origin}/missing.png → 404 (image)`)
+		expect(network.text).not.toContain(`${origin}/form →`)
+		expect((await call('network')).text).toContain(`GET ${origin}/form → 200 (document)`)
+
+		const snapshot = (await call('snapshot')).text
+		const email = refOf(snapshot, /textbox "Email" \[ref=((?:f\d+)?e\d+)\]/)
+		const plan = refOf(snapshot, /combobox "Plan" \[ref=((?:f\d+)?e\d+)\]/)
+		const join = refOf(snapshot, /button "Join" \[ref=((?:f\d+)?e\d+)\]/)
+		const about = refOf(snapshot, /link "About us" \[ref=((?:f\d+)?e\d+)\]/)
+
+		expect(await call('type', { ref: email, text: 'a@b.test' })).toEqual({
+			isError: false,
+			text: `Typed into textbox "Email" [ref=${email}]\nCall browser_snapshot to see the result.`,
+		})
+		expect((await call('select', { ref: plan, value: 'Pro' })).text).toMatch(
+			new RegExp(`^Selected "pro" in combobox "Plan" \\[ref=${plan}\\]`),
+		)
+		expect((await call('hover', { ref: about })).text).toMatch(/^Hovered over link "About us"/)
+		expect((await call('evaluate', { expression: 'document.querySelector("select").value' })).text).toBe('"pro"')
+
+		const clicked = await call('click', { ref: join })
+		expect(clicked.isError).toBe(false)
+		expect(clicked.text).toContain(`Clicked button "Join" [ref=${join}]`)
+		expect(clicked.text).toContain(`The page is now ${origin}/welcome?email=a%40b.test&plan=pro (Welcome).`)
+		expect(clicked.text).toContain('Refs from earlier snapshots no longer apply')
+
+		expect(await call('wait_for', { text: 'Welcome a@b.test (pro)' })).toEqual({
+			isError: false,
+			text: `"Welcome a@b.test (pro)" is on the page (${origin}/welcome?email=a%40b.test&plan=pro).`,
+		})
+		const missing = await call('wait_for', { text: 'Never shown', timeoutMs: 300 })
+		expect(missing.isError).toBe(true)
+		expect(missing.text).toContain('"Never shown" did not appear within 0.3 s.')
+
+		// The form's refs went with its page.
+		expect(await call('click', { ref: join })).toEqual({
+			isError: true,
+			text: `Element ref ${join} is stale. Call browser_snapshot again.`,
+		})
+
+		expect((await call('back')).text).toContain(`Went back to ${origin}/form`)
+		expect((await call('forward')).text).toContain(`Went forward to ${origin}/welcome`)
+		expect((await call('reload')).text).toContain(`Reloaded ${origin}/welcome`)
+
+		await call('navigate', { url: `${origin}/form` })
+		const again = (await call('snapshot')).text
+		const field = refOf(again, /textbox "Email" \[ref=((?:f\d+)?e\d+)\]/)
+		await call('click', { ref: field })
+		expect((await call('press', { key: 'x' })).text).toBe('Pressed x\nCall browser_snapshot to see the result.')
+		expect((await call('evaluate', { expression: 'document.querySelector("input").value' })).text).toBe('"x"')
+
+		expect((await call('resize', { width: 390, height: 844 })).text).toBe(
+			'Resized the viewport from 1280×800 to 390×844.',
+		)
+		expect(
+			(
+				await call('evaluate', {
+					expression:
+						'(async () => { await new Promise((r) => setTimeout(r, 10)); return [innerWidth, innerHeight] })()',
+				})
+			).text,
+		).toBe('[\n  390,\n  844\n]')
+		const thrown = await call('evaluate', { expression: 'missingFunction()' })
+		expect(thrown.isError).toBe(true)
+		expect(thrown.text).toContain('missingFunction is not defined')
+		await call('stop')
 	}, 120_000)
 
 	test('takes viewport and full-page JPEG screenshots and keeps them as task artifacts', async () => {

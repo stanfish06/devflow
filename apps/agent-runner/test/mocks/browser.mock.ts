@@ -1,16 +1,23 @@
 import type { BrowserEvent, BrowserInputEvent } from '@devflow/api-contract/lib/browser'
 import { Effect, Layer, Stream } from 'effect'
 
-import type {
-	BrowserLaunchOptions,
-	BrowserLauncher,
-	BrowserNavigation,
-	BrowserPage,
-	BrowserScreenshot,
-	BrowserScreenshotOptions,
-	LaunchedBrowser,
+import {
+	type BrowserActionResult,
+	type BrowserLaunchOptions,
+	type BrowserLauncher,
+	type BrowserNavigation,
+	type BrowserPage,
+	type BrowserPageAction,
+	type BrowserScreenshot,
+	type BrowserScreenshotOptions,
+	type BrowserViewport,
+	type BrowserWaitCondition,
+	DEFAULT_BROWSER_VIEWPORT,
+	type LaunchedBrowser,
 } from '@/browser/browser-launcher'
+import { PageDiagnostics } from '@/browser/page-diagnostics'
 import type { Screencast, ScreencastFrame } from '@/browser/screencast'
+import { describeRef, staleRefError } from '@/browser/snapshot'
 import { BrowserNotRunningError } from '@/effects/services/browser/browser.errors'
 import { BrowserService } from '@/effects/services/browser/browser.service'
 
@@ -86,6 +93,10 @@ export class FakeBrowserPage implements BrowserPage {
 	readonly visited: string[] = []
 	/** Replaces the default navigation, for errors and redirects. */
 	onGoto: ((url: string) => Promise<BrowserNavigation>) | undefined
+	readonly diagnostics = new PageDiagnostics()
+	/** The pages `goto` opened, for back and forward. */
+	private history: string[] = []
+	private position = -1
 
 	url() {
 		return this.currentUrl
@@ -97,9 +108,15 @@ export class FakeBrowserPage implements BrowserPage {
 
 	async goto(url: string) {
 		this.visited.push(url)
-		if (this.onGoto) return this.onGoto(url)
-		this.currentUrl = url
-		return { url, status: 200 }
+		let navigation: BrowserNavigation
+		if (this.onGoto) navigation = await this.onGoto(url)
+		else {
+			this.currentUrl = url
+			navigation = { url, status: 200 }
+		}
+		this.history = [...this.history.slice(0, this.position + 1), this.currentUrl]
+		this.position = this.history.length - 1
+		return navigation
 	}
 
 	/** History moves, reloads and replayed inputs, in order: `back`, `reload`, `input:mouse`, … */
@@ -108,17 +125,69 @@ export class FakeBrowserPage implements BrowserPage {
 
 	goBack() {
 		this.actions.push('back')
-		return Promise.resolve()
+		return Promise.resolve(this.moveInHistory(-1))
 	}
 
 	goForward() {
 		this.actions.push('forward')
-		return Promise.resolve()
+		return Promise.resolve(this.moveInHistory(1))
 	}
 
 	reload() {
 		this.actions.push('reload')
+		return Promise.resolve({ url: this.currentUrl, status: 200 })
+	}
+
+	private moveInHistory(step: number): BrowserNavigation | null {
+		const target = this.history[this.position + step]
+		if (target === undefined) return null
+		this.position += step
+		this.currentUrl = target
+		return { url: target, status: 200 }
+	}
+
+	/** The agent's actions, in order. */
+	readonly acts: BrowserPageAction[] = []
+	/** Refs whose elements are gone, which the page rejects as stale. */
+	readonly staleRefs = new Set<string>()
+	/** Replaces the default action, for errors, navigations and console output. */
+	onAct: ((action: BrowserPageAction) => Promise<BrowserActionResult>) | undefined
+
+	async act(action: BrowserPageAction): Promise<BrowserActionResult> {
+		this.acts.push(action)
+		if ('ref' in action && this.staleRefs.has(action.ref)) throw staleRefError(action.ref)
+		if (this.onAct) return this.onAct(action)
+		const element = 'ref' in action ? describeRef(this.snapshotText, action.ref) : null
+		return action.type === 'select' ? { element, selected: [action.value] } : { element }
+	}
+
+	readonly waits: BrowserWaitCondition[] = []
+	/** Replaces the default wait, which resolves at once. */
+	onWaitFor: ((condition: BrowserWaitCondition, timeoutMs: number) => Promise<void>) | undefined
+
+	waitFor(condition: BrowserWaitCondition, timeoutMs: number) {
+		this.waits.push(condition)
+		return this.onWaitFor ? this.onWaitFor(condition, timeoutMs) : Promise.resolve()
+	}
+
+	size: BrowserViewport = DEFAULT_BROWSER_VIEWPORT
+
+	viewport() {
+		return this.size
+	}
+
+	resize(viewport: BrowserViewport) {
+		this.size = viewport
 		return Promise.resolve()
+	}
+
+	readonly evaluated: string[] = []
+	/** Answers evaluations; undefined by default. */
+	onEvaluate: ((expression: string) => Promise<unknown>) | undefined
+
+	evaluate(expression: string) {
+		this.evaluated.push(expression)
+		return this.onEvaluate ? this.onEvaluate(expression) : Promise.resolve(undefined)
 	}
 
 	dispatchInput(event: BrowserInputEvent) {

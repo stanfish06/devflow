@@ -89,7 +89,13 @@ export function BrowserPanel({ taskId }: { taskId: string }) {
 				) : null}
 			</div>
 			{state === 'running' ? (
-				<BrowserViewport taskId={taskId} title={status?.title} driver={driver} send={send} />
+				<BrowserViewport
+					taskId={taskId}
+					title={status?.title}
+					driver={driver}
+					diagnostics={status?.diagnostics}
+					send={send}
+				/>
 			) : (
 				<div className="browser-empty">
 					<BrowserIdle

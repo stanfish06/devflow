@@ -8,11 +8,29 @@ import type { Locator, Page } from 'playwright-core'
 /** Keeps a huge page from filling the agent's context; MCP results are capped at about 25k tokens. */
 export const SNAPSHOT_MAX_CHARS = 60_000
 
-const REF_PATTERN = /^(?:f\d+)?e\d+$/
+export const SNAPSHOT_REF_PATTERN = /^(?:f\d+)?e\d+$/
 
 export function isSnapshotRef(ref: string): boolean {
-	return REF_PATTERN.test(ref)
+	return SNAPSHOT_REF_PATTERN.test(ref)
 }
+
+/**
+ * A ref the page cannot resolve: not a ref at all, or one whose element is gone. Refs resolve only
+ * against the latest snapshot, and only while its element is still in the page, so a navigation,
+ * a re-render or a newer snapshot leaves the old refs stale.
+ */
+export class ElementRefError extends Error {
+	readonly ref: string
+
+	constructor(ref: string, message: string) {
+		super(message)
+		this.name = 'ElementRefError'
+		this.ref = ref
+	}
+}
+
+export const staleRefError = (ref: string) =>
+	new ElementRefError(ref, `Element ref ${ref} is stale. Call browser_snapshot again.`)
 
 export function takeAiSnapshot(page: Page, timeoutMs: number): Promise<string> {
 	return page.ariaSnapshot({ mode: 'ai', timeout: timeoutMs })
@@ -20,8 +38,39 @@ export function takeAiSnapshot(page: Page, timeoutMs: number): Promise<string> {
 
 /** The element behind a ref from the latest snapshot. */
 export function locatorForRef(page: Page, ref: string): Locator {
-	if (!isSnapshotRef(ref)) throw new Error(`"${ref}" is not an element ref. Refs look like e12.`)
+	if (!isSnapshotRef(ref)) throw new ElementRefError(ref, `"${ref}" is not an element ref. Refs look like e12.`)
 	return page.getByRef(ref)
+}
+
+/**
+ * The element behind a ref, checked first: an action on a ref that resolves to nothing would
+ * otherwise wait out its whole timeout before failing.
+ */
+export async function resolveRef(page: Page, ref: string): Promise<Locator> {
+	const locator = locatorForRef(page, ref)
+	if ((await locator.count()) === 0) throw staleRefError(ref)
+	return locator
+}
+
+const DESCRIPTION_MAX_CHARS = 100
+
+/**
+ * How the snapshot named a ref's element, e.g. `button "Sign up"`, or null when it does not list
+ * the ref. Taken from the snapshot text rather than the page, since snapshotting an element would
+ * replace the snapshot the refs resolve against.
+ */
+export function describeRef(snapshot: string, ref: string): string | null {
+	const marker = `[ref=${ref}]`
+	for (const line of snapshot.split('\n')) {
+		const at = line.indexOf(marker)
+		if (at < 0) continue
+		const description = line.slice(0, at).trim().replace(/^- /, '').trim()
+		if (description === '') return null
+		return description.length > DESCRIPTION_MAX_CHARS
+			? `${description.slice(0, DESCRIPTION_MAX_CHARS)}…`
+			: description
+	}
+	return null
 }
 
 export interface PageSnapshot {

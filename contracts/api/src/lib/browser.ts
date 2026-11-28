@@ -22,6 +22,17 @@ export const BrowserDriverSchema = z.discriminatedUnion('kind', [
 ])
 export type BrowserDriver = z.infer<typeof BrowserDriverSchema>
 
+/**
+ * Trouble on the page the browser shows, for the pane's footer: console errors (uncaught
+ * exceptions included) and requests that failed or got an HTTP error. Both count from the last
+ * page load; the agent reads the messages themselves with `browser_console` and `browser_network`.
+ */
+export const BrowserDiagnosticsSchema = z.object({
+	consoleErrors: z.number().int().nonnegative(),
+	failedRequests: z.number().int().nonnegative(),
+})
+export type BrowserDiagnostics = z.infer<typeof BrowserDiagnosticsSchema>
+
 export const BrowserStatusSchema = z.object({
 	state: BrowserStateSchema,
 	url: z.string().max(8_192).optional(),
@@ -30,6 +41,8 @@ export const BrowserStatusSchema = z.object({
 	error: z.string().max(2_048).optional(),
 	/** Who drives a running browser; absent reads as idle. */
 	driver: BrowserDriverSchema.optional(),
+	/** A running browser's page diagnostics; absent reads as none. */
+	diagnostics: BrowserDiagnosticsSchema.optional(),
 })
 export type BrowserStatus = z.infer<typeof BrowserStatusSchema>
 

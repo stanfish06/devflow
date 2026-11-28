@@ -1,4 +1,10 @@
-import type { BrowserAgent, BrowserDriver, BrowserEvent, BrowserInputEvent } from '@devflow/api-contract/lib/browser'
+import type {
+	BrowserAgent,
+	BrowserDiagnostics,
+	BrowserDriver,
+	BrowserEvent,
+	BrowserInputEvent,
+} from '@devflow/api-contract/lib/browser'
 import { Context, type Effect, type Stream } from 'effect'
 
 import type { BrowserPage } from '@/browser/browser-launcher'
@@ -11,7 +17,7 @@ import type {
 	BrowserUserInControlError,
 } from './browser.errors'
 
-export type { BrowserAgent, BrowserDriver } from '@devflow/api-contract/lib/browser'
+export type { BrowserAgent, BrowserDiagnostics, BrowserDriver } from '@devflow/api-contract/lib/browser'
 
 export type BrowserState = 'stopped' | 'starting' | 'running'
 
@@ -23,6 +29,8 @@ export interface BrowserStatus {
 	readonly error?: string
 	/** Who drives a running browser. */
 	readonly driver?: BrowserDriver
+	/** A running browser's console errors and failed requests on the current page. */
+	readonly diagnostics?: BrowserDiagnostics
 }
 
 /** The agent call that wants the page. */

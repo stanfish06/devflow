@@ -207,6 +207,27 @@ describe('BrowserPanel', () => {
 		}
 	})
 
+	it("counts the page's console errors and failed requests in the footer", async () => {
+		render(<BrowserPanel taskId={TASK_ID} />)
+		await waitFor(() => expect(api.watch).toHaveBeenCalled())
+		const url = 'http://localhost:5173/signup'
+		await emit(status({ state: 'running', url, diagnostics: { consoleErrors: 2, failedRequests: 1 } }))
+		expect(screen.getByText('2 console errors')).toHaveClass('err')
+		expect(screen.getByText('1 failed request')).toHaveClass('err')
+
+		await emit(status({ state: 'running', url, diagnostics: { consoleErrors: 0, failedRequests: 3 } }))
+		expect(screen.getByText('0 console errors')).not.toHaveClass('err')
+		expect(screen.getByText('3 failed requests')).toHaveClass('err')
+
+		// A status without diagnostics reads as a page without trouble.
+		await emit(status({ state: 'running', url }))
+		expect(screen.getByText('0 console errors')).toBeVisible()
+		expect(screen.getByText('0 failed requests')).not.toHaveClass('err')
+
+		await emit(status({ state: 'stopped' }))
+		expect(screen.queryByText(/console error/)).toBeNull()
+	})
+
 	describe('driving the page', () => {
 		/** A running page whose 1280×800 frame is drawn at half size in a 640×400 canvas box. */
 		const running = async (driver?: Extract<BrowserEvent, { type: 'status' }>['status']['driver']) => {

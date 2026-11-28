@@ -17,6 +17,7 @@ import { makeFakeBrowserLauncher } from '../mocks/browser.mock'
 
 const TASK_ID = '0196a7b2-5c1e-7000-8000-00000000a1b2'
 const OTHER_TASK_ID = '0196a7b2-5c1e-7000-8000-00000000c3d4'
+const NO_TROUBLE = { consoleErrors: 0, failedRequests: 0 }
 
 const withHome = <A, E>(use: (home: string) => Effect.Effect<A, E>) =>
 	Effect.acquireUseRelease(
@@ -79,7 +80,13 @@ describe('BrowserService', () => {
 				expect(yield* service.status(TASK_ID)).toEqual({ state: 'stopped' })
 
 				const status = yield* service.start(TASK_ID)
-				expect(status).toEqual({ state: 'running', url: 'about:blank', title: '', driver: { kind: 'idle' } })
+				expect(status).toEqual({
+					state: 'running',
+					url: 'about:blank',
+					title: '',
+					driver: { kind: 'idle' },
+					diagnostics: NO_TROUBLE,
+				})
 				expect(fake.installs()).toBe(1)
 				expect(fake.launches).toHaveLength(1)
 				expect(fake.launches[0]?.profileDir).toBe(join(home, 'browser', TASK_ID, 'profile'))
@@ -114,6 +121,7 @@ describe('BrowserService', () => {
 					url: 'http://localhost:5173/',
 					title: 'Vite App',
 					driver: { kind: 'idle' },
+					diagnostics: NO_TROUBLE,
 				})
 				expect(second).toEqual(first)
 				expect(fake.launches).toHaveLength(1)
@@ -354,7 +362,13 @@ describe('BrowserService events', () => {
 				yield* settle
 				expect(statuses(events)).toEqual([
 					{ state: 'starting' },
-					{ state: 'running', url: 'about:blank', title: '', driver: { kind: 'idle' } },
+					{
+						state: 'running',
+						url: 'about:blank',
+						title: '',
+						driver: { kind: 'idle' },
+						diagnostics: NO_TROUBLE,
+					},
 					{ state: 'stopped' },
 				])
 				expect(events.every((event) => event.taskId === TASK_ID)).toBe(true)
@@ -400,7 +414,42 @@ describe('BrowserService events', () => {
 					url: 'http://localhost:5173/signup',
 					title: 'Sign up',
 					driver: { kind: 'idle' },
+					diagnostics: NO_TROUBLE,
 				})
+			}).pipe(Effect.scoped),
+		),
+	)
+
+	it.live("publishes the page's console errors and failed requests, at most once per interval", () =>
+		withHome((home) =>
+			Effect.gen(function* () {
+				const { service, fake } = yield* makeService(home)
+				const events = yield* collectEvents(service)
+				yield* service.start(TASK_ID)
+				const page = fake.launches[0]?.page
+				if (!page) throw new Error('no launch')
+				for (let index = 0; index < 20; index += 1) {
+					page.diagnostics.recordConsole({ level: 'error', text: `boom ${index}` })
+				}
+				page.diagnostics.recordConsole({ level: 'warning', text: 'deprecated' })
+				page.diagnostics.recordRequest({
+					method: 'GET',
+					url: 'http://localhost:5173/api/me',
+					resourceType: 'fetch',
+					status: 500,
+					failure: null,
+				})
+				yield* Effect.sleep('400 millis')
+				const trouble = { consoleErrors: 20, failedRequests: 1 }
+				const running = statuses(events).filter((status) => status.state === 'running')
+				// The start, then one status for the whole burst.
+				expect(running.map((status) => status.diagnostics)).toEqual([NO_TROUBLE, trouble])
+				expect((yield* service.status(TASK_ID)).diagnostics).toEqual(trouble)
+
+				// A new document starts the counts again.
+				page.diagnostics.recordNavigation('http://localhost:5173/next')
+				yield* Effect.sleep('400 millis')
+				expect(statuses(events).at(-1)?.diagnostics).toEqual(NO_TROUBLE)
 			}).pipe(Effect.scoped),
 		),
 	)
@@ -483,7 +532,13 @@ describe('BrowserService events', () => {
 				expect(yield* service.list).toEqual([
 					{
 						taskId: TASK_ID,
-						status: { state: 'running', url: 'about:blank', title: '', driver: { kind: 'idle' } },
+						status: {
+							state: 'running',
+							url: 'about:blank',
+							title: '',
+							driver: { kind: 'idle' },
+							diagnostics: NO_TROUBLE,
+						},
 					},
 				])
 			}).pipe(Effect.scoped),

@@ -627,14 +627,29 @@ describe('Codex task browser', () => {
 			})
 			const opened = requests.find((rpc) => rpc.method === (thread ? 'thread/resume' : 'thread/start')).params
 			if (enabled && !thread) {
-				expect(opened.dynamicTools.map((tool: { name: string }) => tool.name)).toEqual([
-					'devflow_browser_start',
-					'devflow_browser_stop',
-					'devflow_browser_status',
-					'devflow_browser_navigate',
-					'devflow_browser_snapshot',
-					'devflow_browser_screenshot',
-				])
+				expect(opened.dynamicTools.map((tool: { name: string }) => tool.name)).toEqual(
+					[
+						'start',
+						'stop',
+						'status',
+						'navigate',
+						'back',
+						'forward',
+						'reload',
+						'wait_for',
+						'snapshot',
+						'screenshot',
+						'console',
+						'network',
+						'click',
+						'type',
+						'press',
+						'select',
+						'hover',
+						'resize',
+						'evaluate',
+					].map((name) => `devflow_browser_${name}`),
+				)
 			} else {
 				// A resumed thread keeps the tools it started with; thread/resume cannot add any.
 				expect(opened).not.toHaveProperty('dynamicTools')

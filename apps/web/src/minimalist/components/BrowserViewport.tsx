@@ -1,4 +1,4 @@
-import type { BrowserCommand } from '@devflow/api-contract/lib/browser'
+import type { BrowserCommand, BrowserDiagnostics } from '@devflow/api-contract/lib/browser'
 import {
 	type KeyboardEvent as ReactKeyboardEvent,
 	type MouseEvent as ReactMouseEvent,
@@ -18,6 +18,7 @@ import {
 	toFramePoint,
 	useTaskBrowserFrames,
 } from '@/minimalist/lib/browser'
+import { plural } from '@/minimalist/lib/format'
 
 type Send = (command: BrowserCommand, options?: { readonly silent?: boolean }) => Promise<boolean>
 
@@ -39,11 +40,14 @@ export function BrowserViewport({
 	taskId,
 	title,
 	driver,
+	diagnostics,
 	send,
 }: {
 	taskId: string
 	title?: string
 	driver: BrowserDriver
+	/** The page's console errors and failed requests, for the footer. */
+	diagnostics?: BrowserDiagnostics
 	send: Send
 }) {
 	const canvas = useRef<HTMLCanvasElement>(null)
@@ -224,7 +228,35 @@ export function BrowserViewport({
 					<ControlBadge onDone={() => void send({ type: 'release-control' }).catch(() => undefined)} />
 				) : null}
 			</div>
-			<div className="browser-foot mono">{size ? <span>{`${size.width}×${size.height}`}</span> : null}</div>
+			<div className="browser-foot mono">
+				{size ? <span>{`${size.width}×${size.height}`}</span> : null}
+				<PageTrouble diagnostics={diagnostics} />
+			</div>
+		</>
+	)
+}
+
+/**
+ * The page's console errors and failed requests since it loaded, in the warning color when there
+ * are any. The agent reads the messages themselves with its console and network tools.
+ */
+function PageTrouble({ diagnostics }: { diagnostics?: BrowserDiagnostics }) {
+	const consoleErrors = diagnostics?.consoleErrors ?? 0
+	const failedRequests = diagnostics?.failedRequests ?? 0
+	return (
+		<>
+			<span
+				className={consoleErrors > 0 ? 'err' : undefined}
+				title="Errors in the page's console since it loaded; ask the agent to read them"
+			>
+				{plural(consoleErrors, 'console error')}
+			</span>
+			<span
+				className={failedRequests > 0 ? 'err' : undefined}
+				title="Requests that failed or got an HTTP error since the page loaded"
+			>
+				{plural(failedRequests, 'failed request')}
+			</span>
 		</>
 	)
 }

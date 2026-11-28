@@ -60,6 +60,11 @@ export const AGENT_LEASE_LINGER = Duration.seconds(5)
 export const AGENT_LEASE_WAIT = Duration.seconds(30)
 /** The user's control ends after this long without input from the pane. */
 export const USER_CONTROL_IDLE = Duration.seconds(30)
+/**
+ * A page logging errors in a loop must not flood the relay: diagnostics changes are published at
+ * most this often, with the counts as they are by then.
+ */
+export const DIAGNOSTICS_PUBLISH_INTERVAL = Duration.millis(250)
 /** The user's navigations run in the background; this bounds how long one may take to commit. */
 const USER_NAVIGATION_TIMEOUT_MS = 30_000
 const USER_INPUT_TIMEOUT = Duration.seconds(5)
@@ -109,10 +114,12 @@ export interface BrowserServiceOptions {
 	readonly viewport?: BrowserViewport
 }
 
-/** What a running browser hangs off its page: the navigation listener and the screencast. */
+/** What a running browser hangs off its page: the navigation and diagnostics listeners and the screencast. */
 interface Attachments {
 	unwatch: () => void
 	screencast: Screencast | null
+	/** A diagnostics change is waiting to be published. */
+	diagnosticsPending: boolean
 }
 
 type Entry =
@@ -197,6 +204,7 @@ export const makeBrowserService = (options: BrowserServiceOptions) =>
 						url: browser.page.url(),
 						title,
 						driver: driverOfLease(leases.get(taskId)),
+						diagnostics: browser.page.diagnostics.counts(),
 					}),
 				),
 			)
@@ -226,9 +234,33 @@ export const makeBrowserService = (options: BrowserServiceOptions) =>
 		 * frame is not dropped. A browser without a live view still works for the agent, so a failed
 		 * screencast is only logged.
 		 */
+		/** Publishes new diagnostics counts once the interval passes, however many changes came in it. */
+		const publishDiagnostics = (taskId: string, browser: LaunchedBrowser, attachments: Attachments) => {
+			if (attachments.diagnosticsPending) return
+			attachments.diagnosticsPending = true
+			Effect.runFork(
+				Effect.sleep(DIAGNOSTICS_PUBLISH_INTERVAL).pipe(
+					Effect.andThen(
+						Effect.sync(() => {
+							attachments.diagnosticsPending = false
+							publishRunning(taskId, browser)
+						}),
+					),
+					Effect.forkIn(scope),
+				),
+			)
+		}
+
 		const attach = (taskId: string, browser: LaunchedBrowser, attachments: Attachments) =>
 			Effect.gen(function* () {
-				attachments.unwatch = browser.page.onNavigated(() => publishRunning(taskId, browser))
+				const unwatchNavigation = browser.page.onNavigated(() => publishRunning(taskId, browser))
+				const unwatchDiagnostics = browser.page.diagnostics.onChange(() =>
+					publishDiagnostics(taskId, browser, attachments),
+				)
+				attachments.unwatch = () => {
+					unwatchNavigation()
+					unwatchDiagnostics()
+				}
 				attachments.screencast = yield* Effect.tryPromise(() =>
 					browser.page.startScreencast((frame) => publishFrame(taskId, browser, frame)),
 				).pipe(
@@ -499,7 +531,11 @@ export const makeBrowserService = (options: BrowserServiceOptions) =>
 								logger.warn({ taskId, error }, 'Could not close the task browser network bridge'),
 							)
 					})
-					const attachments: Attachments = { unwatch: () => undefined, screencast: null }
+					const attachments: Attachments = {
+						unwatch: () => undefined,
+						screencast: null,
+						diagnosticsPending: false,
+					}
 					entries.set(taskId, { state: 'running', browser, bridge, attachments })
 					yield* attach(taskId, browser, attachments)
 					yield* Effect.logInfo('Task browser started').pipe(Effect.annotateLogs({ taskId, sandbox }))

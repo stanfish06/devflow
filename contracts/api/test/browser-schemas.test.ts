@@ -64,6 +64,19 @@ describe('browser relay schemas', () => {
 		).toBe(false)
 	})
 
+	test("a running status counts the page's console errors and failed requests", () => {
+		const diagnostics = { consoleErrors: 2, failedRequests: 1 }
+		expect(BrowserStatusSchema.parse({ state: 'running', diagnostics })).toEqual({ state: 'running', diagnostics })
+		expect(
+			BrowserStatusSchema.safeParse({ state: 'running', diagnostics: { consoleErrors: -1, failedRequests: 0 } })
+				.success,
+		).toBe(false)
+		expect(
+			BrowserStatusSchema.safeParse({ state: 'running', diagnostics: { consoleErrors: 1.5, failedRequests: 0 } })
+				.success,
+		).toBe(false)
+	})
+
 	test.each([
 		{ type: 'start' },
 		{ type: 'stop' },

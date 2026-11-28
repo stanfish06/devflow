@@ -6,16 +6,24 @@
  *
  * Tools that act on or read the page run under the agent's driver lease (BrowserService), so the
  * user's pane shows the agent at work, and they wait while the user has taken control. The
- * lifecycle tools (start, stop, status) never wait.
+ * lifecycle tools (start, stop, status) never wait, and neither do console and network: they read
+ * what the page already reported, not the page, so the agent can read them while the user
+ * reproduces a bug.
+ *
+ * Acting tools report what changed rather than a whole new snapshot: the page they led to, and
+ * the console errors and failed requests the action caused. The agent snapshots again when it
+ * needs the page.
  */
-import { Effect } from 'effect'
+import { Effect, Option } from 'effect'
 import * as z from 'zod'
 
 import { BrowserPageError, describeCause } from '@/effects/services/browser/browser.errors'
 import type { BrowserService, BrowserStatus } from '@/effects/services/browser/browser.service'
 
+import type { BrowserActionResult, BrowserNavigation, BrowserPage, BrowserPageAction } from './browser-launcher'
+import { type DiagnosticsCursor, formatConsole, formatNetwork, troubleHint } from './page-diagnostics'
 import type { ScreenshotStore } from './screenshot-store'
-import { formatSnapshot } from './snapshot'
+import { ElementRefError, formatSnapshot, SNAPSHOT_REF_PATTERN } from './snapshot'
 import { normalizeBrowserUrl } from './url'
 
 export { normalizeBrowserUrl } from './url'
@@ -41,7 +49,26 @@ export interface BrowserToolResult {
 /** The names Claude's calls carry (`mcp__browser__<name>`), under which Codex's are recorded too. */
 export const BROWSER_TOOL_EVENT_PREFIX = 'mcp__browser__'
 
-export type BrowserToolName = 'start' | 'stop' | 'status' | 'navigate' | 'snapshot' | 'screenshot'
+export type BrowserToolName =
+	| 'start'
+	| 'stop'
+	| 'status'
+	| 'navigate'
+	| 'back'
+	| 'forward'
+	| 'reload'
+	| 'wait_for'
+	| 'snapshot'
+	| 'screenshot'
+	| 'console'
+	| 'network'
+	| 'click'
+	| 'type'
+	| 'press'
+	| 'select'
+	| 'hover'
+	| 'resize'
+	| 'evaluate'
 
 /**
  * The result's text as both the model and the stored event get it: a screenshot adds a markdown
@@ -73,6 +100,14 @@ export interface BrowserTool {
 export const NAVIGATION_TIMEOUT_MS = 30_000
 export const SNAPSHOT_TIMEOUT_MS = 15_000
 export const SCREENSHOT_TIMEOUT_MS = 15_000
+/** How long an action waits for its element to be visible, enabled and still. */
+export const ACTION_TIMEOUT_MS = 10_000
+export const WAIT_FOR_DEFAULT_TIMEOUT_MS = 10_000
+export const WAIT_FOR_MAX_MS = 30_000
+export const EVALUATE_TIMEOUT_MS = 10_000
+/** An evaluate result past this is cut; the agent can evaluate a narrower expression. */
+export const EVALUATE_RESULT_MAX_CHARS = 20_000
+export const VIEWPORT_LIMITS = { minWidth: 240, maxWidth: 3_840, minHeight: 240, maxHeight: 2_400 } as const
 
 function defineBrowserTool<I extends z.ZodObject>(spec: BrowserToolSpec<I>): BrowserTool {
 	return {
@@ -105,6 +140,21 @@ const success = (text: string): BrowserToolResult => ({ isError: false, text })
 const failure = (text: string): BrowserToolResult => ({ isError: true, text })
 const failWith = (error: { readonly message: string }) => Effect.succeed(failure(error.message))
 
+/** A page call that failed; a ref the page cannot resolve says so plainly, with what to do. */
+const failPage = (error: BrowserPageError) =>
+	Effect.succeed(failure(error.cause instanceof ElementRefError ? error.cause.message : error.message))
+
+const isTimeout = (cause: unknown) => cause instanceof Error && cause.name === 'TimeoutError'
+
+/** One Playwright call on the page; its failure names what the agent was doing. */
+const onPage = <A>(ctx: BrowserToolContext, action: string, run: () => Promise<A>) =>
+	Effect.tryPromise({
+		try: run,
+		catch: (cause) => new BrowserPageError({ taskId: ctx.taskId, action, cause }),
+	})
+
+const pageTitle = (page: BrowserPage) => Effect.tryPromise(() => page.title()).pipe(Effect.orElseSucceed(() => ''))
+
 function describeStatus(status: BrowserStatus): string {
 	switch (status.state) {
 		case 'stopped':
@@ -130,6 +180,25 @@ const asAgent = (browser: BrowserServiceShape, ctx: BrowserToolContext, effect: 
 	browser
 		.withAgentLease({ taskId: ctx.taskId, sessionId: ctx.sessionId, agent: ctx.agent }, effect)
 		.pipe(Effect.catchTag('BrowserUserInControlError', failWith))
+
+/** A page the agent opened, went back or forward to, or reloaded: where it is, and any trouble. */
+const describeNavigation = (
+	page: BrowserPage,
+	verb: string,
+	navigation: BrowserNavigation,
+	before: DiagnosticsCursor,
+) =>
+	Effect.gen(function* () {
+		const title = yield* pageTitle(page)
+		const lines = [
+			`${verb} ${navigation.url}`,
+			`Status: ${navigation.status ?? 'none'}`,
+			`Title: ${title || '(untitled)'}`,
+		]
+		const trouble = troubleHint(page.diagnostics.countSince(before))
+		if (trouble) lines.push(trouble)
+		return lines.join('\n')
+	})
 
 function navigationHint(error: BrowserPageError): string {
 	const text = describeCause(error.cause)
@@ -188,19 +257,11 @@ const navigate = defineBrowserTool({
 			ctx,
 			Effect.gen(function* () {
 				const page = yield* browser.page(ctx.taskId)
-				const navigation = yield* Effect.tryPromise({
-					try: () => page.goto(target.url, NAVIGATION_TIMEOUT_MS),
-					catch: (cause) =>
-						new BrowserPageError({ taskId: ctx.taskId, action: `Opening ${target.url}`, cause }),
-				})
-				const title = yield* Effect.tryPromise(() => page.title()).pipe(Effect.orElseSucceed(() => ''))
-				return success(
-					[
-						`Opened ${navigation.url}`,
-						`Status: ${navigation.status ?? 'none'}`,
-						`Title: ${title || '(untitled)'}`,
-					].join('\n'),
+				const before = page.diagnostics.cursor()
+				const navigation = yield* onPage(ctx, `Opening ${target.url}`, () =>
+					page.goto(target.url, NAVIGATION_TIMEOUT_MS),
 				)
+				return success(yield* describeNavigation(page, 'Opened', navigation, before))
 			}).pipe(
 				Effect.catchTags({
 					BrowserNotRunningError: failWith,
@@ -291,4 +352,392 @@ const screenshot = defineBrowserTool({
 		),
 })
 
-export const BROWSER_TOOLS: ReadonlyArray<BrowserTool> = [start, stop, status, navigate, snapshot, screenshot]
+/** Back, forward and reload: the agent waits for the page to load, as after browser_navigate. */
+const historyTool = (
+	name: 'back' | 'forward' | 'reload',
+	description: string,
+	verb: string,
+	action: string,
+	move: (page: BrowserPage) => Promise<BrowserNavigation | null>,
+) =>
+	defineBrowserTool({
+		name,
+		description,
+		input: z.object({}),
+		run: (browser, ctx) =>
+			asAgent(
+				browser,
+				ctx,
+				Effect.gen(function* () {
+					const page = yield* browser.page(ctx.taskId)
+					const before = page.diagnostics.cursor()
+					const navigation = yield* onPage(ctx, action, () => move(page))
+					if (navigation === null) {
+						return failure(`There is no page to go ${name} to in this browser's history.`)
+					}
+					return success(yield* describeNavigation(page, verb, navigation, before))
+				}).pipe(
+					Effect.catchTags({
+						BrowserNotRunningError: failWith,
+						BrowserPageError: (error) =>
+							Effect.succeed(failure(`${error.message}${navigationHint(error)}`)),
+					}),
+				),
+			),
+	})
+
+const back = historyTool(
+	'back',
+	"Go back one page in this task's browser history, like the browser's Back button, and wait for the page to load.",
+	'Went back to',
+	'Going back',
+	(page) => page.goBack(NAVIGATION_TIMEOUT_MS, 'load'),
+)
+
+const forward = historyTool(
+	'forward',
+	"Go forward one page in this task's browser history, like the browser's Forward button, and wait for the page to load.",
+	'Went forward to',
+	'Going forward',
+	(page) => page.goForward(NAVIGATION_TIMEOUT_MS, 'load'),
+)
+
+const reload = historyTool(
+	'reload',
+	"Reload the page in this task's browser and wait for it to load, e.g. to pick up a change the dev server does not hot-reload.",
+	'Reloaded',
+	'Reloading',
+	(page) => page.reload(NAVIGATION_TIMEOUT_MS, 'load'),
+)
+
+const seconds = (ms: number) => `${Math.round(ms / 100) / 10} s`
+
+const waitFor = defineBrowserTool({
+	name: 'wait_for',
+	description:
+		"Wait in this task's browser until some text is visible on the page, until the page URL contains a string, or for a fixed time. Give exactly one of text, url or ms. Use it after an action whose result appears later, such as a toast or a redirect.",
+	input: z
+		.object({
+			text: z.string().min(1).optional().describe('Wait until this text is visible on the page'),
+			url: z.string().min(1).optional().describe('Wait until the page URL contains this, e.g. /dashboard'),
+			ms: z
+				.number()
+				.int()
+				.min(1)
+				.max(WAIT_FOR_MAX_MS)
+				.optional()
+				.describe('Wait this many milliseconds, at most 30000'),
+			timeoutMs: z
+				.number()
+				.int()
+				.min(100)
+				.max(WAIT_FOR_MAX_MS)
+				.optional()
+				.describe('How long to wait for text or url before giving up; 10000 if not given'),
+		})
+		.refine((args) => [args.text, args.url, args.ms].filter((value) => value !== undefined).length === 1, {
+			message: 'Give exactly one of text, url or ms.',
+		}),
+	run: (browser, ctx, args) =>
+		asAgent(
+			browser,
+			ctx,
+			Effect.gen(function* () {
+				const page = yield* browser.page(ctx.taskId)
+				if (args.ms !== undefined) {
+					yield* Effect.sleep(args.ms)
+					return success(`Waited ${args.ms} ms. The page is ${page.url()}.`)
+				}
+				const timeoutMs = args.timeoutMs ?? WAIT_FOR_DEFAULT_TIMEOUT_MS
+				const condition = args.text !== undefined ? { text: args.text } : { url: args.url ?? '' }
+				const what = 'text' in condition ? `"${condition.text}"` : `a URL containing "${condition.url}"`
+				const outcome = yield* onPage(ctx, `Waiting for ${what}`, () =>
+					page.waitFor(condition, timeoutMs),
+				).pipe(
+					Effect.as<'found' | 'timeout'>('found'),
+					Effect.catchIf(
+						(error) => isTimeout(error.cause),
+						() => Effect.succeed<'found' | 'timeout'>('timeout'),
+					),
+				)
+				if (outcome === 'timeout') {
+					return failure(
+						'text' in condition
+							? `${what} did not appear within ${seconds(timeoutMs)}. The page is ${page.url()}; call browser_snapshot to see what it shows.`
+							: `The URL did not come to contain "${condition.url}" within ${seconds(timeoutMs)}. The page is ${page.url()}.`,
+					)
+				}
+				return success(
+					'text' in condition
+						? `${what} is on the page (${page.url()}).`
+						: `The page is ${page.url()}, which contains "${condition.url}".`,
+				)
+			}).pipe(Effect.catchTags({ BrowserNotRunningError: failWith, BrowserPageError: failPage })),
+		),
+})
+
+const consoleTool = defineBrowserTool({
+	name: 'console',
+	description:
+		"Read the console of this task's browser: errors, uncaught exceptions, warnings and logs, numbered, with a marker where each page started loading. Messages are kept across pages (the last 500). Pass since with the number a previous call ended on to read only newer messages.",
+	input: z.object({
+		since: z
+			.number()
+			.int()
+			.nonnegative()
+			.optional()
+			.describe('Only messages numbered above this; a previous result ends with the latest number'),
+	}),
+	run: (browser, ctx, args) =>
+		browser.page(ctx.taskId).pipe(
+			Effect.map((page) => success(formatConsole(page.diagnostics, args.since))),
+			Effect.catchTag('BrowserNotRunningError', failWith),
+		),
+})
+
+const network = defineBrowserTool({
+	name: 'network',
+	description:
+		"List the requests this task's browser made, newest last, with method, URL, HTTP status or network error, and resource type (the last 500 are kept). Pass failedOnly to list only the requests that failed or got an HTTP error status.",
+	input: z.object({
+		failedOnly: z.boolean().optional().describe('Only requests that failed or got a 4xx/5xx status'),
+	}),
+	run: (browser, ctx, args) =>
+		browser.page(ctx.taskId).pipe(
+			Effect.map((page) => success(formatNetwork(page.diagnostics, args.failedOnly ?? false))),
+			Effect.catchTag('BrowserNotRunningError', failWith),
+		),
+})
+
+const RefSchema = z
+	.string()
+	.regex(SNAPSHOT_REF_PATTERN, 'Refs look like e12, as browser_snapshot marks them: [ref=e12].')
+	.describe('The element ref from the latest browser_snapshot, e.g. e12')
+
+/** How a result names an element: as the snapshot did, with its ref, which the thread shows. */
+const subject = (element: string | null, ref: string) => (element ? `${element} [ref=${ref}]` : ref)
+
+/**
+ * Runs an action on the page and reports it: what was done, the page it led to, and the console
+ * errors and failed requests it caused.
+ */
+const actOnPage = (
+	browser: BrowserServiceShape,
+	ctx: BrowserToolContext,
+	label: string,
+	action: BrowserPageAction,
+	done: (result: BrowserActionResult) => string,
+) =>
+	asAgent(
+		browser,
+		ctx,
+		Effect.gen(function* () {
+			const page = yield* browser.page(ctx.taskId)
+			const url = page.url()
+			const before = page.diagnostics.cursor()
+			const result = yield* onPage(ctx, label, () => page.act(action, ACTION_TIMEOUT_MS))
+			return success(yield* describeAfterAction(page, done(result), url, before))
+		}).pipe(Effect.catchTags({ BrowserNotRunningError: failWith, BrowserPageError: failPage })),
+	)
+
+const describeAfterAction = (page: BrowserPage, done: string, urlBefore: string, before: DiagnosticsCursor) =>
+	Effect.gen(function* () {
+		const lines = [done]
+		const url = page.url()
+		const navigated = url !== urlBefore
+		if (navigated) lines.push(`The page is now ${url} (${(yield* pageTitle(page)) || 'untitled'}).`)
+		const trouble = troubleHint(page.diagnostics.countSince(before))
+		if (trouble) lines.push(trouble)
+		lines.push(
+			navigated
+				? 'Refs from earlier snapshots no longer apply; call browser_snapshot to read the new page.'
+				: 'Call browser_snapshot to see the result.',
+		)
+		return lines.join('\n')
+	})
+
+const click = defineBrowserTool({
+	name: 'click',
+	description:
+		"Click an element in this task's browser, by its ref from the latest browser_snapshot. Waits for the element to be visible and enabled, and for a page the click opens to load.",
+	input: z.object({ ref: RefSchema }),
+	run: (browser, ctx, args) =>
+		actOnPage(
+			browser,
+			ctx,
+			`Clicking ${args.ref}`,
+			{ type: 'click', ref: args.ref },
+			({ element }) => `Clicked ${subject(element, args.ref)}`,
+		),
+})
+
+const type = defineBrowserTool({
+	name: 'type',
+	description:
+		"Type text into a field in this task's browser, by its ref from the latest browser_snapshot. Replaces what the field holds. Set submit to press Enter afterwards, e.g. to submit a form.",
+	input: z.object({
+		ref: RefSchema,
+		text: z.string().max(100_000).describe('The text the field should hold'),
+		submit: z.boolean().optional().describe('Press Enter after typing'),
+	}),
+	run: (browser, ctx, args) =>
+		actOnPage(
+			browser,
+			ctx,
+			`Typing into ${args.ref}`,
+			{ type: 'type', ref: args.ref, text: args.text, submit: args.submit ?? false },
+			({ element }) => `Typed into ${subject(element, args.ref)}${args.submit ? ' and pressed Enter' : ''}`,
+		),
+})
+
+const press = defineBrowserTool({
+	name: 'press',
+	description:
+		"Press a key in this task's browser, on whatever has focus: Enter, Escape, Tab, ArrowDown, a character, or a combination such as Control+A or Shift+Tab.",
+	input: z.object({
+		key: z
+			.string()
+			.min(1)
+			.max(64)
+			.describe('A key name (Enter, Escape, ArrowLeft, a) or a combination (Control+A)'),
+	}),
+	run: (browser, ctx, args) =>
+		actOnPage(browser, ctx, `Pressing ${args.key}`, { type: 'press', key: args.key }, () => `Pressed ${args.key}`),
+})
+
+const select = defineBrowserTool({
+	name: 'select',
+	description:
+		"Choose an option of a <select> in this task's browser, by the select's ref from the latest browser_snapshot and the option's value or label.",
+	input: z.object({
+		ref: RefSchema,
+		value: z.string().describe("The option's value or its visible label"),
+	}),
+	run: (browser, ctx, args) =>
+		actOnPage(
+			browser,
+			ctx,
+			`Selecting "${args.value}" in ${args.ref}`,
+			{ type: 'select', ref: args.ref, value: args.value },
+			({ element, selected }) =>
+				`Selected ${(selected?.length ? selected : [args.value]).map((value) => `"${value}"`).join(', ')} in ${subject(element, args.ref)}`,
+		),
+})
+
+const hover = defineBrowserTool({
+	name: 'hover',
+	description:
+		"Move the mouse over an element in this task's browser, by its ref from the latest browser_snapshot, e.g. to open a menu or show a tooltip.",
+	input: z.object({ ref: RefSchema }),
+	run: (browser, ctx, args) =>
+		actOnPage(
+			browser,
+			ctx,
+			`Hovering over ${args.ref}`,
+			{ type: 'hover', ref: args.ref },
+			({ element }) => `Hovered over ${subject(element, args.ref)}`,
+		),
+})
+
+const resize = defineBrowserTool({
+	name: 'resize',
+	description:
+		"Resize the viewport of this task's browser, in CSS pixels, e.g. 390×844 to check a phone layout. It stays that size until resized again or the browser stops.",
+	input: z.object({
+		width: z
+			.number()
+			.int()
+			.min(VIEWPORT_LIMITS.minWidth)
+			.max(VIEWPORT_LIMITS.maxWidth)
+			.describe('Width in CSS pixels'),
+		height: z
+			.number()
+			.int()
+			.min(VIEWPORT_LIMITS.minHeight)
+			.max(VIEWPORT_LIMITS.maxHeight)
+			.describe('Height in CSS pixels'),
+	}),
+	run: (browser, ctx, args) =>
+		asAgent(
+			browser,
+			ctx,
+			Effect.gen(function* () {
+				const page = yield* browser.page(ctx.taskId)
+				const before = page.viewport()
+				yield* onPage(ctx, 'Resizing the viewport', () =>
+					page.resize({ width: args.width, height: args.height }),
+				)
+				return success(
+					`Resized the viewport from ${before.width}×${before.height} to ${args.width}×${args.height}.`,
+				)
+			}).pipe(Effect.catchTags({ BrowserNotRunningError: failWith, BrowserPageError: failPage })),
+		),
+})
+
+/** An evaluate result as the agent reads it: JSON where it can be, cut to a readable length. */
+export function formatEvaluateResult(value: unknown): string {
+	const text = serializeValue(value)
+	return text.length > EVALUATE_RESULT_MAX_CHARS
+		? `${text.slice(0, EVALUATE_RESULT_MAX_CHARS)}\n… (result truncated at ${EVALUATE_RESULT_MAX_CHARS} characters)`
+		: text
+}
+
+function serializeValue(value: unknown): string {
+	if (value === undefined) return 'undefined'
+	if (typeof value === 'bigint') return `${value}n`
+	try {
+		const json = JSON.stringify(value, null, 2)
+		if (json !== undefined) return json
+	} catch {
+		// A circular value: say what it is instead.
+	}
+	return `(a ${typeof value} that does not serialize to JSON)`
+}
+
+const evaluate = defineBrowserTool({
+	name: 'evaluate',
+	description:
+		"Evaluate a JavaScript expression in the page of this task's browser and return its value as JSON, e.g. `document.title`, `localStorage.getItem('token')` or `(async () => { const r = await fetch('/api/me'); return r.status })()`. A promise is awaited, for up to 10 s. DOM nodes and functions do not serialize; return the data you need from them instead. Prefer browser_snapshot for reading the page.",
+	input: z.object({
+		expression: z.string().min(1).max(100_000).describe('The JavaScript expression to evaluate'),
+	}),
+	run: (browser, ctx, args) =>
+		asAgent(
+			browser,
+			ctx,
+			Effect.gen(function* () {
+				const page = yield* browser.page(ctx.taskId)
+				const value = yield* onPage(ctx, 'Evaluating the expression', () =>
+					page.evaluate(args.expression),
+				).pipe(Effect.timeoutOption(EVALUATE_TIMEOUT_MS))
+				if (Option.isNone(value)) {
+					return failure(
+						`The expression did not finish within ${seconds(EVALUATE_TIMEOUT_MS)}. If it awaits something, check that it ever settles.`,
+					)
+				}
+				return success(formatEvaluateResult(value.value))
+			}).pipe(Effect.catchTags({ BrowserNotRunningError: failWith, BrowserPageError: failPage })),
+		),
+})
+
+export const BROWSER_TOOLS: ReadonlyArray<BrowserTool> = [
+	start,
+	stop,
+	status,
+	navigate,
+	back,
+	forward,
+	reload,
+	waitFor,
+	snapshot,
+	screenshot,
+	consoleTool,
+	network,
+	click,
+	type,
+	press,
+	select,
+	hover,
+	resize,
+	evaluate,
+]

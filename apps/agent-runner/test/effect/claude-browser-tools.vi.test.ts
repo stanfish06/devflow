@@ -6,7 +6,13 @@ import { Effect, Exit, Scope } from 'effect'
 import { afterEach, beforeEach, describe, expect, test } from 'vitest'
 
 import { createBrowserMcpServer, createClaudeBrowserTools } from '@/agents/claudecode/mcp/browser-server'
-import { BROWSER_TOOLS, type BrowserToolContext, normalizeBrowserUrl } from '@/browser/browser-tools'
+import {
+	BROWSER_TOOLS,
+	type BrowserToolContext,
+	EVALUATE_RESULT_MAX_CHARS,
+	formatEvaluateResult,
+	normalizeBrowserUrl,
+} from '@/browser/browser-tools'
 import { makeNetworkBridge } from '@/browser/network-bridge'
 import { createScreenshotStore, type ScreenshotStore } from '@/browser/screenshot-store'
 import { BrowserTaskUnknownError, BrowserUserInControlError } from '@/effects/services/browser/browser.errors'
@@ -69,8 +75,28 @@ function tools(screenshots?: ScreenshotStore) {
 }
 
 describe('Claude browser tools', () => {
-	test('registers start, stop, status, navigate, snapshot and screenshot', () => {
-		const names = ['start', 'stop', 'status', 'navigate', 'snapshot', 'screenshot']
+	test('registers the whole tool set', () => {
+		const names = [
+			'start',
+			'stop',
+			'status',
+			'navigate',
+			'back',
+			'forward',
+			'reload',
+			'wait_for',
+			'snapshot',
+			'screenshot',
+			'console',
+			'network',
+			'click',
+			'type',
+			'press',
+			'select',
+			'hover',
+			'resize',
+			'evaluate',
+		]
 		expect([...tools().byName.keys()]).toEqual(names)
 		expect(BROWSER_TOOLS.map((tool) => tool.name)).toEqual(names)
 		expect(tools().byName.get('navigate')?.inputSchema).toHaveProperty('url')
@@ -222,6 +248,22 @@ describe('Claude browser tools', () => {
 		}
 		expect(await byName.get('navigate')?.handler({ url: 'http://localhost:5173' }, {})).toEqual(expected)
 		expect(await byName.get('snapshot')?.handler({}, {})).toEqual(expected)
+		const pageCalls: Array<[string, Record<string, unknown>]> = [
+			['back', {}],
+			['forward', {}],
+			['reload', {}],
+			['wait_for', { ms: 10 }],
+			['click', { ref: 'e5' }],
+			['type', { ref: 'e3', text: 'a@b.test' }],
+			['press', { key: 'Enter' }],
+			['select', { ref: 'e7', value: 'pro' }],
+			['hover', { ref: 'e5' }],
+			['resize', { width: 390, height: 844 }],
+			['evaluate', { expression: 'document.title' }],
+		]
+		for (const [name, args] of pageCalls) {
+			expect(await byName.get(name)?.handler(args as never, {}), name).toEqual(expected)
+		}
 	})
 
 	test('status says when the user has taken control', async () => {
@@ -325,6 +367,308 @@ describe('Claude browser tools', () => {
 		)
 		expect(result.isError).toBe(true)
 		expect(result.text).toContain('Invalid arguments for browser_navigate')
+	})
+})
+
+const SIGNUP_SNAPSHOT = [
+	'- heading "Sign up" [level=1] [ref=e2]',
+	'- textbox "Email" [ref=e3]',
+	'- combobox "Plan" [ref=e7]:',
+	'  - option "Free" [selected]',
+	'  - option "Pro"',
+	'- button "Create account" [ref=e5] [cursor=pointer]',
+].join('\n')
+
+/** Starts the browser on the signup page, snapshotted, and returns the tools and the page. */
+async function onSignupPage() {
+	const { call } = tools()
+	await call('start')
+	const page = fake.launches[0]?.page
+	if (!page) throw new Error('no launch')
+	page.snapshotText = SIGNUP_SNAPSHOT
+	await call('navigate', { url: 'http://localhost:5173/signup' })
+	page.currentTitle = 'Sign up'
+	await call('snapshot')
+	return { call, page }
+}
+
+const text = (result: { content: ReadonlyArray<{ type: string; text?: string }> }) =>
+	result.content.map((block) => block.text ?? '').join('\n')
+
+describe('Claude browser navigation tools', () => {
+	test('back, forward and reload report the page they land on', async () => {
+		const { call } = tools()
+		await call('start')
+		expect(await call('back')).toEqual({
+			content: [{ type: 'text', text: "There is no page to go back to in this browser's history." }],
+			isError: true,
+		})
+		await call('navigate', { url: 'http://localhost:5173/' })
+		await call('navigate', { url: 'http://localhost:5173/signup' })
+		expect(text(await call('back'))).toBe('Went back to http://localhost:5173/\nStatus: 200\nTitle: (untitled)')
+		expect(text(await call('forward'))).toBe(
+			'Went forward to http://localhost:5173/signup\nStatus: 200\nTitle: (untitled)',
+		)
+		expect((await call('forward')).isError).toBe(true)
+		expect(text(await call('reload'))).toBe('Reloaded http://localhost:5173/signup\nStatus: 200\nTitle: (untitled)')
+		expect(fake.launches[0]?.page.actions).toEqual(['back', 'back', 'forward', 'forward', 'reload'])
+	})
+
+	test('navigate says when the page reported errors while it loaded', async () => {
+		const { call } = tools()
+		await call('start')
+		const page = fake.launches[0]?.page
+		if (!page) throw new Error('no launch')
+		page.diagnostics.recordConsole({ level: 'error', text: 'an error from before' })
+		page.onGoto = async (url) => {
+			page.currentUrl = url
+			page.diagnostics.recordNavigation(url)
+			page.diagnostics.recordException('TypeError: x is undefined')
+			page.diagnostics.recordRequest({
+				method: 'GET',
+				url: 'http://localhost:5173/api/me',
+				resourceType: 'fetch',
+				status: 401,
+				failure: null,
+			})
+			return { url, status: 200 }
+		}
+		expect(text(await call('navigate', { url: 'http://localhost:5173/' }))).toBe(
+			[
+				'Opened http://localhost:5173/',
+				'Status: 200',
+				'Title: (untitled)',
+				'The page reported 1 console error and 1 failed request; call browser_console or browser_network to read them.',
+			].join('\n'),
+		)
+	})
+
+	test('wait_for waits for text, a URL or a time, and reports a timeout', async () => {
+		const { call } = tools()
+		await call('start')
+		const page = fake.launches[0]?.page
+		if (!page) throw new Error('no launch')
+		page.currentUrl = 'http://localhost:5173/dashboard'
+		expect(text(await call('wait_for', { text: 'Welcome' }))).toBe(
+			'"Welcome" is on the page (http://localhost:5173/dashboard).',
+		)
+		expect(text(await call('wait_for', { url: '/dashboard' }))).toBe(
+			'The page is http://localhost:5173/dashboard, which contains "/dashboard".',
+		)
+		expect(text(await call('wait_for', { ms: 5 }))).toBe(
+			'Waited 5 ms. The page is http://localhost:5173/dashboard.',
+		)
+		expect(page.waits).toEqual([{ text: 'Welcome' }, { url: '/dashboard' }])
+
+		const timeouts: number[] = []
+		page.onWaitFor = (_condition, timeoutMs) => {
+			timeouts.push(timeoutMs)
+			const error = new Error(`locator.waitFor: Timeout ${timeoutMs}ms exceeded.`)
+			error.name = 'TimeoutError'
+			return Promise.reject(error)
+		}
+		expect(await call('wait_for', { text: 'Saved', timeoutMs: 2_000 })).toEqual({
+			content: [
+				{
+					type: 'text',
+					text: '"Saved" did not appear within 2 s. The page is http://localhost:5173/dashboard; call browser_snapshot to see what it shows.',
+				},
+			],
+			isError: true,
+		})
+		expect((await call('wait_for', { url: '/settings' })).isError).toBe(true)
+		expect(timeouts).toEqual([2_000, 10_000])
+	})
+
+	test('wait_for takes exactly one of text, url or ms', async () => {
+		const { call } = tools()
+		await call('start')
+		for (const args of [{}, { text: 'a', ms: 10 }, { url: '/a', text: 'b' }]) {
+			const result = await call('wait_for', args)
+			expect(result.isError).toBe(true)
+			expect(text(result)).toContain('Give exactly one of text, url or ms.')
+		}
+	})
+})
+
+describe('Claude browser console and network tools', () => {
+	test('need a running browser', async () => {
+		const { call } = tools()
+		const notRunning = {
+			content: [{ type: 'text', text: 'The task browser is not running. Call browser_start.' }],
+			isError: true,
+		}
+		expect(await call('console')).toEqual(notRunning)
+		expect(await call('network')).toEqual(notRunning)
+	})
+
+	test('read what the page reported, without taking the page from the user', async () => {
+		const { call } = tools()
+		await call('start')
+		const page = fake.launches[0]?.page
+		if (!page) throw new Error('no launch')
+		await Effect.runPromise(browser.takeControl(TASK_ID))
+		page.diagnostics.recordNavigation('http://localhost:5173/signup')
+		page.diagnostics.recordConsole({ level: 'error', text: 'Failed to load resource: 500' })
+		page.diagnostics.recordRequest({
+			method: 'POST',
+			url: 'http://localhost:5173/api/signup',
+			resourceType: 'fetch',
+			status: 500,
+			failure: null,
+		})
+		page.diagnostics.recordRequest({
+			method: 'GET',
+			url: 'http://localhost:5173/logo.svg',
+			resourceType: 'image',
+			status: 200,
+			failure: null,
+		})
+
+		expect(text(await call('console'))).toBe(
+			[
+				'Console errors on the current page: 1.',
+				'#1 --- loaded http://localhost:5173/signup ---',
+				'#2 [error] Failed to load resource: 500',
+				'Latest message: #2. Pass since: 2 to read only newer ones.',
+			].join('\n'),
+		)
+		expect(text(await call('console', { since: 2 }))).toBe(
+			'Console errors on the current page: 1.\nNo messages after #2.',
+		)
+		expect(text(await call('network', { failedOnly: true }))).toBe(
+			'Failed requests on the current page: 1.\n#1 POST http://localhost:5173/api/signup → 500 (fetch)',
+		)
+		expect(text(await call('network')).split('\n')).toHaveLength(3)
+		// The user kept control throughout.
+		expect((await Effect.runPromise(browser.status(TASK_ID))).driver).toEqual({ kind: 'user' })
+	})
+})
+
+describe('Claude browser acting tools', () => {
+	test('click names the element from the snapshot and drives the page as the agent', async () => {
+		const { call, page } = await onSignupPage()
+		await Effect.runPromise(browser.turnEnded(SESSION_ID))
+		expect(await call('click', { ref: 'e5' })).toEqual({
+			content: [
+				{
+					type: 'text',
+					text: 'Clicked button "Create account" [ref=e5]\nCall browser_snapshot to see the result.',
+				},
+			],
+		})
+		expect(page.acts.at(-1)).toEqual({ type: 'click', ref: 'e5' })
+		expect((await Effect.runPromise(browser.status(TASK_ID))).driver).toEqual({ kind: 'agent', agent: 'claude' })
+	})
+
+	test('an action reports the page it led to and the errors it caused', async () => {
+		const { call, page } = await onSignupPage()
+		page.diagnostics.recordConsole({ level: 'error', text: 'an error from before' })
+		page.onAct = async () => {
+			page.diagnostics.recordException('TypeError: plan is undefined')
+			page.currentUrl = 'http://localhost:5173/welcome'
+			page.currentTitle = 'Welcome'
+			return { element: 'button "Create account"' }
+		}
+		expect(text(await call('click', { ref: 'e5' }))).toBe(
+			[
+				'Clicked button "Create account" [ref=e5]',
+				'The page is now http://localhost:5173/welcome (Welcome).',
+				'The page reported 1 console error; call browser_console to read them.',
+				'Refs from earlier snapshots no longer apply; call browser_snapshot to read the new page.',
+			].join('\n'),
+		)
+	})
+
+	test('type, press, select and hover act on the page', async () => {
+		const { call, page } = await onSignupPage()
+		const after = '\nCall browser_snapshot to see the result.'
+		expect(text(await call('type', { ref: 'e3', text: 'a@b.test' }))).toBe(
+			`Typed into textbox "Email" [ref=e3]${after}`,
+		)
+		expect(text(await call('type', { ref: 'e3', text: 'c@d.test', submit: true }))).toBe(
+			`Typed into textbox "Email" [ref=e3] and pressed Enter${after}`,
+		)
+		expect(text(await call('press', { key: 'Escape' }))).toBe(`Pressed Escape${after}`)
+		expect(text(await call('select', { ref: 'e7', value: 'Pro' }))).toBe(
+			`Selected "Pro" in combobox "Plan" [ref=e7]${after}`,
+		)
+		expect(text(await call('hover', { ref: 'e5' }))).toBe(`Hovered over button "Create account" [ref=e5]${after}`)
+		// A ref the snapshot does not name still works; the result names it by ref.
+		expect(text(await call('click', { ref: 'e40' }))).toBe(`Clicked e40${after}`)
+		expect(page.acts).toEqual([
+			{ type: 'type', ref: 'e3', text: 'a@b.test', submit: false },
+			{ type: 'type', ref: 'e3', text: 'c@d.test', submit: true },
+			{ type: 'press', key: 'Escape' },
+			{ type: 'select', ref: 'e7', value: 'Pro' },
+			{ type: 'hover', ref: 'e5' },
+			{ type: 'click', ref: 'e40' },
+		])
+	})
+
+	test('a stale ref asks for a new snapshot; a malformed one is refused before the page', async () => {
+		const { call, page } = await onSignupPage()
+		page.staleRefs.add('e5')
+		expect(await call('click', { ref: 'e5' })).toEqual({
+			content: [{ type: 'text', text: 'Element ref e5 is stale. Call browser_snapshot again.' }],
+			isError: true,
+		})
+		const malformed = await call('click', { ref: 'button' })
+		expect(malformed.isError).toBe(true)
+		expect(text(malformed)).toContain('Refs look like e12')
+		expect(page.acts).toEqual([{ type: 'click', ref: 'e5' }])
+	})
+
+	test('a failed action is a tool error that says what was being done', async () => {
+		const { call, page } = await onSignupPage()
+		page.onAct = () => Promise.reject(new Error('locator.click: Timeout 10000ms exceeded.\nCall log:\n  - waiting'))
+		expect(await call('click', { ref: 'e5' })).toEqual({
+			content: [{ type: 'text', text: 'Clicking e5 failed: locator.click: Timeout 10000ms exceeded.' }],
+			isError: true,
+		})
+	})
+
+	test('resize changes the viewport within bounds', async () => {
+		const { call } = tools()
+		await call('start')
+		expect(text(await call('resize', { width: 390, height: 844 }))).toBe(
+			'Resized the viewport from 1280×800 to 390×844.',
+		)
+		expect(fake.launches[0]?.page.size).toEqual({ width: 390, height: 844 })
+		expect((await call('resize', { width: 10, height: 844 })).isError).toBe(true)
+		expect((await call('resize', { width: 390.5, height: 844 })).isError).toBe(true)
+	})
+
+	test('evaluate returns the value as JSON, and a thrown error as a tool error', async () => {
+		const { call, page } = await onSignupPage()
+		page.onEvaluate = async (expression) => {
+			if (expression === 'document.title') return 'Sign up'
+			if (expression === 'boom()') throw new Error('page.evaluate: ReferenceError: boom is not defined')
+			return { user: { id: 7 }, items: [1, 2] }
+		}
+		expect(text(await call('evaluate', { expression: 'document.title' }))).toBe('"Sign up"')
+		expect(text(await call('evaluate', { expression: 'window.state' }))).toBe(
+			'{\n  "user": {\n    "id": 7\n  },\n  "items": [\n    1,\n    2\n  ]\n}',
+		)
+		expect(await call('evaluate', { expression: 'boom()' })).toEqual({
+			content: [
+				{
+					type: 'text',
+					text: 'Evaluating the expression failed: page.evaluate: ReferenceError: boom is not defined',
+				},
+			],
+			isError: true,
+		})
+	})
+})
+
+describe('formatEvaluateResult', () => {
+	test('reads values as JSON and cuts long ones', () => {
+		expect(formatEvaluateResult(undefined)).toBe('undefined')
+		expect(formatEvaluateResult(null)).toBe('null')
+		expect(formatEvaluateResult(42)).toBe('42')
+		const long = formatEvaluateResult('x'.repeat(EVALUATE_RESULT_MAX_CHARS + 10))
+		expect(long).toContain(`(result truncated at ${EVALUATE_RESULT_MAX_CHARS} characters)`)
 	})
 })
 
