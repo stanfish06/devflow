@@ -633,6 +633,7 @@ describe('Codex task browser', () => {
 					'devflow_browser_status',
 					'devflow_browser_navigate',
 					'devflow_browser_snapshot',
+					'devflow_browser_screenshot',
 				])
 			} else {
 				// A resumed thread keeps the tools it started with; thread/resume cannot add any.

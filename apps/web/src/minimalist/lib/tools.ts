@@ -226,9 +226,30 @@ function summarizeBrowserStep(tool: string, step: ToolStep): StepSummary | null 
 				? { icon: 'globe', verb: verb('Read', 'Reading'), target: page, meta: null }
 				: { icon: 'globe', verb: verb('Read the page', 'Reading the page'), target: null, meta: null }
 		}
+		case 'screenshot': {
+			// "Screenshot of http://localhost:5173/signup (1280×800)"
+			const page = displayUrl(step.isError ? null : (step.result?.match(/^Screenshot of (\S+)/)?.[1] ?? null))
+			return {
+				icon: 'globe',
+				verb: page
+					? verb('Took a screenshot of', 'Taking a screenshot of')
+					: verb('Took a screenshot', 'Taking a screenshot'),
+				target: page,
+				meta: null,
+			}
+		}
 		default:
 			return null
 	}
+}
+
+/**
+ * The task artifact a browser screenshot was saved as. Its result references it as markdown,
+ * `![screenshot](.devflow/tasks/<slug>/browser/<session>/<NNN>-<page>.jpg)`, in place of the image.
+ */
+export function browserScreenshotPath(step: ToolStep): string | null {
+	if (step.name !== `${BROWSER_TOOL_PREFIX}screenshot` || step.isError) return null
+	return step.result?.match(/!\[screenshot\]\(([^)\s]+)\)/)?.[1] ?? null
 }
 
 /** A URL as people say it: `localhost:5173/signup`, without the scheme or a bare trailing slash. */

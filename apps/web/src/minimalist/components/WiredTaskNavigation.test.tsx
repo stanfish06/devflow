@@ -13,12 +13,17 @@ import { WiredTaskNavigation } from './WiredTaskNavigation'
 type NavigationSession = Pick<Session, 'id' | 'task_id' | 'title' | 'summary' | 'archived' | 'status' | 'labels'> &
 	Partial<Pick<Session, 'last_activity_at'>>
 
-const { useSync, data, updateTask, selectSession, closeTaskSidebarOnNarrow } = vi.hoisted(() => ({
+const { useSync, data, updateTask, selectSession, openView, closeTaskSidebarOnNarrow } = vi.hoisted(() => ({
 	useSync: vi.fn(),
 	selectSession: vi.fn(),
+	openView: vi.fn(),
 	closeTaskSidebarOnNarrow: vi.fn(),
 	updateTask: vi.fn(async () => ({})),
-	data: { sessions: [] as NavigationSession[], workflowType: 'oneshot' as TaskWorkflowType },
+	data: {
+		sessions: [] as NavigationSession[],
+		artifacts: [] as Array<{ id: string; file_name: string }>,
+		workflowType: 'oneshot' as TaskWorkflowType,
+	},
 }))
 vi.mock('./TaskDetails', () => ({ WiredTaskDetails: () => null }))
 vi.mock('@/orpc/client', () => ({ useApi: () => ({ client: { tasks: { update: updateTask } } }) }))
@@ -37,14 +42,14 @@ vi.mock('@/minimalist/lib/data', async (importOriginal) => ({
 		task: { id: 'task', name: 'Task name', workflow_type: data.workflowType },
 		sessions: data.sessions,
 	}),
-	useTaskArtifacts: () => [],
+	useTaskArtifacts: () => data.artifacts,
 	canReview: () => false,
 }))
 vi.mock('@tanstack/react-router', () => ({
 	Link: ({ children }: { children: ReactNode }) => <a href="#new-session">{children}</a>,
 }))
 vi.mock('@/minimalist/lib/task-navigation', () => ({
-	useTaskNavigation: () => ({ search: {}, selectSession }),
+	useTaskNavigation: () => ({ search: {}, selectSession, open: openView }),
 }))
 vi.mock('@/minimalist/lib/ui-state', () => ({
 	useUi: () => ({ closeTaskSidebarOnNarrow, toggleTaskSidebar: vi.fn() }),
@@ -79,6 +84,7 @@ function syncedSession(initial: NavigationSession) {
 
 afterEach(() => {
 	data.workflowType = 'oneshot'
+	data.artifacts = []
 	vi.unstubAllGlobals()
 })
 
@@ -201,6 +207,68 @@ describe('task navigation session names', () => {
 		fireEvent.keyDown(screen.getByRole('textbox', { name: 'Task name' }), { key: 'Escape' })
 		expect(screen.getByRole('heading', { name: 'Task name' })).toBeInTheDocument()
 		expect(updateTask).not.toHaveBeenCalled()
+	})
+})
+
+describe('task navigation browser screenshots', () => {
+	const session = (id: string, title: string): NavigationSession => ({
+		id,
+		task_id: 'task',
+		title,
+		summary: null,
+		archived: false,
+		status: 'ready_for_input',
+		labels: [],
+	})
+
+	it('keeps screenshots out of the artifact list, in a collapsed browser folder with a folder per session', async () => {
+		data.sessions = [
+			session('0196a7b2-5c1e-7000-8000-0000009f8e7d', 'Review UI'),
+			session('0196a7b2-5c1e-7000-8000-000000a1b2c3', 'Implement validation'),
+		]
+		data.artifacts = [
+			{ id: 'shot-3', file_name: 'browser/a1b2c3/004-signup.jpg' },
+			{ id: 'doc', file_name: '02-research-signup.md' },
+			{ id: 'shot-2', file_name: 'browser/a1b2c3/003-signup.jpg' },
+			{ id: 'shot-1', file_name: 'browser/9f8e7d/001-pricing.jpg' },
+		]
+		useSync.mockReturnValue({ sessionsCollection: syncedSession(data.sessions[0]!).collection })
+		render(<WiredTaskNavigation taskId="task" />)
+		const list = screen.getByRole('region', { name: 'Artifacts' })
+		expect(within(list).getByRole('button', { name: '02-research-signup.md' })).toBeInTheDocument()
+		expect(within(list).queryByRole('button', { name: /signup\.jpg/ })).toBeNull()
+
+		const folder = within(list).getByRole('button', { name: 'Browser screenshots, 3' })
+		expect(folder).toHaveAttribute('aria-expanded', 'false')
+		expect(within(list).queryByRole('button', { name: /\d screenshots?$/ })).toBeNull()
+		fireEvent.click(folder)
+		expect(folder).toHaveAttribute('aria-expanded', 'true')
+
+		// The newest session's folder opens with it, newest file first; the others stay folded.
+		const newest = within(list).getByRole('button', { name: 'Implement validation, 2 screenshots' })
+		expect(newest).toHaveAttribute('aria-expanded', 'true')
+		expect(newest).toHaveTextContent('a1b2c3 · Implement validation')
+		const files = within(within(list).getByRole('group', { name: 'Screenshots from Implement validation' }))
+			.getAllByRole('button')
+			.slice(1)
+			.map((row) => row.textContent)
+		expect(files).toEqual(['004-signup.jpg', '003-signup.jpg'])
+		const older = within(list).getByRole('button', { name: 'Review UI, 1 screenshot' })
+		expect(older).toHaveAttribute('aria-expanded', 'false')
+		expect(within(list).queryByRole('button', { name: '001-pricing.jpg' })).toBeNull()
+		fireEvent.click(older)
+		fireEvent.click(within(list).getByRole('button', { name: '001-pricing.jpg' }))
+		expect(openView).toHaveBeenCalledWith('artifact:shot-1')
+	})
+
+	it('shows no folder, and says there are no artifacts, without screenshots', () => {
+		data.sessions = []
+		useSync.mockReturnValue({
+			sessionsCollection: syncedSession(session('none', 'None')).collection,
+		})
+		render(<WiredTaskNavigation taskId="task" />)
+		expect(screen.queryByRole('button', { name: /^Browser screenshots/ })).toBeNull()
+		expect(screen.getByText('No artifacts yet')).toBeInTheDocument()
 	})
 })
 

@@ -4,7 +4,7 @@
  * runs one persistent Chromium context per task profile.
  */
 import type { BrowserInputEvent } from '@devflow/api-contract/lib/browser'
-import type { BrowserContext, Page } from 'playwright-core'
+import type { BrowserContext, Page, PageScreenshotOptions } from 'playwright-core'
 
 import { ensureChromium, loadPlaywright } from './browser-install'
 import { makeInputDispatcher } from './input'
@@ -43,6 +43,26 @@ export interface BrowserNavigation {
  */
 export type BrowserWaitUntil = 'load' | 'commit'
 
+export interface BrowserScreenshotOptions {
+	/** The whole page rather than the viewport, cut off at SCREENSHOT_MAX_HEIGHT. */
+	readonly fullPage: boolean
+	readonly timeoutMs: number
+}
+
+export interface BrowserScreenshot {
+	readonly jpeg: Uint8Array
+	readonly width: number
+	readonly height: number
+}
+
+/**
+ * A full-page screenshot stops this far down. Models scale tall images down until the text is
+ * unreadable, and the Claude API refuses images over 8000 px on a side.
+ */
+export const SCREENSHOT_MAX_HEIGHT = 4_000
+/** JPEG quality: small enough for the model's image budget, sharp enough to read text. */
+export const SCREENSHOT_QUALITY = 75
+
 /** The one page of a task browser. */
 export interface BrowserPage {
 	url(): string
@@ -56,6 +76,8 @@ export interface BrowserPage {
 	dispatchInput(event: BrowserInputEvent): Promise<void>
 	/** An AI snapshot with `[ref=eN]` markers (snapshot.ts). */
 	snapshot(timeoutMs: number): Promise<string>
+	/** A JPEG of the viewport, or of the page from the top. */
+	screenshot(options: BrowserScreenshotOptions): Promise<BrowserScreenshot>
 	/**
 	 * Streams the page as JPEG frames while it repaints (screencast.ts). One screencast at a time;
 	 * it follows the page if the page is reopened.
@@ -131,6 +153,32 @@ function makePageAdapter(context: BrowserContext, first: Page): BrowserPage {
 		},
 		dispatchInput: async (event) => input.dispatch(await current(), event),
 		snapshot: async (timeoutMs) => takeAiSnapshot(await current(), timeoutMs),
+		screenshot: async ({ fullPage, timeoutMs }) => {
+			const target = await current()
+			const viewport = target.viewportSize() ?? DEFAULT_BROWSER_VIEWPORT
+			let size = { width: viewport.width, height: viewport.height }
+			if (fullPage) {
+				// A string, since the daemon has no DOM types; it runs in the page.
+				const height = Number(
+					await target.evaluate(
+						'Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0)',
+					),
+				)
+				size = { width: viewport.width, height: Math.min(Math.max(height || 1, 1), SCREENSHOT_MAX_HEIGHT) }
+			}
+			const screenshotOptions: PageScreenshotOptions = {
+				type: 'jpeg',
+				quality: SCREENSHOT_QUALITY,
+				timeout: timeoutMs,
+			}
+			if (fullPage) {
+				// A clip past the viewport needs fullPage; the clip keeps very tall pages in bounds.
+				screenshotOptions.fullPage = true
+				screenshotOptions.clip = { x: 0, y: 0, width: size.width, height: size.height }
+			}
+			const jpeg = await target.screenshot(screenshotOptions)
+			return { jpeg: new Uint8Array(jpeg.buffer, jpeg.byteOffset, jpeg.byteLength), ...size }
+		},
 		startScreencast: async (onFrame) => {
 			const entry = { onFrame, running: startScreencast(await current(), onFrame) }
 			screencast = entry

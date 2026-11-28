@@ -59,20 +59,66 @@ describe('Codex dynamic tools', () => {
 })
 
 describe('Codex tool results', () => {
-	test('text becomes inputText, and a screenshot an inputImage data URL', () => {
+	test('text becomes inputText, and a screenshot an inputImage data URL after its artifact reference', () => {
 		expect(toCodexContentItems({ isError: false, text: 'Opened http://localhost:5173/' })).toEqual([
 			{ type: 'inputText', text: 'Opened http://localhost:5173/' },
 		])
+		const path = '.devflow/tasks/signup-form/browser/a1b2c3/001-home.jpg'
 		expect(
 			toCodexContentItems({
 				isError: false,
-				text: 'Screenshot',
-				image: { jpegBase64: 'AAAA', artifactPath: 'browser/a1b2c3/001-home.jpg' },
+				text: 'Screenshot of http://localhost:5173/ (1280×800)',
+				image: { jpegBase64: 'AAAA', artifactPath: path },
 			}),
 		).toEqual([
+			{ type: 'inputText', text: `Screenshot of http://localhost:5173/ (1280×800)\n![screenshot](${path})` },
+			{ type: 'inputImage', imageUrl: 'data:image/jpeg;base64,AAAA' },
+		])
+		// A screenshot that could not be kept has nothing to reference.
+		expect(toCodexContentItems({ isError: false, text: 'Screenshot', image: { jpegBase64: 'AAAA' } })).toEqual([
 			{ type: 'inputText', text: 'Screenshot' },
 			{ type: 'inputImage', imageUrl: 'data:image/jpeg;base64,AAAA' },
 		])
+	})
+
+	test('a screenshot call saves the artifact and records only its reference', async () => {
+		const { browser, page } = makeFakeBrowserService()
+		const saved: string[] = []
+		const screenshots = {
+			save: async ({ pageUrl }: { pageUrl: string }) => {
+				saved.push(pageUrl)
+				return {
+					fileName: 'browser/sion00/001-signup.jpg',
+					artifactPath: '.devflow/tasks/t/browser/sion00/001-signup.jpg',
+					uploaded: true,
+				}
+			},
+		}
+		await Effect.runPromise(runCodexBrowserTool(browser, context, 'devflow_browser_start', {}))
+		page.currentUrl = 'http://localhost:5173/signup'
+		const reply = await Effect.runPromise(
+			runCodexBrowserTool(browser, { ...context, screenshots }, 'devflow_browser_screenshot', {}),
+		)
+		expect(saved).toEqual(['http://localhost:5173/signup'])
+		expect(reply).toEqual({
+			success: true,
+			contentItems: [
+				{
+					type: 'inputText',
+					text: 'Screenshot of http://localhost:5173/signup (1280×800)\n![screenshot](.devflow/tasks/t/browser/sion00/001-signup.jpg)',
+				},
+				{
+					type: 'inputImage',
+					imageUrl: `data:image/jpeg;base64,${Buffer.from(page.screenshotBytes).toString('base64')}`,
+				},
+			],
+		})
+		const recorded = recordedBrowserToolCall({ tool: 'devflow_browser_screenshot', ...reply })
+		expect(recorded?.toolName).toBe('mcp__browser__screenshot')
+		expect(recorded?.result).toBe(
+			'Screenshot of http://localhost:5173/signup (1280×800)\n![screenshot](.devflow/tasks/t/browser/sion00/001-signup.jpg)',
+		)
+		expect(recorded?.result).not.toContain('base64')
 	})
 
 	test('runs a call against the task browser and reports failures as unsuccessful results', async () => {

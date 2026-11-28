@@ -14,12 +14,19 @@ import * as z from 'zod'
 
 import type { BrowserService } from '@/effects/services/browser/browser.service'
 
-import { BROWSER_TOOLS, type BrowserTool, type BrowserToolContext, type BrowserToolResult } from './browser-tools'
+import {
+	BROWSER_TOOL_EVENT_PREFIX,
+	BROWSER_TOOLS,
+	type BrowserTool,
+	type BrowserToolContext,
+	type BrowserToolResult,
+	resultText,
+} from './browser-tools'
 
 export const CODEX_BROWSER_TOOL_PREFIX = 'devflow_browser_'
 
 /** The name Claude's calls carry, which the recorded Codex calls share. */
-export const RECORDED_BROWSER_TOOL_PREFIX = 'mcp__browser__'
+export const RECORDED_BROWSER_TOOL_PREFIX = BROWSER_TOOL_EVENT_PREFIX
 
 /** A `thread/start` dynamic tool (Codex `DynamicToolSpec`, function variant). */
 export interface CodexDynamicTool {
@@ -76,9 +83,12 @@ export function toDynamicTools(): CodexDynamicTool[] {
 	}))
 }
 
-/** A tool result as Codex content: the text, then the screenshot as a data URL. */
+/**
+ * A tool result as Codex content: the text, then the screenshot as a data URL. The text carries the
+ * screenshot's artifact reference, which is all the recorded event keeps (recordedBrowserToolCall).
+ */
 export function toCodexContentItems(result: BrowserToolResult): CodexContentItem[] {
-	const items: CodexContentItem[] = [{ type: 'inputText', text: forCodex(result.text) }]
+	const items: CodexContentItem[] = [{ type: 'inputText', text: forCodex(resultText(result)) }]
 	if (result.image) {
 		items.push({ type: 'inputImage', imageUrl: `data:image/jpeg;base64,${result.image.jpegBase64}` })
 	}
@@ -113,6 +123,8 @@ export function recordedBrowserToolCall(item: {
 }): { readonly toolName: string; readonly input: unknown; readonly result: string } | null {
 	const spec = codexBrowserTool(item.tool)
 	if (!spec) return null
+	// Only the text is kept: a screenshot's data URL never reaches the stored events, and the text
+	// already references the screenshot's artifact.
 	const text = Array.isArray(item.contentItems)
 		? item.contentItems
 				.flatMap((entry: { type?: unknown; text?: unknown }) =>

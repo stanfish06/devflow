@@ -2009,6 +2009,16 @@
 		border-left: 2px solid var(--line-2);
 		white-space: pre-wrap;
 	}
+	/* A browser screenshot under its step, at the indent of the step's text. */
+	.step-shot {
+		margin: 2px 0 8px 22px;
+		max-width: min(100% - 22px, 560px);
+	}
+	.step-shot img {
+		max-height: 320px;
+		border: 1px solid var(--line-2);
+		border-radius: var(--r-sm);
+	}
 	.compact-divider {
 		display: flex;
 		align-items: center;
@@ -4542,6 +4552,18 @@
 	}
 	.task-nav .row.archived .t {
 		color: var(--fg-3);
+	}
+	/* The browser screenshots folder: a folder per session, then its files. */
+	.task-nav .row.browser-session {
+		padding-left: 24px;
+	}
+	.task-nav .row.browser-shot {
+		padding-left: 40px;
+		font-size: 12px;
+	}
+	.task-nav .row.browser-shot .i {
+		width: 13px;
+		height: 13px;
 	}
 	.task-content {
 		display: flex;

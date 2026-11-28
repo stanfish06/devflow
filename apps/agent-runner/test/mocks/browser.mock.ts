@@ -6,6 +6,8 @@ import type {
 	BrowserLauncher,
 	BrowserNavigation,
 	BrowserPage,
+	BrowserScreenshot,
+	BrowserScreenshotOptions,
 	LaunchedBrowser,
 } from '@/browser/browser-launcher'
 import type { Screencast, ScreencastFrame } from '@/browser/screencast'
@@ -127,6 +129,22 @@ export class FakeBrowserPage implements BrowserPage {
 
 	snapshot() {
 		return Promise.resolve(this.snapshotText)
+	}
+
+	/** The JPEG the next screenshot returns: a JPEG header, enough for content checks. */
+	screenshotBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
+	readonly screenshots: BrowserScreenshotOptions[] = []
+	/** Replaces the default screenshot, for errors. */
+	onScreenshot: ((options: BrowserScreenshotOptions) => Promise<BrowserScreenshot>) | undefined
+
+	screenshot(options: BrowserScreenshotOptions): Promise<BrowserScreenshot> {
+		this.screenshots.push(options)
+		if (this.onScreenshot) return this.onScreenshot(options)
+		return Promise.resolve({
+			jpeg: this.screenshotBytes,
+			width: 1280,
+			height: options.fullPage ? 2400 : 800,
+		})
 	}
 
 	/** The running screencast's frame sink; null while none runs. */

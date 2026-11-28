@@ -5,7 +5,7 @@
  * libatk, libgbm, ...), which `bunx playwright install-deps chromium` installs.
  */
 import { execFile } from 'node:child_process'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import { type AddressInfo, connect } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -20,6 +20,7 @@ import { makePlaywrightLauncher } from '../../src/browser/browser-launcher'
 import { browsersDir, devflowHome } from '../../src/browser/browser-paths'
 import { BROWSER_TOOLS, type BrowserToolContext, type BrowserToolName } from '../../src/browser/browser-tools'
 import { makeNetworkBridge, type NetworkBridge } from '../../src/browser/network-bridge'
+import { createScreenshotStore } from '../../src/browser/screenshot-store'
 import { DockerDialError } from '../../src/devflow/docker-sandbox'
 import { makeBrowserService } from '../../src/effects/services/browser/browser.layer'
 import type { BrowserService } from '../../src/effects/services/browser/browser.service'
@@ -170,8 +171,41 @@ describe.skipIf(!ENABLED)('task browser with real Chromium', () => {
 		expect(frames.map((frame) => frame.seq)).toEqual(frames.map((_, index) => (first?.seq ?? 0) + index))
 		const statuses = events.flatMap((event) => (event.type === 'status' ? [event.status] : []))
 		expect(statuses[0]).toEqual({ state: 'starting' })
-		expect(statuses).toContainEqual({ state: 'running', url: `${origin}/signup`, title: 'Sign up' })
+		// The navigation ran under the agent's lease, so its status names the agent as the driver.
+		expect(statuses).toContainEqual({
+			state: 'running',
+			url: `${origin}/signup`,
+			title: 'Sign up',
+			driver: { kind: 'agent', agent: 'claude' },
+		})
 		expect(statuses.at(-1)).toEqual({ state: 'stopped' })
+	}, 120_000)
+
+	test('takes viewport and full-page JPEG screenshots and keeps them as task artifacts', async () => {
+		const artifacts = join(home, 'artifacts')
+		const screenshots = createScreenshotStore({
+			uploader: null,
+			taskSlug: () => 'signup-form',
+			storagePath: (taskId) => join(artifacts, taskId),
+		})
+		const context = { ...CONTEXT, screenshots }
+		await call('start', {}, context)
+		await call('navigate', { url: `${origin}/signup` }, context)
+
+		const viewport = await call('screenshot', {}, context)
+		expect(viewport.isError).toBe(false)
+		expect(viewport.text).toBe(`Screenshot of ${origin}/signup (1280×800)`)
+		expect(viewport.image?.artifactPath).toBe('.devflow/tasks/signup-form/browser/ession/001-signup.jpg')
+		const jpeg = Buffer.from(viewport.image?.jpegBase64 ?? '', 'base64')
+		expect(jpeg.subarray(0, 3)).toEqual(Buffer.from([0xff, 0xd8, 0xff]))
+		expect(await readFile(join(artifacts, TASK_ID, 'browser/ession/001-signup.jpg'))).toEqual(jpeg)
+
+		const full = await call('screenshot', { fullPage: true }, context)
+		expect(full.isError).toBe(false)
+		// The page is shorter than the viewport, so the full page is one viewport tall.
+		expect(full.text).toMatch(new RegExp(`^Screenshot of ${origin}/signup \\(1280×\\d+, full page\\)$`))
+		expect(full.image?.artifactPath).toBe('.devflow/tasks/signup-form/browser/ession/002-signup.jpg')
+		await call('stop', {}, context)
 	}, 120_000)
 
 	test('the profile keeps cookies across a stop and start', async () => {

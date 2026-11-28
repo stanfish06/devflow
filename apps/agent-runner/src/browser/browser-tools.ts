@@ -14,6 +14,7 @@ import * as z from 'zod'
 import { BrowserPageError, describeCause } from '@/effects/services/browser/browser.errors'
 import type { BrowserService, BrowserStatus } from '@/effects/services/browser/browser.service'
 
+import type { ScreenshotStore } from './screenshot-store'
 import { formatSnapshot } from './snapshot'
 import { normalizeBrowserUrl } from './url'
 
@@ -23,16 +24,34 @@ export interface BrowserToolContext {
 	readonly taskId: string
 	readonly sessionId: string
 	readonly agent: 'claude' | 'codex'
+	/** Keeps screenshots as task artifacts; without it the model still sees them, but nothing is kept. */
+	readonly screenshots?: ScreenshotStore | undefined
 }
 
 export interface BrowserToolResult {
 	readonly isError: boolean
 	readonly text: string
-	/** A screenshot for the model; `artifactPath` is the task artifact the stored event references. */
-	readonly image?: { readonly jpegBase64: string; readonly artifactPath: string }
+	/**
+	 * A screenshot for the model. `artifactPath` is the task artifact the stored event references
+	 * instead of the image; it is missing when the screenshot could not be kept.
+	 */
+	readonly image?: { readonly jpegBase64: string; readonly artifactPath?: string | undefined }
 }
 
-export type BrowserToolName = 'start' | 'stop' | 'status' | 'navigate' | 'snapshot'
+/** The names Claude's calls carry (`mcp__browser__<name>`), under which Codex's are recorded too. */
+export const BROWSER_TOOL_EVENT_PREFIX = 'mcp__browser__'
+
+export type BrowserToolName = 'start' | 'stop' | 'status' | 'navigate' | 'snapshot' | 'screenshot'
+
+/**
+ * The result's text as both the model and the stored event get it: a screenshot adds a markdown
+ * reference to its artifact, which the thread renders as the image. Adapters send the image to the
+ * model separately and never store it.
+ */
+export function resultText(result: BrowserToolResult): string {
+	const path = result.image?.artifactPath
+	return path ? `${result.text}\n![screenshot](${path})` : result.text
+}
 
 type BrowserServiceShape = BrowserService['Service']
 
@@ -53,6 +72,7 @@ export interface BrowserTool {
 
 export const NAVIGATION_TIMEOUT_MS = 30_000
 export const SNAPSHOT_TIMEOUT_MS = 15_000
+export const SCREENSHOT_TIMEOUT_MS = 15_000
 
 function defineBrowserTool<I extends z.ZodObject>(spec: BrowserToolSpec<I>): BrowserTool {
 	return {
@@ -212,4 +232,63 @@ const snapshot = defineBrowserTool({
 		),
 })
 
-export const BROWSER_TOOLS: ReadonlyArray<BrowserTool> = [start, stop, status, navigate, snapshot]
+interface KeptScreenshot {
+	readonly artifactPath: string | undefined
+	/** Why the screenshot was not kept, for the agent. */
+	readonly note: string | null
+}
+
+/** Keeps the screenshot as a task artifact; a failure costs only the artifact, not the result. */
+const keepScreenshot = (ctx: BrowserToolContext, jpeg: Uint8Array, pageUrl: string): Effect.Effect<KeptScreenshot> => {
+	const store = ctx.screenshots
+	if (!store) return Effect.succeed({ artifactPath: undefined, note: null })
+	return Effect.tryPromise(() => store.save({ taskId: ctx.taskId, sessionId: ctx.sessionId, jpeg, pageUrl })).pipe(
+		Effect.map((saved): KeptScreenshot => ({ artifactPath: saved.artifactPath, note: null })),
+		Effect.catchCause((cause) =>
+			Effect.logWarning('Could not keep a browser screenshot').pipe(
+				Effect.annotateLogs({ taskId: ctx.taskId, cause }),
+				Effect.as({
+					artifactPath: undefined,
+					note: "It could not be saved to the task's artifacts, so the user does not see it.",
+				}),
+			),
+		),
+	)
+}
+
+const screenshot = defineBrowserTool({
+	name: 'screenshot',
+	description:
+		"Take a JPEG screenshot of the page in this task's browser and look at it: layout, styling, images, canvas. The user sees it in the conversation, and it is saved with the task. Prefer browser_snapshot for reading text and finding elements.",
+	input: z.object({
+		fullPage: z
+			.boolean()
+			.optional()
+			.describe('Capture the whole page from the top (up to 4000 px tall) instead of only the viewport'),
+	}),
+	run: (browser, ctx, args) =>
+		asAgent(
+			browser,
+			ctx,
+			Effect.gen(function* () {
+				const page = yield* browser.page(ctx.taskId)
+				const fullPage = args.fullPage ?? false
+				const shot = yield* Effect.tryPromise({
+					try: () => page.screenshot({ fullPage, timeoutMs: SCREENSHOT_TIMEOUT_MS }),
+					catch: (cause) =>
+						new BrowserPageError({ taskId: ctx.taskId, action: 'Taking a screenshot', cause }),
+				})
+				const url = page.url()
+				const { artifactPath, note } = yield* keepScreenshot(ctx, shot.jpeg, url)
+				const caption = `Screenshot of ${url} (${shot.width}×${shot.height}${fullPage ? ', full page' : ''})`
+				const result: BrowserToolResult = {
+					isError: false,
+					text: note ? `${caption}\n${note}` : caption,
+					image: { jpegBase64: Buffer.from(shot.jpeg).toString('base64'), artifactPath },
+				}
+				return result
+			}).pipe(Effect.catchTags({ BrowserNotRunningError: failWith, BrowserPageError: failWith })),
+		),
+})
+
+export const BROWSER_TOOLS: ReadonlyArray<BrowserTool> = [start, stop, status, navigate, snapshot, screenshot]

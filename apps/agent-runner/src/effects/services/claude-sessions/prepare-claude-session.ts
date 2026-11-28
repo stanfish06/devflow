@@ -18,6 +18,7 @@ import { createBrowserMcpServer } from '@/agents/claudecode/mcp/browser-server'
 import { createMcpServer } from '@/agents/claudecode/mcp/devflow-server'
 import { renderContextShardsPromptBlock } from '@/agents/shared/context-shards'
 import type { InterruptStateService } from '@/agents/shared/interrupt-state.service'
+import { createScreenshotStore } from '@/browser/screenshot-store'
 import { githubCredentialScope, isVmSandbox, sessionSandbox, waitForTaskSandbox } from '@/devflow/agent-sandbox'
 import { sandboxMountPaths } from '@/devflow/docker-sandbox'
 import { getArtifactSymlinkPath } from '@/lib/artifact-paths'
@@ -431,8 +432,12 @@ export function prepareClaudeRun(input: ExecuteClaudeSessionInput, configuration
 		// localhost in every sandbox (browser/network-bridge.ts).
 		const browser = yield* BrowserService
 		const runInDaemon = Effect.runPromiseWith(yield* Effect.context<never>())
+		// Its screenshots become task artifacts, which the thread shows in place of the image.
+		const screenshots = session.task_id
+			? createScreenshotStore({ uploader: syncManager ?? null, taskSlug: () => taskSlug })
+			: undefined
 		const browserServer = effectiveSettings.agentBrowserEnabled
-			? createBrowserMcpServer(browser, { taskId: session.task_id, sessionId }, runInDaemon)
+			? createBrowserMcpServer(browser, { taskId: session.task_id, sessionId, screenshots }, runInDaemon)
 			: null
 		const mcpServers: NonNullable<BuildClaudeQueryOptionsInput['mcpServers']> = {}
 		if (appServer) mcpServers.devflow = appServer

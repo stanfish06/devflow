@@ -36,6 +36,7 @@ import { Effect } from 'effect'
 import { getWorkflowRoutingContext } from '@/agents/claudecode/hooks/workflow-routing-hook'
 import { handleInterruptOutcome, subscribeToSessionInterrupt } from '@/agents/claudecode/interrupts'
 import type { ForkMeta, SessionContext, SessionExecutor, SessionForExecution } from '@/agents/shared/run-session'
+import type { BrowserToolContext } from '@/browser/browser-tools'
 import {
 	codexToolFailure,
 	isCodexBrowserTool,
@@ -43,6 +44,7 @@ import {
 	runCodexBrowserTool,
 	toDynamicTools,
 } from '@/browser/codex-adapter'
+import { createScreenshotStore } from '@/browser/screenshot-store'
 import { isVmSandbox, sessionSandbox, waitForTaskSandbox, whileLaunching } from '@/devflow/agent-sandbox'
 import { CodexSessionClosedError, CodexSessionProcesses } from '@/devflow/codex-session-processes'
 import { DEVFLOW_SECRET_ENV, githubCredentialMounts, gitCommonDir } from '@/devflow/docker-sandbox'
@@ -532,7 +534,15 @@ async function prepareCodexWorkflow(
 						signal,
 					})
 			: undefined
-	return { skill, context, pluginPath, artifacts, syncArtifacts }
+	// The task browser's screenshots become task artifacts as they are taken.
+	const screenshots =
+		sync && taskId
+			? createScreenshotStore({
+					uploader: sync.createSessionManager(session.id),
+					taskSlug: () => slug ?? sync.getTaskSlug() ?? null,
+				})
+			: undefined
+	return { skill, context, pluginPath, artifacts, syncArtifacts, screenshots }
 }
 
 type CodexProcess = {
@@ -681,7 +691,12 @@ export async function executeCodexAppServer(
 	const callBrowserTool = (tool: string, args: unknown) => {
 		const taskId = session.task_id
 		if (!browserEnabled || !taskId) return Promise.resolve(codexToolFailure(BROWSER_TURNED_OFF))
-		const context = { taskId, sessionId: session.id, agent: 'codex' } as const
+		const context: BrowserToolContext = {
+			taskId,
+			sessionId: session.id,
+			agent: 'codex',
+			screenshots: workflow?.screenshots,
+		}
 		return services.daemonRuntime.runPromise(
 			Effect.gen(function* () {
 				const browser = yield* BrowserService

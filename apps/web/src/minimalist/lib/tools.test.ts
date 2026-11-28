@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest'
 
-import { askSummary, changesFiles, editCounts, latestTodos, summarizeStep, turnWrites } from '@/minimalist/lib/tools'
+import {
+	askSummary,
+	browserScreenshotPath,
+	changesFiles,
+	editCounts,
+	latestTodos,
+	summarizeStep,
+	turnWrites,
+} from '@/minimalist/lib/tools'
 import type { ToolStep } from '@/minimalist/lib/transcript'
 
 describe('changesFiles', () => {
@@ -190,6 +198,31 @@ describe('summarizeStep for task browser tools', () => {
 			verb: 'Read the page',
 			target: null,
 		})
+	})
+
+	it('names the page a screenshot shows, and finds the artifact it was saved as', () => {
+		const path = '.devflow/tasks/signup-form/browser/a1b2c3/004-signup.jpg'
+		const result = `Screenshot of http://localhost:5173/signup (1280×800)\n![screenshot](${path})`
+		const shot = browser('screenshot', {}, { result })
+		expect(summarizeStep(shot)).toEqual({
+			icon: 'globe',
+			verb: 'Took a screenshot of',
+			target: 'localhost:5173/signup',
+			meta: null,
+		})
+		expect(browserScreenshotPath(shot)).toBe(path)
+		expect(summarizeStep(browser('screenshot', {}, { done: false }))).toMatchObject({
+			verb: 'Taking a screenshot',
+			target: null,
+		})
+		// Not kept as an artifact, failed, or another tool: nothing to show.
+		expect(
+			browserScreenshotPath(browser('screenshot', {}, { result: 'Screenshot of about:blank (1280×800)' })),
+		).toBeNull()
+		const notRunning = browser('screenshot', {}, { result: 'The task browser is not running.', isError: true })
+		expect(browserScreenshotPath(notRunning)).toBeNull()
+		expect(summarizeStep(notRunning).verb).toBe('Took a screenshot')
+		expect(browserScreenshotPath(browser('snapshot', {}, { result }))).toBeNull()
 	})
 
 	it('falls back to the generic MCP label for browser tools it does not know', () => {

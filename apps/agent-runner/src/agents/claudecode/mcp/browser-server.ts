@@ -6,16 +6,25 @@ import {
 	type BrowserTool,
 	type BrowserToolContext,
 	type BrowserToolResult,
+	resultText,
 } from '@/browser/browser-tools'
+import type { ScreenshotStore } from '@/browser/screenshot-store'
 import type { BrowserService } from '@/effects/services/browser/browser.service'
 
 /** Runs a browser tool's Effect; the session passes one bound to the daemon runtime, for its logger. */
 export type RunBrowserEffect = <A>(effect: Effect.Effect<A>) => Promise<A>
 
+/**
+ * A tool result as MCP content. A screenshot goes to the model as an image block, after the text
+ * that references its artifact; the stored event keeps only the text (event-transformations.ts).
+ */
 export function toCallToolResult(result: BrowserToolResult) {
-	return result.isError
-		? { content: [{ type: 'text' as const, text: result.text }], isError: true }
-		: { content: [{ type: 'text' as const, text: result.text }] }
+	const text = { type: 'text' as const, text: resultText(result) }
+	if (result.isError) return { content: [text], isError: true }
+	if (!result.image) return { content: [text] }
+	return {
+		content: [text, { type: 'image' as const, data: result.image.jpegBase64, mimeType: 'image/jpeg' }],
+	}
 }
 
 function toSdkTool(
@@ -45,10 +54,20 @@ export function createClaudeBrowserTools(
  */
 export function createBrowserMcpServer(
 	browser: BrowserService['Service'],
-	ctx: { readonly taskId: string | null; readonly sessionId: string },
+	ctx: {
+		readonly taskId: string | null
+		readonly sessionId: string
+		/** Keeps the session's screenshots as task artifacts. */
+		readonly screenshots?: ScreenshotStore
+	},
 	run: RunBrowserEffect = Effect.runPromise,
 ): ReturnType<typeof createSdkMcpServer> | null {
 	if (!ctx.taskId) return null
-	const context: BrowserToolContext = { taskId: ctx.taskId, sessionId: ctx.sessionId, agent: 'claude' }
+	const context: BrowserToolContext = {
+		taskId: ctx.taskId,
+		sessionId: ctx.sessionId,
+		agent: 'claude',
+		screenshots: ctx.screenshots,
+	}
 	return createSdkMcpServer({ name: 'browser', tools: createClaudeBrowserTools(browser, context, run) })
 }

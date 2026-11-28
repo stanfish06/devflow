@@ -132,7 +132,27 @@ export interface TransformClaudeContentBlockInput {
 	readonly inputTokens?: number
 	readonly outputTokens?: number
 	readonly eventId?: string
+	/**
+	 * The block is the result of a task browser tool. Its images (screenshots) went to the model
+	 * only: the stored result keeps its text, which references the screenshot's task artifact.
+	 */
+	readonly browserToolResult?: boolean
 }
+
+/** The text blocks of a tool result, without its images or any other block. */
+const textOfBlocks = (blocks: ReadonlyArray<unknown>): string =>
+	blocks
+		.flatMap((block) =>
+			typeof block === 'object' &&
+			block !== null &&
+			'type' in block &&
+			block.type === 'text' &&
+			'text' in block &&
+			typeof block.text === 'string'
+				? [block.text]
+				: [],
+		)
+		.join('\n')
 
 /** Projects a parsed Claude content block into the daemon conversation-event contract. */
 export const transformClaudeContentBlock = (input: TransformClaudeContentBlockInput): CreateEventInput | null => {
@@ -165,10 +185,13 @@ export const transformClaudeContentBlock = (input: TransformClaudeContentBlockIn
 				toolInputJson: input.content.input,
 			}
 		case 'tool_result': {
+			const content = input.content.content
 			const result =
-				typeof input.content.content === 'string'
-					? input.content.content
-					: (JSON.stringify(input.content.content) ?? '')
+				typeof content === 'string'
+					? content
+					: input.browserToolResult && content !== undefined
+						? textOfBlocks(content)
+						: (JSON.stringify(content) ?? '')
 			return {
 				...common,
 				eventType: 'tool_result',

@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -6,8 +6,9 @@ import { Effect, Exit, Scope } from 'effect'
 import { afterEach, beforeEach, describe, expect, test } from 'vitest'
 
 import { createBrowserMcpServer, createClaudeBrowserTools } from '@/agents/claudecode/mcp/browser-server'
-import { BROWSER_TOOLS, normalizeBrowserUrl } from '@/browser/browser-tools'
+import { BROWSER_TOOLS, type BrowserToolContext, normalizeBrowserUrl } from '@/browser/browser-tools'
 import { makeNetworkBridge } from '@/browser/network-bridge'
+import { createScreenshotStore, type ScreenshotStore } from '@/browser/screenshot-store'
 import { BrowserTaskUnknownError, BrowserUserInControlError } from '@/effects/services/browser/browser.errors'
 import { makeBrowserService } from '@/effects/services/browser/browser.layer'
 import type { BrowserService } from '@/effects/services/browser/browser.service'
@@ -51,13 +52,14 @@ afterEach(async () => {
 	await rm(home, { recursive: true, force: true })
 })
 
-function tools() {
-	const byName = new Map(
-		createClaudeBrowserTools(browser, { taskId: TASK_ID, sessionId: SESSION_ID, agent: 'claude' }).map((tool) => [
-			tool.name,
-			tool,
-		]),
-	)
+function tools(screenshots?: ScreenshotStore) {
+	const context: BrowserToolContext = {
+		taskId: TASK_ID,
+		sessionId: SESSION_ID,
+		agent: 'claude',
+		...(screenshots ? { screenshots } : {}),
+	}
+	const byName = new Map(createClaudeBrowserTools(browser, context).map((tool) => [tool.name, tool]))
 	const call = async (name: string, args: Record<string, unknown> = {}) => {
 		const tool = byName.get(name)
 		if (!tool) throw new Error(`no tool ${name}`)
@@ -67,9 +69,10 @@ function tools() {
 }
 
 describe('Claude browser tools', () => {
-	test('registers start, stop, status, navigate and snapshot', () => {
-		expect([...tools().byName.keys()]).toEqual(['start', 'stop', 'status', 'navigate', 'snapshot'])
-		expect(BROWSER_TOOLS.map((tool) => tool.name)).toEqual(['start', 'stop', 'status', 'navigate', 'snapshot'])
+	test('registers start, stop, status, navigate, snapshot and screenshot', () => {
+		const names = ['start', 'stop', 'status', 'navigate', 'snapshot', 'screenshot']
+		expect([...tools().byName.keys()]).toEqual(names)
+		expect(BROWSER_TOOLS.map((tool) => tool.name)).toEqual(names)
 		expect(tools().byName.get('navigate')?.inputSchema).toHaveProperty('url')
 	})
 
@@ -232,6 +235,85 @@ describe('Claude browser tools', () => {
 					text: 'The task browser is running.\nURL: about:blank\nTitle: (untitled)\nThe user has taken control of it; page actions wait until they hand it back.',
 				},
 			],
+		})
+	})
+
+	test('screenshot returns the image for the model and a reference to its task artifact', async () => {
+		const uploads: string[] = []
+		const screenshots = createScreenshotStore({
+			uploader: {
+				uploadS3Artifact: async ({ fileName }) => {
+					uploads.push(fileName)
+					return { artifactId: 'artifact-1' }
+				},
+			},
+			taskSlug: () => 'signup-form',
+			storagePath: (taskId) => join(home, 'artifacts', taskId),
+		})
+		const { call } = tools(screenshots)
+		expect(await call('screenshot')).toEqual({
+			content: [{ type: 'text', text: 'The task browser is not running. Call browser_start.' }],
+			isError: true,
+		})
+		await call('start')
+		const page = fake.launches[0]?.page
+		if (!page) throw new Error('no launch')
+		page.currentUrl = 'http://localhost:5173/signup'
+
+		const result = await call('screenshot')
+		expect(result.isError).toBeUndefined()
+		expect(result.content).toEqual([
+			{
+				type: 'text',
+				text: 'Screenshot of http://localhost:5173/signup (1280×800)\n![screenshot](.devflow/tasks/signup-form/browser/0000aa/001-signup.jpg)',
+			},
+			{
+				type: 'image',
+				data: Buffer.from(page.screenshotBytes).toString('base64'),
+				mimeType: 'image/jpeg',
+			},
+		])
+		expect(uploads).toEqual(['browser/0000aa/001-signup.jpg'])
+		expect(await readFile(join(home, 'artifacts', TASK_ID, 'browser/0000aa/001-signup.jpg'))).toEqual(
+			Buffer.from(page.screenshotBytes),
+		)
+
+		const full = await call('screenshot', { fullPage: true })
+		expect(full.content[0]).toEqual({
+			type: 'text',
+			text: 'Screenshot of http://localhost:5173/signup (1280×2400, full page)\n![screenshot](.devflow/tasks/signup-form/browser/0000aa/002-signup.jpg)',
+		})
+		expect(page.screenshots).toEqual([
+			{ fullPage: false, timeoutMs: 15_000 },
+			{ fullPage: true, timeoutMs: 15_000 },
+		])
+		// Like the page tools, a screenshot drives the page as the agent.
+		expect((await Effect.runPromise(browser.status(TASK_ID))).driver).toEqual({ kind: 'agent', agent: 'claude' })
+	})
+
+	test('a screenshot that could not be kept still reaches the model, without a reference', async () => {
+		const screenshots: ScreenshotStore = { save: () => Promise.reject(new Error('disk full')) }
+		const { call } = tools(screenshots)
+		await call('start')
+		const result = await call('screenshot')
+		expect(result.content).toEqual([
+			{
+				type: 'text',
+				text: "Screenshot of about:blank (1280×800)\nIt could not be saved to the task's artifacts, so the user does not see it.",
+			},
+			expect.objectContaining({ type: 'image', mimeType: 'image/jpeg' }),
+		])
+	})
+
+	test('a failed capture is a tool error', async () => {
+		const { call } = tools()
+		await call('start')
+		const page = fake.launches[0]?.page
+		if (!page) throw new Error('no launch')
+		page.onScreenshot = () => Promise.reject(new Error('page.screenshot: Timeout 15000ms exceeded.'))
+		expect(await call('screenshot')).toEqual({
+			content: [{ type: 'text', text: 'Taking a screenshot failed: page.screenshot: Timeout 15000ms exceeded.' }],
+			isError: true,
 		})
 	})
 

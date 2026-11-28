@@ -1499,6 +1499,65 @@ describe('processClaudeEvents', () => {
 				}),
 			)
 		})
+
+		test('stores a task browser result as its text and screenshot reference, without the image', async () => {
+			const reference = '![screenshot](.devflow/tasks/signup-form/browser/a1b2c3/004-signup.jpg)'
+			const screenshotResult = [
+				{ type: 'text', text: `Screenshot of http://localhost:5173/signup (1280×800)\n${reference}` },
+				{ type: 'image', source: { type: 'base64', data: '/9j/4AAQSkZJRg', media_type: 'image/jpeg' } },
+			]
+			const otherImage = [
+				{ type: 'text', text: 'File contents:' },
+				{ type: 'image', source: { type: 'base64', data: 'iVBOR', media_type: 'image/png' } },
+			]
+			const mockEvents = createMockEventIterator([
+				{ type: 'system', subtype: 'init', session_id: 'sdk-session-123', model: 'haiku' },
+				{
+					type: 'assistant',
+					uuid: 'event-1',
+					parent_tool_use_id: null,
+					session_id: 'sdk-session-123',
+					message: {
+						role: 'assistant',
+						content: [
+							{ type: 'tool_use', id: 'browser-1', name: 'mcp__browser__screenshot', input: {} },
+							{ type: 'tool_use', id: 'read-1', name: 'Read', input: { file_path: '/tmp/x.png' } },
+						],
+					},
+				},
+				{
+					type: 'user',
+					uuid: 'event-2',
+					parent_tool_use_id: null,
+					session_id: 'sdk-session-123',
+					message: {
+						role: 'user',
+						content: [
+							{ type: 'tool_result', tool_use_id: 'browser-1', content: screenshotResult },
+							{ type: 'tool_result', tool_use_id: 'read-1', content: otherImage },
+						],
+					},
+				},
+				{ type: 'result', subtype: 'success' },
+			])
+
+			const session = createTestSession()
+			await processEventsWithTestStreamProducer(mockEvents, session, mockOrpc as unknown as SessionORPCClient)
+
+			const calls = mockSessionsEventsCreate.mock.calls as unknown as Array<[Record<string, unknown>]>
+			const results = calls.filter((c) => c[0].eventType === 'tool_result').map((c) => c[0])
+			expect(results.find((event) => event.toolResultForId === 'browser-1')?.toolResultContent).toBe(
+				`Screenshot of http://localhost:5173/signup (1280×800)\n${reference}`,
+			)
+			for (const event of calls.map((c) => c[0])) {
+				if (event.toolResultForId === 'read-1') continue
+				expect(JSON.stringify(event)).not.toContain('/9j/4AAQSkZJRg')
+			}
+			// Other tools' results are stored as before.
+			expect(results.find((event) => event.toolResultForId === 'read-1')?.toolResultContent).toBe(
+				JSON.stringify(otherImage),
+			)
+		})
 	})
 
 	describe('nested subagents (forwardSubagentText)', () => {
