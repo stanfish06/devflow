@@ -33,11 +33,14 @@ export function BrowserNavButton({ taskId, sessionId }: { taskId: string; sessio
 }
 
 function describe(status: BrowserStatus | null): { label: string; mark: 'ok' | 'off' | 'err' | 'spin' } {
+	if (status?.hostOnline === false) return { label: 'offline', mark: 'off' }
 	switch (status?.state) {
 		case 'running':
 			return { label: 'running', mark: 'ok' }
 		case 'starting':
 			return { label: 'starting', mark: 'spin' }
+		case 'crashed':
+			return { label: 'crashed', mark: 'err' }
 		default:
 			return status?.error ? { label: 'failed', mark: 'err' } : { label: 'off', mark: 'off' }
 	}

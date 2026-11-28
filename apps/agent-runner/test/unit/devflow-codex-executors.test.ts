@@ -630,6 +630,7 @@ describe('Codex task browser', () => {
 				expect(opened.dynamicTools.map((tool: { name: string }) => tool.name)).toEqual(
 					[
 						'start',
+						'restart',
 						'stop',
 						'status',
 						'navigate',

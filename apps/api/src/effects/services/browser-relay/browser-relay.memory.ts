@@ -15,6 +15,7 @@ import {
 export const makeMemoryBrowserRelayBackend = (): BrowserRelayBackend => {
 	const handlers = new Map<string, Set<(message: string) => void>>()
 	const values = new Map<string, { readonly value: string; readonly expiresAt: number }>()
+	const sets = new Map<string, { readonly members: Set<string>; expiresAt: number }>()
 	return {
 		publish: (channel, message) =>
 			Effect.sync(() => {
@@ -57,6 +58,24 @@ export const makeMemoryBrowserRelayBackend = (): BrowserRelayBackend => {
 					return null
 				}
 				return entry.value
+			}),
+		addMember: (key, member) =>
+			Effect.gen(function* () {
+				const expiresAt = (yield* Clock.currentTimeMillis) + BROWSER_RELAY_TTL_SECONDS * 1_000
+				const entry = sets.get(key)
+				if (entry === undefined) {
+					sets.set(key, { members: new Set([member]), expiresAt })
+					return
+				}
+				entry.members.add(member)
+				entry.expiresAt = expiresAt
+			}),
+		takeMembers: (key) =>
+			Effect.gen(function* () {
+				const entry = sets.get(key)
+				sets.delete(key)
+				if (entry === undefined || entry.expiresAt <= (yield* Clock.currentTimeMillis)) return []
+				return [...entry.members]
 			}),
 	}
 }

@@ -1,5 +1,6 @@
+import { onlineHosts } from '@devflow/db/tables/online-hosts'
 import { sessions } from '@devflow/db/tables/sessions'
-import { and, desc, eq } from 'drizzle-orm'
+import { and, desc, eq, gt } from 'drizzle-orm'
 import { Clock, Effect } from 'effect'
 
 import { PostgresDb } from '../effects/services/postgres/postgres-db.service'
@@ -58,4 +59,36 @@ export const hostRunsTask = Effect.fn('browser.host_runs_task')(function* (input
 	if (hostTasks.size > 10_000) hostTasks.clear()
 	hostTasks.set(key, now + HOST_TASK_CACHE_MS)
 	return true
+})
+
+/** A host whose last heartbeat is older than this reads as offline; daemons beat every 15 s, as the web assumes. */
+export const BROWSER_HOST_STALE_AFTER_MS = 30_000
+
+/**
+ * Whether the daemon that runs the task's browser is online: the host of the task's latest
+ * session is marked online and has beaten recently. A task without sessions has no such host.
+ */
+export const taskHostOnline = Effect.fn('browser.task_host_online')(function* (input: {
+	readonly taskId: string
+	readonly organizationId: string
+}) {
+	const hostId = yield* taskBrowserHost(input)
+	if (hostId === null) return false
+	const postgres = yield* PostgresDb
+	const freshSince = BigInt((yield* Clock.currentTimeMillis) - BROWSER_HOST_STALE_AFTER_MS)
+	const [host] = yield* postgres.query(
+		postgres.client
+			.select({ hostId: onlineHosts.host_id })
+			.from(onlineHosts)
+			.where(
+				and(
+					eq(onlineHosts.host_id, hostId),
+					eq(onlineHosts.organization_id, input.organizationId),
+					eq(onlineHosts.status, 'online'),
+					gt(onlineHosts.last_seen, freshSince),
+				),
+			)
+			.limit(1),
+	)
+	return host !== undefined
 })

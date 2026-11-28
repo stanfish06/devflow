@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 
+import { onlineHosts } from '@devflow/db/tables/online-hosts'
 import { sessions } from '@devflow/db/tables/sessions'
 import { taskUserAcl } from '@devflow/db/tables/task-user-acl'
 import { tasks } from '@devflow/db/tables/tasks'
@@ -94,3 +95,20 @@ export async function seedBrowserTask(
 }
 
 export const uniqueHost = () => `host-${randomUUID()}`
+
+/** Registers the host as its daemon's heartbeat does, last seen `ageMs` ago. */
+export async function registerHost(
+	db: PostgresJsDatabase,
+	input: { hostId: string; organizationId: string; userId: string; ageMs?: number },
+) {
+	await db.insert(onlineHosts).values({
+		host_id: input.hostId,
+		user_id: input.userId,
+		organization_id: input.organizationId,
+		status: 'online',
+		last_seen: BigInt(Date.now() - (input.ageMs ?? 0)),
+	})
+}
+
+/** What a watcher gets for a status the daemon published: the status, and whether its host is online. */
+export const watched = <S extends object>(status: S, hostOnline = false) => ({ ...status, hostOnline })

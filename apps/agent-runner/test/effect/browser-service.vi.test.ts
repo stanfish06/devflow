@@ -1,15 +1,21 @@
-import { mkdtemp, rm, stat } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import type { BrowserEvent } from '@devflow/api-contract/lib/browser'
 import { describe, expect, it } from '@effect/vitest'
-import { Effect, Exit, Stream } from 'effect'
+import { Deferred, Effect, Exit, Fiber, Stream } from 'effect'
+import { TestClock } from 'effect/testing'
 
 import { DEFAULT_BROWSER_VIEWPORT } from '@/browser/browser-launcher'
 import type { BrowserBridge, NetworkBridge } from '@/browser/network-bridge'
 import type { SessionSandbox } from '@/devflow/agent-sandbox'
-import { BrowserSandboxUnavailableError, BrowserTaskUnknownError } from '@/effects/services/browser/browser.errors'
+import {
+	BrowserCrashedError,
+	BrowserNotRunningError,
+	BrowserSandboxUnavailableError,
+	BrowserTaskUnknownError,
+} from '@/effects/services/browser/browser.errors'
 import { makeBrowserService } from '@/effects/services/browser/browser.layer'
 import type { BrowserService } from '@/effects/services/browser/browser.service'
 
@@ -18,6 +24,12 @@ import { makeFakeBrowserLauncher } from '../mocks/browser.mock'
 const TASK_ID = '0196a7b2-5c1e-7000-8000-00000000a1b2'
 const OTHER_TASK_ID = '0196a7b2-5c1e-7000-8000-00000000c3d4'
 const NO_TROUBLE = { consoleErrors: 0, failedRequests: 0 }
+
+/** What Playwright fails a call with when its page, context or browser closed under it. */
+const targetClosed = () =>
+	Object.assign(new Error('page.goto: Target page, context or browser has been closed'), {
+		name: 'TargetClosedError',
+	})
 
 const withHome = <A, E>(use: (home: string) => Effect.Effect<A, E>) =>
 	Effect.acquireUseRelease(
@@ -291,14 +303,83 @@ describe('BrowserService', () => {
 		),
 	)
 
-	it.live('a browser that exits on its own reads as stopped', () =>
+	it.live('a browser that exits on its own reads as crashed until it is started, restarted or stopped', () =>
 		withHome((home) =>
 			Effect.gen(function* () {
 				const { service, fake } = yield* makeService(home)
 				yield* service.start(TASK_ID)
 				fake.launches[0]?.crash()
+				const crashed = { state: 'crashed', error: 'Chromium exited unexpectedly.' }
+				expect(yield* service.status(TASK_ID)).toEqual(crashed)
+				const error = yield* Effect.flip(service.page(TASK_ID))
+				expect(error._tag).toBe('BrowserCrashedError')
+				expect(error.message).toBe(
+					'The task browser crashed. Call browser_restart to start it again on the same profile and page.',
+				)
+				// Nothing brings it back on its own; it is listed, so the relay keeps reporting it.
+				expect(fake.launches).toHaveLength(1)
+				expect(yield* service.list).toEqual([{ taskId: TASK_ID, status: crashed }])
+
+				expect((yield* service.restart(TASK_ID)).state).toBe('running')
+				expect(fake.launches).toHaveLength(2)
+				fake.launches[1]?.crash()
+				expect((yield* service.start(TASK_ID)).state).toBe('running')
+				expect(fake.launches).toHaveLength(3)
+				fake.launches[2]?.crash()
+				yield* service.stop(TASK_ID)
 				expect(yield* service.status(TASK_ID)).toEqual({ state: 'stopped' })
-				expect((yield* Effect.flip(service.page(TASK_ID)))._tag).toBe('BrowserNotRunningError')
+				expect(yield* service.list).toEqual([])
+			}).pipe(Effect.scoped),
+		),
+	)
+
+	it.live('a page call in flight when Chromium exits fails with "crashed", not with Playwright\'s error', () =>
+		withHome((home) =>
+			Effect.gen(function* () {
+				const { service, fake } = yield* makeService(home)
+				yield* service.start(TASK_ID)
+				const launch = fake.launches[0]
+				if (!launch) throw new Error('no launch')
+				const page = yield* service.page(TASK_ID)
+				launch.page.onGoto = () => launch.page.closed
+				const call = Effect.runPromise(
+					Effect.tryPromise(() => page.goto('http://localhost:5173/', 1_000)).pipe(Effect.flip),
+				)
+				// Playwright fails the call first, and reports the exit a moment later.
+				launch.page.close(targetClosed())
+				yield* Effect.sleep('20 millis')
+				launch.crash()
+				const error = yield* Effect.promise(() => call)
+				expect((error as { cause?: unknown }).cause).toBeInstanceOf(BrowserCrashedError)
+			}).pipe(Effect.scoped),
+		),
+	)
+
+	it.live('a page call that fails because the browser was stopped says it is not running', () =>
+		withHome((home) =>
+			Effect.gen(function* () {
+				const { service, fake } = yield* makeService(home)
+				yield* service.start(TASK_ID)
+				const launch = fake.launches[0]
+				if (!launch) throw new Error('no launch')
+				const page = yield* service.page(TASK_ID)
+				launch.page.onGoto = () => launch.page.closed
+				const call = Effect.runPromise(
+					Effect.tryPromise(() => page.goto('http://localhost:5173/', 1_000)).pipe(Effect.flip),
+				)
+				yield* service.stop(TASK_ID)
+				launch.page.close(targetClosed())
+				const error = yield* Effect.promise(() => call)
+				expect((error as { cause?: unknown }).cause).toBeInstanceOf(BrowserNotRunningError)
+
+				// Other failures of a running browser stay as they are.
+				yield* service.start(TASK_ID)
+				const next = fake.launches[1]?.page
+				if (!next) throw new Error('no launch')
+				next.onGoto = () => Promise.reject(new Error('net::ERR_CONNECTION_REFUSED'))
+				const restarted = yield* service.page(TASK_ID)
+				const refused = yield* Effect.flip(Effect.tryPromise(() => restarted.goto('http://x/', 1_000)))
+				expect(String((refused as { cause?: unknown }).cause)).toContain('ERR_CONNECTION_REFUSED')
 			}).pipe(Effect.scoped),
 		),
 	)
@@ -495,7 +576,7 @@ describe('BrowserService events', () => {
 		),
 	)
 
-	it.live('a browser that exits on its own publishes stopped with a reason', () =>
+	it.live('a browser that exits on its own publishes crashed with a reason, and stopping it publishes stopped', () =>
 		withHome((home) =>
 			Effect.gen(function* () {
 				const { service, fake } = yield* makeService(home)
@@ -503,7 +584,10 @@ describe('BrowserService events', () => {
 				yield* service.start(TASK_ID)
 				fake.launches[0]?.crash()
 				yield* settle
-				expect(statuses(events).at(-1)).toEqual({ state: 'stopped', error: 'The browser closed unexpectedly.' })
+				expect(statuses(events).at(-1)).toEqual({ state: 'crashed', error: 'Chromium exited unexpectedly.' })
+				yield* service.stop(TASK_ID)
+				yield* settle
+				expect(statuses(events).at(-1)).toEqual({ state: 'stopped' })
 			}).pipe(Effect.scoped),
 		),
 	)
@@ -541,6 +625,189 @@ describe('BrowserService events', () => {
 						},
 					},
 				])
+			}).pipe(Effect.scoped),
+		),
+	)
+})
+
+const readState = (home: string, taskId = TASK_ID) =>
+	Effect.promise(async () =>
+		JSON.parse(await readFile(join(home, 'browser', taskId, 'state.json'), 'utf8')),
+	) as Effect.Effect<{ lastUrl?: string; viewport?: { width: number; height: number } }>
+
+describe('BrowserService resume', () => {
+	it.live('saves the last page as the browser navigates, and the next start reopens it at the same size', () =>
+		withHome((home) =>
+			Effect.gen(function* () {
+				const { service, fake } = yield* makeService(home)
+				yield* service.start(TASK_ID)
+				const first = fake.launches[0]?.page
+				if (!first) throw new Error('no launch')
+				// A fresh browser has no page to reopen.
+				expect(first.visited).toEqual([])
+
+				first.navigateTo('http://localhost:5173/signup', 'Sign up')
+				first.navigateTo('http://localhost:5173/account', 'Account')
+				yield* Effect.sleep('700 millis')
+				expect(yield* readState(home)).toEqual({
+					lastUrl: 'http://localhost:5173/account',
+					viewport: DEFAULT_BROWSER_VIEWPORT,
+				})
+
+				// A Chromium error page is not worth reopening; the page before it is kept.
+				first.navigateTo('chrome-error://chromewebdata/')
+				first.size = { width: 390, height: 844 }
+				yield* service.stop(TASK_ID)
+				expect(yield* readState(home)).toEqual({
+					lastUrl: 'http://localhost:5173/account',
+					viewport: { width: 390, height: 844 },
+				})
+
+				const status = yield* service.start(TASK_ID)
+				const second = fake.launches[1]
+				expect(second?.options.viewport).toEqual({ width: 390, height: 844 })
+				expect(second?.page.visited).toEqual(['http://localhost:5173/account'])
+				expect(status.url).toBe('http://localhost:5173/account')
+			}).pipe(Effect.scoped),
+		),
+	)
+
+	it.live('restart closes the running browser and reopens its page on the same profile', () =>
+		withHome((home) =>
+			Effect.gen(function* () {
+				const { service, fake } = yield* makeService(home)
+				const events = yield* collectEvents(service)
+				yield* service.start(TASK_ID)
+				fake.launches[0]?.page.navigateTo('http://localhost:5173/cart')
+				yield* settle
+				const status = yield* service.restart(TASK_ID)
+				yield* settle
+				expect(fake.launches[0]?.closed).toBe(true)
+				expect(fake.launches[1]?.profileDir).toBe(fake.launches[0]?.profileDir)
+				expect(fake.launches[1]?.page.visited).toEqual(['http://localhost:5173/cart'])
+				expect(status).toMatchObject({ state: 'running', url: 'http://localhost:5173/cart' })
+				expect(statuses(events).map((event) => event.state)).toEqual([
+					'starting',
+					'running',
+					'running',
+					'stopped',
+					'starting',
+					'running',
+				])
+			}).pipe(Effect.scoped),
+		),
+	)
+
+	it.live('a crash keeps the page it showed, which restart reopens', () =>
+		withHome((home) =>
+			Effect.gen(function* () {
+				const { service, fake } = yield* makeService(home)
+				yield* service.start(TASK_ID)
+				fake.launches[0]?.page.navigateTo('http://localhost:5173/checkout')
+				fake.launches[0]?.crash()
+				yield* service.restart(TASK_ID)
+				expect(fake.launches[1]?.page.visited).toEqual(['http://localhost:5173/checkout'])
+			}).pipe(Effect.scoped),
+		),
+	)
+
+	it.live('a last page that does not load leaves the browser running on the error page', () =>
+		withHome((home) =>
+			Effect.gen(function* () {
+				const { service, fake } = yield* makeService(home)
+				yield* service.start(TASK_ID)
+				fake.launches[0]?.page.navigateTo('http://localhost:5173/')
+				yield* service.stop(TASK_ID)
+				fake.failNextGoto(new Error('page.goto: net::ERR_CONNECTION_REFUSED'))
+				const status = yield* service.start(TASK_ID)
+				expect(status.state).toBe('running')
+				// The page to reopen is still the dev server, for when it is back.
+				yield* service.stop(TASK_ID)
+				expect((yield* readState(home)).lastUrl).toBe('http://localhost:5173/')
+			}).pipe(Effect.scoped),
+		),
+	)
+
+	it.live('an unreadable state file starts on a blank page', () =>
+		withHome((home) =>
+			Effect.gen(function* () {
+				const { service, fake } = yield* makeService(home)
+				yield* Effect.promise(async () => {
+					await mkdir(join(home, 'browser', TASK_ID), { recursive: true })
+					await writeFile(join(home, 'browser', TASK_ID, 'state.json'), '{not json')
+				})
+				expect((yield* service.start(TASK_ID)).state).toBe('running')
+				expect(fake.launches[0]?.options.viewport).toEqual(DEFAULT_BROWSER_VIEWPORT)
+				expect(fake.launches[0]?.page.visited).toEqual([])
+			}).pipe(Effect.scoped),
+		),
+	)
+})
+
+describe('BrowserService idle stop and purge', () => {
+	it.effect('stops a browser nobody used for 15 minutes; agent calls and pane commands are use', () =>
+		Effect.gen(function* () {
+			const home = yield* Effect.acquireRelease(
+				Effect.promise(() => mkdtemp(join(tmpdir(), 'browser-idle-'))),
+				(dir) => Effect.promise(() => rm(dir, { recursive: true, force: true })),
+			)
+			const { service, fake } = yield* makeService(home)
+			const lease = { taskId: TASK_ID, sessionId: 'session', agent: 'claude' as const }
+			yield* service.start(TASK_ID)
+
+			yield* TestClock.adjust('14 minutes')
+			expect((yield* service.status(TASK_ID)).state).toBe('running')
+			yield* service.withAgentLease(lease, Effect.void)
+			yield* TestClock.adjust('14 minutes')
+			expect((yield* service.status(TASK_ID)).state).toBe('running')
+			yield* service.userAction(TASK_ID, { type: 'reload' })
+			yield* TestClock.adjust('14 minutes')
+			expect((yield* service.status(TASK_ID)).state).toBe('running')
+
+			// A call that runs long is use for as long as it runs.
+			const gate = yield* Deferred.make<void>()
+			const call = yield* service.withAgentLease(lease, Deferred.await(gate)).pipe(Effect.forkChild)
+			yield* TestClock.adjust('20 minutes')
+			expect((yield* service.status(TASK_ID)).state).toBe('running')
+			yield* Deferred.succeed(gate, undefined)
+			yield* Fiber.join(call)
+
+			yield* TestClock.adjust('14 minutes')
+			expect((yield* service.status(TASK_ID)).state).toBe('running')
+			yield* TestClock.adjust('1 minute')
+			expect((yield* service.status(TASK_ID)).state).toBe('stopped')
+			// The stop closes Chromium and saves the state in real time.
+			yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 50)))
+			expect(fake.launches[0]?.closed).toBe(true)
+			expect(yield* readState(home)).toMatchObject({ viewport: DEFAULT_BROWSER_VIEWPORT })
+		}).pipe(Effect.scoped),
+	)
+
+	it.live("purge stops the browser and deletes the task's profile and state", () =>
+		withHome((home) =>
+			Effect.gen(function* () {
+				const { service, fake } = yield* makeService(home)
+				yield* service.start(TASK_ID)
+				yield* service.start(OTHER_TASK_ID)
+				yield* service.stop(OTHER_TASK_ID)
+				fake.launches[0]?.page.navigateTo('http://localhost:5173/')
+				expect([...(yield* service.storedTaskIds)].sort()).toEqual([TASK_ID, OTHER_TASK_ID].sort())
+
+				yield* service.purge(TASK_ID)
+				expect(fake.launches[0]?.closed).toBe(true)
+				expect(yield* service.status(TASK_ID)).toEqual({ state: 'stopped' })
+				expect(yield* service.storedTaskIds).toEqual([OTHER_TASK_ID])
+				const exists = yield* Effect.promise(() =>
+					stat(join(home, 'browser', TASK_ID)).then(
+						() => true,
+						() => false,
+					),
+				)
+				expect(exists).toBe(false)
+
+				// A task without a browser here has nothing to delete.
+				yield* service.purge('0196a7b2-5c1e-7000-8000-00000000e5f6')
+				expect(yield* service.storedTaskIds).toEqual([OTHER_TASK_ID])
 			}).pipe(Effect.scoped),
 		),
 	)

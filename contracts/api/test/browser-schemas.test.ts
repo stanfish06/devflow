@@ -2,6 +2,7 @@ import { describe, expect, test } from 'vitest'
 
 import { BrowserCommandInputSchema } from '../src/api/browser/command'
 import { WatchBrowserInputSchema } from '../src/api/browser/watch'
+import { BrowserCommandsInputSchema } from '../src/daemon/browser/commands'
 import { PublishBrowserEventsInputSchema } from '../src/daemon/browser/publish'
 import {
 	BROWSER_FRAME_MAX_BASE64_CHARS,
@@ -30,13 +31,23 @@ describe('browser relay schemas', () => {
 		})
 	})
 
+	test('a crashed status says why, and a watched status whether the host is online', () => {
+		const crashed = { state: 'crashed', error: 'Chromium exited unexpectedly.', hostOnline: true }
+		expect(BrowserStatusSchema.parse(crashed)).toEqual(crashed)
+		expect(BrowserStatusSchema.parse({ state: 'running', hostOnline: false })).toEqual({
+			state: 'running',
+			hostOnline: false,
+		})
+	})
+
 	test('a frame event carries a JPEG and its size', () => {
 		const frame = { type: 'frame', taskId, jpegBase64: '/9j/4AAQ', width: 1280, height: 800, seq: 3 }
 		expect(BrowserEventSchema.parse(frame)).toEqual(frame)
 	})
 
 	test.each([
-		{ type: 'status', taskId, status: { state: 'crashed' } },
+		{ type: 'status', taskId, status: { state: 'paused' } },
+		{ type: 'status', taskId, status: { state: 'running', hostOnline: 'yes' } },
 		{ type: 'status', taskId: 'not-a-task', status: { state: 'running' } },
 		{ type: 'frame', taskId, jpegBase64: '', width: 1280, height: 800, seq: 0 },
 		{ type: 'frame', taskId, jpegBase64: 'x', width: 0, height: 800, seq: 0 },
@@ -80,6 +91,7 @@ describe('browser relay schemas', () => {
 	test.each([
 		{ type: 'start' },
 		{ type: 'stop' },
+		{ type: 'restart' },
 		{ type: 'navigate', url: 'http://localhost:5173/signup' },
 		{ type: 'back' },
 		{ type: 'forward' },
@@ -125,6 +137,14 @@ describe('browser relay schemas', () => {
 		expect(WatchBrowserInputSchema.safeParse({ taskId }).success).toBe(true)
 		expect(WatchBrowserInputSchema.safeParse({ taskId: 'nope' }).success).toBe(false)
 		expect(BrowserCommandInputSchema.safeParse({ taskId, command: { type: 'stop' } }).success).toBe(true)
+	})
+
+	test("a daemon's command stream names the task browsers it still runs", () => {
+		expect(BrowserCommandsInputSchema.parse(undefined)).toBeUndefined()
+		expect(BrowserCommandsInputSchema.parse({})).toEqual({})
+		expect(BrowserCommandsInputSchema.parse({ liveTaskIds: [taskId] })).toEqual({ liveTaskIds: [taskId] })
+		expect(BrowserCommandsInputSchema.safeParse({ liveTaskIds: ['nope'] }).success).toBe(false)
+		expect(BrowserCommandsInputSchema.safeParse({ liveTaskIds: Array(257).fill(taskId) }).success).toBe(false)
 	})
 
 	test('a publish batch holds between 1 and 64 events', () => {

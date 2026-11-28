@@ -198,6 +198,13 @@ function summarizeBrowserStep(tool: string, step: ToolStep): StepSummary | null 
 				target: null,
 				meta: null,
 			}
+		case 'restart':
+			return {
+				icon: 'globe',
+				verb: verb('Restarted the browser', 'Restarting the browser'),
+				target: null,
+				meta: null,
+			}
 		case 'stop':
 			return {
 				icon: 'globe',

@@ -30,7 +30,7 @@ export const publishBrowserEventsProcedure = effectOrpcDaemonBase.browser.publis
 		return yield* new ORPCNotFoundError()
 	}
 
-	yield* Effect.forEach(input.events, relay.publish, { discard: true }).pipe(
+	yield* Effect.forEach(input.events, (event) => relay.publish(hostId, event), { discard: true }).pipe(
 		Effect.catchTag('BrowserRelayError', () => Effect.fail(errors.SERVICE_UNAVAILABLE())),
 	)
 	return {}

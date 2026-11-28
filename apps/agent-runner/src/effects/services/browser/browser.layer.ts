@@ -1,4 +1,4 @@
-import { mkdir } from 'node:fs/promises'
+import { mkdir, readdir, rm, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -20,12 +20,14 @@ import {
 
 import {
 	type BrowserLauncher,
+	type BrowserPage,
 	type BrowserViewport,
 	DEFAULT_BROWSER_VIEWPORT,
 	type LaunchedBrowser,
 	makePlaywrightLauncher,
 } from '@/browser/browser-launcher'
-import { browsersDir, profileDir } from '@/browser/browser-paths'
+import { browsersDir, profileDir, taskBrowserDir } from '@/browser/browser-paths'
+import { readBrowserState, writeBrowserState } from '@/browser/browser-state'
 import { type BrowserBridge, defaultNetworkBridge, type NetworkBridge } from '@/browser/network-bridge'
 import type { Screencast, ScreencastFrame } from '@/browser/screencast'
 import { normalizeBrowserUrl } from '@/browser/url'
@@ -34,6 +36,7 @@ import logger from '@/logger'
 
 import { DaemonCollections } from '../daemon-collections/daemon-collections.service'
 import {
+	BrowserCrashedError,
 	BrowserLaunchError,
 	BrowserNotRunningError,
 	BrowserTaskUnknownError,
@@ -45,6 +48,7 @@ import {
 	type BrowserAgent,
 	type BrowserDriver,
 	BrowserService,
+	type BrowserStartError,
 	type BrowserStatus,
 	type BrowserUserAction,
 	type BrowserUserActionOutcome,
@@ -65,6 +69,19 @@ export const USER_CONTROL_IDLE = Duration.seconds(30)
  * most this often, with the counts as they are by then.
  */
 export const DIAGNOSTICS_PUBLISH_INTERVAL = Duration.millis(250)
+/** A browser stops after this long without an agent call, the user's input or a command from the pane. */
+export const BROWSER_IDLE_TIMEOUT = Duration.minutes(15)
+/** Navigations in a row are saved to state.json once they settle. */
+export const BROWSER_STATE_SAVE_DELAY = Duration.millis(500)
+/** How long a start waits for the last page to load again; past it the browser runs anyway. */
+const RESTORE_TIMEOUT_MS = 10_000
+/**
+ * A page call can fail on a closed target a moment before Chromium's exit is reported; this long
+ * is waited for the report, to tell the agent the browser crashed rather than that a call failed.
+ */
+const CLOSE_REPORT_GRACE_MS = 1_000
+/** The status a crash leaves, which the agent and the pane show. */
+export const BROWSER_CRASHED_REASON = 'Chromium exited unexpectedly.'
 /** The user's navigations run in the background; this bounds how long one may take to commit. */
 const USER_NAVIGATION_TIMEOUT_MS = 30_000
 const USER_INPUT_TIMEOUT = Duration.seconds(5)
@@ -111,15 +128,26 @@ export interface BrowserServiceOptions {
 	readonly taskSandbox: (taskId: string) => Effect.Effect<SessionSandbox, BrowserTaskUnknownError>
 	/** Opens the way into that sandbox (network-bridge.ts). */
 	readonly bridge: NetworkBridge
+	/** The viewport of a task with no saved one. */
 	readonly viewport?: BrowserViewport
+	readonly idleTimeout?: Duration.Input
 }
 
-/** What a running browser hangs off its page: the navigation and diagnostics listeners and the screencast. */
+/**
+ * What a running browser hangs off its page (the navigation and diagnostics listeners and the
+ * screencast), and what it keeps track of: pending saves and publishes, and when it was last used.
+ */
 interface Attachments {
 	unwatch: () => void
 	screencast: Screencast | null
 	/** A diagnostics change is waiting to be published. */
 	diagnosticsPending: boolean
+	/** A navigation is waiting to be saved to state.json. */
+	savePending: boolean
+	/** The last agent call, user input or pane command, in clock millis. */
+	lastActivity: number
+	/** Stops the browser once it has been idle long enough. */
+	idleTimer: Fiber.Fiber<void> | null
 }
 
 type Entry =
@@ -129,7 +157,15 @@ type Entry =
 			readonly browser: LaunchedBrowser
 			readonly bridge: BrowserBridge | null
 			readonly attachments: Attachments
+			/** The page as callers get it, whose failures say when the browser went away. */
+			readonly page: BrowserPage
 	  }
+	/** Chromium exited on its own. Only a start or restart brings it back. */
+	| { readonly state: 'crashed'; readonly error: string }
+
+const isTargetClosed = (error: unknown) =>
+	error instanceof Error &&
+	(error.name === 'TargetClosedError' || /Target page, context or browser has been closed/.test(error.message))
 
 /** Detaching never fails the caller: the browser is going away either way. */
 const detach = (attachments: Attachments) =>
@@ -160,8 +196,9 @@ const closeBridge = (taskId: string, bridge: BrowserBridge | null) =>
 			)
 
 /**
- * The per-task browser registry. Start and stop for one task run one at a time; `status` and `page`
- * read without waiting, so a browser that is still starting reads as `starting`.
+ * The per-task browser registry. Start, restart, stop and purge for one task run one at a time;
+ * `status` and `page` read without waiting, so a browser that is still starting reads as
+ * `starting`.
  */
 export const makeBrowserService = (options: BrowserServiceOptions) =>
 	Effect.gen(function* () {
@@ -169,9 +206,12 @@ export const makeBrowserService = (options: BrowserServiceOptions) =>
 		const locks = new Map<string, Semaphore.Semaphore>()
 		const frameSeq = new Map<string, number>()
 		const leases = new Map<string, Lease>()
-		const viewport = options.viewport ?? DEFAULT_BROWSER_VIEWPORT
+		/** Each task's state.json writes, in order; a start reads the file after the last one. */
+		const stateWrites = new Map<string, Promise<void>>()
+		const defaultViewport = options.viewport ?? DEFAULT_BROWSER_VIEWPORT
+		const idleTimeoutMs = Duration.toMillis(Duration.fromInputUnsafe(options.idleTimeout ?? BROWSER_IDLE_TIMEOUT))
 		const events = yield* PubSub.unbounded<BrowserEvent>()
-		// Lease timers and the user's navigations run here, and end with the service.
+		// Lease and idle timers and the user's navigations run here, and end with the service.
 		const scope = yield* Effect.scope
 
 		const emitStatus = (taskId: string, status: BrowserStatus) => {
@@ -191,6 +231,73 @@ export const makeBrowserService = (options: BrowserServiceOptions) =>
 				}
 				return lock.withPermits(1)(effect)
 			})
+
+		/** Someone used the browser: the agent, the user, or a command from the pane. */
+		const touch = (taskId: string) =>
+			Effect.gen(function* () {
+				const entry = entries.get(taskId)
+				if (entry?.state === 'running') entry.attachments.lastActivity = yield* Clock.currentTimeMillis
+			})
+
+		/** Saves the page and viewport the browser shows now, after the task's earlier saves. */
+		const persistState = (taskId: string, browser: LaunchedBrowser) => {
+			const snapshot = { url: browser.page.url(), viewport: browser.page.viewport() }
+			const previous = stateWrites.get(taskId) ?? Promise.resolve()
+			const write = previous
+				.then(() => writeBrowserState(options.home, taskId, snapshot))
+				.catch((error: unknown) => logger.warn({ taskId, error }, 'Could not save the task browser state'))
+			stateWrites.set(taskId, write)
+			void write.then(() => {
+				if (stateWrites.get(taskId) === write) stateWrites.delete(taskId)
+			})
+			return write
+		}
+		const savedState = (taskId: string) => stateWrites.get(taskId) ?? Promise.resolve()
+
+		/** Saves once the navigations in a row settle, unless the browser stopped meanwhile. */
+		const scheduleSave = (taskId: string, browser: LaunchedBrowser, attachments: Attachments) => {
+			if (attachments.savePending) return
+			attachments.savePending = true
+			Effect.runFork(
+				Effect.sleep(BROWSER_STATE_SAVE_DELAY).pipe(
+					Effect.andThen(
+						Effect.sync(() => {
+							attachments.savePending = false
+							if (isCurrent(taskId, browser)) void persistState(taskId, browser)
+						}),
+					),
+					Effect.forkIn(scope),
+				),
+			)
+		}
+
+		/**
+		 * The page callers get. A call that fails because the browser went away (crashed, or stopped
+		 * under it) fails with the error that says so, which tells the agent what to do next. Chromium's
+		 * exit can be reported a moment after the call fails, so a closed target waits briefly for it.
+		 */
+		const guardPage = (taskId: string, browser: LaunchedBrowser, closed: Promise<void>): BrowserPage => {
+			const explain = async (error: unknown): Promise<never> => {
+				if (!isTargetClosed(error) && isCurrent(taskId, browser)) throw error
+				if (isCurrent(taskId, browser)) {
+					await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, CLOSE_REPORT_GRACE_MS))])
+				}
+				const entry = entries.get(taskId)
+				if (entry?.state === 'crashed') throw new BrowserCrashedError({ taskId })
+				if (entry === undefined) throw new BrowserNotRunningError({ taskId })
+				throw error
+			}
+			return new Proxy(browser.page, {
+				get: (target, property) => {
+					const value: unknown = Reflect.get(target, property, target)
+					if (typeof value !== 'function') return value
+					return (...args: unknown[]) => {
+						const result: unknown = value.apply(target, args)
+						return result instanceof Promise ? result.catch(explain) : result
+					}
+				},
+			})
+		}
 
 		/** The driver is read last, so a status that waited for its title still reports the current one. */
 		const runningStatus = (taskId: string, browser: LaunchedBrowser) =>
@@ -229,11 +336,6 @@ export const makeBrowserService = (options: BrowserServiceOptions) =>
 			PubSub.publishUnsafe(events, { type: 'frame', taskId, seq, ...frame })
 		}
 
-		/**
-		 * Fills in the running entry's attachments. The entry exists first, so the screencast's first
-		 * frame is not dropped. A browser without a live view still works for the agent, so a failed
-		 * screencast is only logged.
-		 */
 		/** Publishes new diagnostics counts once the interval passes, however many changes came in it. */
 		const publishDiagnostics = (taskId: string, browser: LaunchedBrowser, attachments: Attachments) => {
 			if (attachments.diagnosticsPending) return
@@ -251,9 +353,17 @@ export const makeBrowserService = (options: BrowserServiceOptions) =>
 			)
 		}
 
+		/**
+		 * Fills in the running entry's attachments. The entry exists first, so the screencast's first
+		 * frame is not dropped. A browser without a live view still works for the agent, so a failed
+		 * screencast is only logged.
+		 */
 		const attach = (taskId: string, browser: LaunchedBrowser, attachments: Attachments) =>
 			Effect.gen(function* () {
-				const unwatchNavigation = browser.page.onNavigated(() => publishRunning(taskId, browser))
+				const unwatchNavigation = browser.page.onNavigated(() => {
+					publishRunning(taskId, browser)
+					scheduleSave(taskId, browser, attachments)
+				})
 				const unwatchDiagnostics = browser.page.diagnostics.onChange(() =>
 					publishDiagnostics(taskId, browser, attachments),
 				)
@@ -387,9 +497,12 @@ export const makeBrowserService = (options: BrowserServiceOptions) =>
 		const withAgentLease = <A, E, R>(request: AgentLeaseRequest, effect: Effect.Effect<A, E, R>) =>
 			Effect.uninterruptibleMask((restore) =>
 				Effect.gen(function* () {
+					yield* touch(request.taskId)
 					const lease = yield* restore(acquireAgentLease(request))
 					if (lease === null) return yield* restore(effect)
-					return yield* restore(effect).pipe(Effect.ensuring(releaseAgentCall(request.taskId, lease)))
+					return yield* restore(effect).pipe(
+						Effect.ensuring(Effect.andThen(touch(request.taskId), releaseAgentCall(request.taskId, lease))),
+					)
 				}),
 			)
 
@@ -410,6 +523,7 @@ export const makeBrowserService = (options: BrowserServiceOptions) =>
 		const takeControl = (taskId: string) =>
 			Effect.gen(function* () {
 				if (entries.get(taskId)?.state !== 'running') return
+				yield* touch(taskId)
 				const now = yield* Clock.currentTimeMillis
 				const current = leases.get(taskId)
 				if (current?.kind === 'user') {
@@ -424,7 +538,12 @@ export const makeBrowserService = (options: BrowserServiceOptions) =>
 			})
 
 		const releaseControl = (taskId: string) =>
-			Effect.suspend(() => (leases.get(taskId)?.kind === 'user' ? replaceLease(taskId, undefined) : Effect.void))
+			Effect.andThen(
+				touch(taskId),
+				Effect.suspend(() =>
+					leases.get(taskId)?.kind === 'user' ? replaceLease(taskId, undefined) : Effect.void,
+				),
+			)
 
 		/** A user navigation runs in the background, so the inputs after it are not held up. */
 		const navigateInBackground = (taskId: string, action: string, run: () => Promise<unknown>) =>
@@ -443,6 +562,7 @@ export const makeBrowserService = (options: BrowserServiceOptions) =>
 			Effect.gen(function* () {
 				const entry = entries.get(taskId)
 				if (entry?.state !== 'running') return 'not-running'
+				yield* touch(taskId)
 				const lease = leases.get(taskId)
 				if (lease?.kind === 'agent') return 'dropped'
 				if (lease?.kind === 'user') lease.lastInput = yield* Clock.currentTimeMillis
@@ -480,7 +600,30 @@ export const makeBrowserService = (options: BrowserServiceOptions) =>
 				}
 			}).pipe(Effect.map((outcome): BrowserUserActionOutcome => outcome))
 
-		const launch = (taskId: string, sandbox: SessionSandbox) =>
+		/** Stops the browser once nobody has used it for the idle timeout. An agent call in flight is use. */
+		const watchIdle = (taskId: string, browser: LaunchedBrowser, attachments: Attachments) =>
+			Effect.gen(function* () {
+				while (true) {
+					const now = yield* Clock.currentTimeMillis
+					const lease = leases.get(taskId)
+					if (lease?.kind === 'agent' && lease.active > 0) attachments.lastActivity = now
+					const remaining = idleTimeoutMs - (now - attachments.lastActivity)
+					if (remaining <= 0) break
+					yield* Effect.sleep(Duration.millis(remaining))
+				}
+				// The stop below must not wait for this fiber to be interrupted.
+				attachments.idleTimer = null
+				if (!isCurrent(taskId, browser)) return
+				yield* Effect.logInfo('Stopping the idle task browser').pipe(
+					Effect.annotateLogs({ taskId, idleMinutes: idleTimeoutMs / 60_000 }),
+				)
+				yield* withTaskLock(
+					taskId,
+					Effect.suspend(() => (isCurrent(taskId, browser) ? stopLocked(taskId) : Effect.void)),
+				)
+			}).pipe(Effect.forkIn(scope))
+
+		const launch = (taskId: string, sandbox: SessionSandbox, viewport: BrowserViewport) =>
 			Effect.gen(function* () {
 				const bridge = yield* options.bridge.forTask({ id: taskId, sandbox })
 				const browser = yield* Effect.gen(function* () {
@@ -504,88 +647,207 @@ export const makeBrowserService = (options: BrowserServiceOptions) =>
 				return { browser, bridge }
 			})
 
-		const start = (taskId: string) =>
+		/** What a crash leaves: the browser down and saying so, and nothing it held still held. */
+		const crashed = (taskId: string, entry: Extract<Entry, { state: 'running' }>) => {
+			entries.set(taskId, { state: 'crashed', error: BROWSER_CRASHED_REASON })
+			entry.attachments.unwatch()
+			const idle = entry.attachments.idleTimer
+			entry.attachments.idleTimer = null
+			Effect.runFork(
+				Effect.andThen(replaceLease(taskId, undefined), idle === null ? Effect.void : Fiber.interrupt(idle)),
+			)
+			// Chromium's last page is still known, so a restart reopens it.
+			void persistState(taskId, entry.browser)
+			logger.warn({ taskId }, 'The task browser crashed')
+			emitStatus(taskId, { state: 'crashed', error: BROWSER_CRASHED_REASON })
+			entry.bridge
+				?.close()
+				.catch((error: unknown) =>
+					logger.warn({ taskId, error }, 'Could not close the task browser network bridge'),
+				)
+		}
+
+		const startLocked = (taskId: string): Effect.Effect<BrowserStatus, BrowserStartError> =>
+			Effect.gen(function* () {
+				const existing = entries.get(taskId)
+				if (existing?.state === 'running') {
+					yield* touch(taskId)
+					return yield* runningStatus(taskId, existing.browser)
+				}
+				const sandbox = yield* options.taskSandbox(taskId)
+				entries.set(taskId, { state: 'starting' })
+				emitStatus(taskId, { state: 'starting' })
+				// Any failure, defects included, leaves the browser stopped rather than stuck starting.
+				const { browser, bridge, resumed, closed } = yield* Effect.gen(function* () {
+					const saved = yield* Effect.promise(() =>
+						savedState(taskId).then(() => readBrowserState(options.home, taskId)),
+					)
+					const launched = yield* launch(taskId, sandbox, saved.viewport ?? defaultViewport)
+					let exited = false
+					let reportClose = () => {}
+					const closed = new Promise<void>((resolve) => {
+						reportClose = resolve
+					})
+					launched.browser.onClose(() => {
+						exited = true
+						reportClose()
+						const entry = entries.get(taskId)
+						if (entry?.state === 'running' && entry.browser === launched.browser) crashed(taskId, entry)
+					})
+					// Back to the page it showed last. One that does not load (a dev server that is down)
+					// shows Chromium's error page, and the browser runs all the same.
+					if (saved.lastUrl !== undefined) {
+						const lastUrl = saved.lastUrl
+						yield* Effect.tryPromise(() =>
+							launched.browser.page.goto(lastUrl, RESTORE_TIMEOUT_MS, 'load'),
+						).pipe(
+							Effect.catchCause((cause) =>
+								Effect.logInfo('The task browser could not reopen its last page').pipe(
+									Effect.annotateLogs({ taskId, lastUrl, cause }),
+								),
+							),
+						)
+					}
+					if (exited) {
+						yield* closeBridge(taskId, launched.bridge)
+						return yield* Effect.fail(
+							new BrowserLaunchError({
+								taskId,
+								stage: 'launch',
+								cause: new Error('Chromium exited while it was starting.'),
+							}),
+						)
+					}
+					return { ...launched, resumed: saved.lastUrl, closed }
+				}).pipe(Effect.onError(() => Effect.sync(() => entries.delete(taskId))))
+				const attachments: Attachments = {
+					unwatch: () => undefined,
+					screencast: null,
+					diagnosticsPending: false,
+					savePending: false,
+					lastActivity: yield* Clock.currentTimeMillis,
+					idleTimer: null,
+				}
+				entries.set(taskId, {
+					state: 'running',
+					browser,
+					bridge,
+					attachments,
+					page: guardPage(taskId, browser, closed),
+				})
+				yield* attach(taskId, browser, attachments)
+				attachments.idleTimer = yield* watchIdle(taskId, browser, attachments)
+				yield* Effect.logInfo('Task browser started').pipe(
+					Effect.annotateLogs({ taskId, sandbox, resumed: resumed ?? null }),
+				)
+				const status = yield* runningStatus(taskId, browser)
+				if (isCurrent(taskId, browser)) emitStatus(taskId, status)
+				return status
+			}).pipe(
+				Effect.onError((cause) =>
+					Effect.sync(() => {
+						if (entries.has(taskId)) return
+						emitStatus(taskId, { state: 'stopped', error: startFailure(cause) })
+					}),
+				),
+			)
+
+		/** Stops whatever the task's browser is; a crashed one becomes stopped. Runs under the task lock. */
+		function stopLocked(taskId: string): Effect.Effect<void> {
+			return Effect.gen(function* () {
+				const entry = entries.get(taskId)
+				if (entry === undefined || entry.state === 'starting') return
+				entries.delete(taskId)
+				if (entry.state === 'crashed') {
+					emitStatus(taskId, { state: 'stopped' })
+					return
+				}
+				// Stop ends any lease; agent calls waiting on the user find the browser stopped.
+				yield* replaceLease(taskId, undefined)
+				const idle = entry.attachments.idleTimer
+				entry.attachments.idleTimer = null
+				if (idle !== null) yield* Fiber.interrupt(idle)
+				yield* Effect.promise(() => persistState(taskId, entry.browser))
+				yield* detach(entry.attachments)
+				yield* Effect.promise(() => entry.browser.close().catch(() => undefined)).pipe(
+					Effect.timeoutOption(CLOSE_TIMEOUT),
+				)
+				yield* closeBridge(taskId, entry.bridge)
+				emitStatus(taskId, { state: 'stopped' })
+				yield* Effect.logInfo('Task browser stopped').pipe(Effect.annotateLogs({ taskId }))
+			})
+		}
+
+		// A caller that gives up must not leave a Chromium nobody tracks.
+		const start = (taskId: string) => withTaskLock(taskId, startLocked(taskId)).pipe(Effect.uninterruptible)
+
+		const restart = (taskId: string) =>
 			withTaskLock(
 				taskId,
-				Effect.gen(function* () {
-					const existing = entries.get(taskId)
-					if (existing?.state === 'running') return yield* runningStatus(taskId, existing.browser)
-					const sandbox = yield* options.taskSandbox(taskId)
-					entries.set(taskId, { state: 'starting' })
-					emitStatus(taskId, { state: 'starting' })
-					// Any failure, defects included, leaves the browser stopped rather than stuck starting.
-					const { browser, bridge } = yield* launch(taskId, sandbox).pipe(
-						Effect.onError(() => Effect.sync(() => entries.delete(taskId))),
-					)
-					browser.onClose(() => {
-						const entry = entries.get(taskId)
-						if (entry?.state !== 'running' || entry.browser !== browser) return
-						entries.delete(taskId)
-						entry.attachments.unwatch()
-						Effect.runFork(replaceLease(taskId, undefined))
-						logger.warn({ taskId }, 'The task browser closed unexpectedly')
-						emitStatus(taskId, { state: 'stopped', error: 'The browser closed unexpectedly.' })
-						bridge
-							?.close()
-							.catch((error: unknown) =>
-								logger.warn({ taskId, error }, 'Could not close the task browser network bridge'),
-							)
-					})
-					const attachments: Attachments = {
-						unwatch: () => undefined,
-						screencast: null,
-						diagnosticsPending: false,
-					}
-					entries.set(taskId, { state: 'running', browser, bridge, attachments })
-					yield* attach(taskId, browser, attachments)
-					yield* Effect.logInfo('Task browser started').pipe(Effect.annotateLogs({ taskId, sandbox }))
-					const status = yield* runningStatus(taskId, browser)
-					if (isCurrent(taskId, browser)) emitStatus(taskId, status)
-					return status
-				}).pipe(
-					Effect.onError((cause) =>
-						Effect.sync(() => {
-							if (entries.has(taskId)) return
-							emitStatus(taskId, { state: 'stopped', error: startFailure(cause) })
-						}),
+				Effect.suspend(() =>
+					Effect.logInfo('Restarting the task browser').pipe(
+						Effect.annotateLogs({ taskId, state: entries.get(taskId)?.state ?? 'stopped' }),
+						Effect.andThen(stopLocked(taskId)),
+						Effect.andThen(startLocked(taskId)),
 					),
 				),
-				// A caller that gives up must not leave a Chromium nobody tracks.
 			).pipe(Effect.uninterruptible)
 
-		const stop = (taskId: string) =>
+		const stop = (taskId: string) => withTaskLock(taskId, stopLocked(taskId)).pipe(Effect.uninterruptible)
+
+		const purge = (taskId: string) =>
 			withTaskLock(
 				taskId,
 				Effect.gen(function* () {
-					const entry = entries.get(taskId)
-					if (entry?.state !== 'running') return
-					entries.delete(taskId)
-					// Stop ends any lease; agent calls waiting on the user find the browser stopped.
-					yield* replaceLease(taskId, undefined)
-					yield* detach(entry.attachments)
-					yield* Effect.promise(() => entry.browser.close().catch(() => undefined)).pipe(
-						Effect.timeoutOption(CLOSE_TIMEOUT),
+					yield* stopLocked(taskId)
+					yield* Effect.promise(() => savedState(taskId))
+					// A task that never had a browser here has nothing to delete, and says nothing.
+					const removed = yield* Effect.tryPromise(async () => {
+						const dir = taskBrowserDir(options.home, taskId)
+						if (!(await stat(dir).catch(() => null))) return null
+						await rm(dir, { recursive: true, force: true })
+						return dir
+					}).pipe(
+						Effect.option,
+						Effect.map((dir) => Option.flatMap(dir, Option.fromNullOr)),
 					)
-					yield* closeBridge(taskId, entry.bridge)
-					emitStatus(taskId, { state: 'stopped' })
-					yield* Effect.logInfo('Task browser stopped').pipe(Effect.annotateLogs({ taskId }))
+					frameSeq.delete(taskId)
+					if (Option.isSome(removed)) {
+						yield* Effect.logInfo('Deleted the task browser profile').pipe(
+							Effect.annotateLogs({ taskId, dir: removed.value }),
+						)
+					}
 				}),
-			).pipe(Effect.uninterruptible)
+			).pipe(
+				Effect.catchCause((cause) =>
+					Effect.logWarning('Could not delete the task browser profile').pipe(
+						Effect.annotateLogs({ taskId, cause }),
+					),
+				),
+				Effect.uninterruptible,
+			)
+
+		const storedTaskIds = Effect.promise(async () => {
+			const entriesOnDisk = await readdir(join(options.home, 'browser'), { withFileTypes: true }).catch(() => [])
+			return entriesOnDisk.filter((entry) => entry.isDirectory()).map((entry) => entry.name)
+		})
 
 		const status = (taskId: string) =>
 			Effect.suspend(() => {
 				const entry = entries.get(taskId)
 				if (entry === undefined) return Effect.succeed<BrowserStatus>({ state: 'stopped' })
 				if (entry.state === 'starting') return Effect.succeed<BrowserStatus>({ state: 'starting' })
+				if (entry.state === 'crashed')
+					return Effect.succeed<BrowserStatus>({ state: 'crashed', error: entry.error })
 				return runningStatus(taskId, entry.browser)
 			})
 
 		const page = (taskId: string) =>
-			Effect.suspend(() => {
+			Effect.suspend((): Effect.Effect<BrowserPage, BrowserNotRunningError | BrowserCrashedError> => {
 				const entry = entries.get(taskId)
-				return entry?.state === 'running'
-					? Effect.succeed(entry.browser.page)
-					: Effect.fail(new BrowserNotRunningError({ taskId }))
+				if (entry?.state === 'running') return touch(taskId).pipe(Effect.as(entry.page))
+				if (entry?.state === 'crashed') return Effect.fail(new BrowserCrashedError({ taskId }))
+				return Effect.fail(new BrowserNotRunningError({ taskId }))
 			})
 
 		const stopAll = Effect.suspend(() =>
@@ -605,7 +867,10 @@ export const makeBrowserService = (options: BrowserServiceOptions) =>
 
 		return BrowserService.of({
 			start,
+			restart,
 			stop,
+			purge,
+			storedTaskIds,
 			status,
 			page,
 			withAgentLease,

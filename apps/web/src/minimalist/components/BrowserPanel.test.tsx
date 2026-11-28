@@ -175,6 +175,45 @@ describe('BrowserPanel', () => {
 		expect(screen.queryByRole('button', { name: 'Stop browser' })).toBeNull()
 	})
 
+	it('shows a crashed browser with its reason and a Restart button that sends restart', async () => {
+		render(<BrowserPanel taskId={TASK_ID} />)
+		await waitFor(() => expect(api.watch).toHaveBeenCalled())
+		await emit(status({ state: 'running', url: 'http://localhost:5173/' }))
+		await emit(status({ state: 'crashed', error: 'Chromium exited unexpectedly.' }))
+		expect(screen.getByRole('heading', { name: 'The browser crashed' })).toBeVisible()
+		expect(screen.getByRole('status')).toHaveTextContent('Crashed')
+		expect(screen.getByRole('alert')).toHaveTextContent('Chromium exited unexpectedly.')
+		expect(screen.queryByRole('img', { name: /Live view/ })).toBeNull()
+		expect(screen.queryByRole('button', { name: 'Start browser' })).toBeNull()
+
+		fireEvent.click(screen.getByRole('button', { name: 'Restart browser' }))
+		await waitFor(() => expect(api.command).toHaveBeenCalledWith({ taskId: TASK_ID, command: { type: 'restart' } }))
+	})
+
+	it('restarts a running browser from the toolbar', async () => {
+		render(<BrowserPanel taskId={TASK_ID} />)
+		await waitFor(() => expect(api.watch).toHaveBeenCalled())
+		await emit(status({ state: 'running', url: 'http://localhost:5173/' }))
+		fireEvent.click(screen.getByRole('button', { name: 'Restart browser' }))
+		await waitFor(() => expect(api.command).toHaveBeenCalledWith({ taskId: TASK_ID, command: { type: 'restart' } }))
+	})
+
+	it("says the browser's machine is offline instead of showing the last page", async () => {
+		render(<BrowserPanel taskId={TASK_ID} />)
+		await waitFor(() => expect(api.watch).toHaveBeenCalled())
+		await emit(status({ state: 'running', url: 'http://localhost:5173/', hostOnline: false }))
+		expect(screen.getByRole('heading', { name: "The browser's machine is offline" })).toBeVisible()
+		expect(screen.getByRole('status')).toHaveTextContent('Offline')
+		expect(screen.queryByRole('img', { name: /Live view/ })).toBeNull()
+		expect(screen.queryByRole('button', { name: /Start browser|Stop browser|Restart browser/ })).toBeNull()
+		expect(screen.getByRole('textbox', { name: 'Address' })).toBeDisabled()
+
+		// The machine comes back: the API sends the status again with the host online.
+		await emit(status({ state: 'running', url: 'http://localhost:5173/', hostOnline: true }))
+		expect(screen.getByRole('status')).toHaveTextContent('Running')
+		expect(screen.getByRole('img', { name: /Live view/ })).toBeVisible()
+	})
+
 	it('shares one watch between every view of the same task', async () => {
 		render(
 			<>

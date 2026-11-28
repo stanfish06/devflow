@@ -299,6 +299,12 @@ describe('task browser', () => {
 		browser.status = { state: 'starting' }
 		view.update()
 		expect(screen.getByRole('button', { name: 'Browser, starting' })).toBeVisible()
+		browser.status = { state: 'crashed', error: 'Chromium exited unexpectedly.' }
+		view.update()
+		expect(screen.getByRole('button', { name: 'Browser, crashed' })).toBeVisible()
+		browser.status = { state: 'running', url: 'http://localhost:5173/', hostOnline: false }
+		view.update()
+		expect(screen.getByRole('button', { name: 'Browser, offline' })).toBeVisible()
 	})
 
 	it('has no browser while the agent browser is off, even from a browser link', () => {

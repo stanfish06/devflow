@@ -18,8 +18,8 @@ import {
 import { PageDiagnostics } from '@/browser/page-diagnostics'
 import type { Screencast, ScreencastFrame } from '@/browser/screencast'
 import { describeRef, staleRefError } from '@/browser/snapshot'
-import { BrowserNotRunningError } from '@/effects/services/browser/browser.errors'
-import { BrowserService } from '@/effects/services/browser/browser.service'
+import { BrowserCrashedError, BrowserNotRunningError } from '@/effects/services/browser/browser.errors'
+import { BrowserService, type BrowserStatus } from '@/effects/services/browser/browser.service'
 
 /** BrowserService for session tests that never turn the agent browser on. */
 export function makeUnusedBrowserService() {
@@ -27,7 +27,10 @@ export function makeUnusedBrowserService() {
 		BrowserService,
 		BrowserService.of({
 			start: () => Effect.die('unused BrowserService.start'),
+			restart: () => Effect.die('unused BrowserService.restart'),
 			stop: () => Effect.die('unused BrowserService.stop'),
+			purge: () => Effect.die('unused BrowserService.purge'),
+			storedTaskIds: Effect.succeed([]),
 			status: () => Effect.die('unused BrowserService.status'),
 			page: () => Effect.die('unused BrowserService.page'),
 			withAgentLease: () => Effect.die('unused BrowserService.withAgentLease'),
@@ -45,30 +48,45 @@ export function makeUnusedBrowserService() {
 
 /**
  * A BrowserService over one fake page, for adapter tests: stopped until `start`, and `page` fails
- * the way the real service does while it is stopped. Agent calls run without a lease; the leases
- * asked for and the turns ended are recorded.
+ * the way the real service does while it is stopped or crashed. Agent calls run without a lease;
+ * the leases asked for, the turns ended and the restarts are recorded.
  */
 export function makeFakeBrowserService() {
 	const page = new FakeBrowserPage()
 	const leases: Array<{ readonly taskId: string; readonly sessionId: string; readonly agent: string }> = []
 	const endedTurns: string[] = []
-	let running = false
+	let state: 'stopped' | 'running' | 'crashed' = 'stopped'
+	let restarts = 0
+	const running = () => ({ state: 'running' as const, url: page.url(), title: '' })
 	const browser = BrowserService.of({
 		start: () =>
 			Effect.sync(() => {
-				running = true
-				return { state: 'running' as const, url: page.url(), title: '' }
+				state = 'running'
+				return running()
+			}),
+		restart: () =>
+			Effect.sync(() => {
+				restarts += 1
+				state = 'running'
+				return running()
 			}),
 		stop: () =>
 			Effect.sync(() => {
-				running = false
+				state = 'stopped'
 			}),
+		purge: () => Effect.void,
+		storedTaskIds: Effect.succeed([]),
 		status: () =>
-			Effect.sync(() =>
-				running ? { state: 'running' as const, url: page.url() } : { state: 'stopped' as const },
-			),
-		page: (taskId) =>
-			running ? Effect.succeed<BrowserPage>(page) : Effect.fail(new BrowserNotRunningError({ taskId })),
+			Effect.sync((): BrowserStatus => {
+				if (state === 'running') return { state: 'running', url: page.url() }
+				if (state === 'crashed') return { state: 'crashed', error: 'Chromium exited unexpectedly.' }
+				return { state: 'stopped' }
+			}),
+		page: (taskId) => {
+			if (state === 'running') return Effect.succeed<BrowserPage>(page)
+			if (state === 'crashed') return Effect.fail(new BrowserCrashedError({ taskId }))
+			return Effect.fail(new BrowserNotRunningError({ taskId }))
+		},
 		withAgentLease: (request, effect) =>
 			Effect.suspend(() => {
 				leases.push({ ...request })
@@ -82,7 +100,17 @@ export function makeFakeBrowserService() {
 		list: Effect.succeed([]),
 		events: Stream.empty as Stream.Stream<BrowserEvent>,
 	})
-	return { browser, page, leases, endedTurns }
+	return {
+		browser,
+		page,
+		leases,
+		endedTurns,
+		restarts: () => restarts,
+		/** Simulates Chromium exiting on its own. */
+		crash: () => {
+			state = 'crashed'
+		},
+	}
 }
 
 /** A page that records navigations and answers snapshots from a script. */
@@ -93,6 +121,21 @@ export class FakeBrowserPage implements BrowserPage {
 	readonly visited: string[] = []
 	/** Replaces the default navigation, for errors and redirects. */
 	onGoto: ((url: string) => Promise<BrowserNavigation>) | undefined
+	private failClosed: (error: Error) => void = () => undefined
+	/** A call that does not finish on its own: it fails once the test closes the page. */
+	readonly closed: Promise<never> = new Promise<never>((_, reject) => {
+		this.failClosed = reject
+	})
+
+	constructor() {
+		// Only the calls a test makes wait on it; a page nobody closes must not reject unheard.
+		this.closed.catch(() => undefined)
+	}
+
+	/** Fails the calls waiting on `closed`, as Playwright does when the page closes under them. */
+	close(error: Error) {
+		this.failClosed(error)
+	}
 	readonly diagnostics = new PageDiagnostics()
 	/** The pages `goto` opened, for back and forward. */
 	private history: string[] = []
@@ -269,6 +312,7 @@ export function makeFakeBrowserLauncher() {
 	let installs = 0
 	let failNextLaunch: Error | undefined
 	let failNextScreencast: Error | undefined
+	let failNextGoto: Error | undefined
 	const launcher: BrowserLauncher = {
 		install: async () => {
 			installs += 1
@@ -284,6 +328,16 @@ export function makeFakeBrowserLauncher() {
 				for (const listener of listeners.splice(0)) listener()
 			}
 			const page = new FakeBrowserPage()
+			page.size = options.viewport
+			if (failNextGoto) {
+				const error = failNextGoto
+				failNextGoto = undefined
+				page.onGoto = async (url) => {
+					page.onGoto = undefined
+					page.currentUrl = 'chrome-error://chromewebdata/'
+					throw Object.assign(error, { url })
+				}
+			}
 			page.failScreencast = failNextScreencast
 			failNextScreencast = undefined
 			const launch: FakeLaunch = {
@@ -319,6 +373,10 @@ export function makeFakeBrowserLauncher() {
 		},
 		failNextScreencast: (error: Error) => {
 			failNextScreencast = error
+		},
+		/** Makes the next browser's first navigation fail, as a dev server that is down would. */
+		failNextGoto: (error: Error) => {
+			failNextGoto = error
 		},
 	}
 }

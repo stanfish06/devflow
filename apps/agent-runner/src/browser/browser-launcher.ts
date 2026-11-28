@@ -19,6 +19,9 @@ export interface BrowserViewport {
 
 export const DEFAULT_BROWSER_VIEWPORT: BrowserViewport = { width: 1280, height: 800 }
 
+/** The viewports the agent may resize to, and a saved one may restore. */
+export const BROWSER_VIEWPORT_LIMITS = { minWidth: 240, maxWidth: 3_840, minHeight: 240, maxHeight: 2_400 } as const
+
 /** A proxy Chromium sends all traffic through, `localhost` included (see launch-args.ts). */
 export interface BrowserProxy {
 	readonly server: string

@@ -178,6 +178,8 @@ describe('summarizeStep for task browser tools', () => {
 		})
 		expect(summarizeStep(browser('start', {}, { done: false })).verb).toBe('Starting the browser')
 		expect(summarizeStep(browser('stop')).verb).toBe('Stopped the browser')
+		expect(summarizeStep(browser('restart')).verb).toBe('Restarted the browser')
+		expect(summarizeStep(browser('restart', {}, { done: false })).verb).toBe('Restarting the browser')
 		expect(summarizeStep(browser('status')).verb).toBe('Checked the browser')
 	})
 

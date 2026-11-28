@@ -99,6 +99,10 @@ function startStaticServer(): Promise<Server> {
 			)
 			return
 		}
+		if (url.pathname === '/hang') {
+			// Never answers: a navigation here is in flight until something gives.
+			return
+		}
 		if (url.pathname === '/api/fail') {
 			response.writeHead(500, { 'content-type': 'application/json' })
 			response.end('{"error":"nope"}')
@@ -156,6 +160,7 @@ describe.skipIf(!ENABLED)('task browser with real Chromium', () => {
 
 	afterAll(async () => {
 		await Effect.runPromise(Scope.close(scope, Exit.void))
+		server.closeAllConnections()
 		await new Promise((resolveClose) => server.close(resolveClose))
 		await rm(home, { recursive: true, force: true })
 	})
@@ -331,6 +336,8 @@ describe.skipIf(!ENABLED)('task browser with real Chromium', () => {
 		})
 		const context = { ...CONTEXT, screenshots }
 		await call('start', {}, context)
+		// A start reopens the size an earlier test left; these sizes are the default viewport's.
+		await call('resize', { width: 1280, height: 800 }, context)
 		await call('navigate', { url: `${origin}/signup` }, context)
 
 		const viewport = await call('screenshot', {}, context)
@@ -392,6 +399,41 @@ describe.skipIf(!ENABLED)('task browser with real Chromium', () => {
 		expect(refused.text).toContain('Is the dev server running?')
 		await call('stop', {}, DOCKER_CONTEXT)
 	}, 120_000)
+
+	test('a Chromium that dies reads as crashed, fails the call in flight, and restart reopens its page', async () => {
+		await call('start')
+		await call('resize', { width: 1024, height: 700 })
+		await call('navigate', { url: `${origin}/signup` })
+		const profile = join(home, 'browser', TASK_ID, 'profile')
+		const inFlight = call('navigate', { url: `${origin}/hang` })
+		await new Promise((resolveWait) => setTimeout(resolveWait, 300))
+		// Kill Chromium as the OOM killer would: no chance to close cleanly.
+		await promisify(execFile)('pkill', ['-KILL', '-f', `user-data-dir=${profile}`])
+		const crashedText =
+			'The task browser crashed. Call browser_restart to start it again on the same profile and page.'
+		expect(await inFlight).toEqual({ isError: true, text: crashedText })
+		expect(await Effect.runPromise(browser.status(TASK_ID))).toEqual({
+			state: 'crashed',
+			error: 'Chromium exited unexpectedly.',
+		})
+		expect(await call('snapshot')).toEqual({ isError: true, text: crashedText })
+
+		const restarted = await call('restart')
+		expect(restarted).toEqual({
+			isError: false,
+			text: `The task browser restarted and is running.\nURL: ${origin}/signup\nTitle: Sign up`,
+		})
+		// A restart of a running browser closes it cleanly, so its cookies are kept too.
+		await call('restart')
+		const who = await call('navigate', { url: `${origin}/whoami` })
+		expect(who.isError).toBe(false)
+		expect((await call('snapshot')).text).toContain('cookie: devflow_session=kept')
+		await call('stop')
+		expect(JSON.parse(await readFile(join(home, 'browser', TASK_ID, 'state.json'), 'utf8'))).toEqual({
+			lastUrl: `${origin}/whoami`,
+			viewport: { width: 1024, height: 700 },
+		})
+	}, 180_000)
 
 	test('the Playwright launcher works under Bun, the daemon runtime', async () => {
 		const profile = join(home, 'bun-profile')

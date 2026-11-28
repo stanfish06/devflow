@@ -1,6 +1,7 @@
 /**
  * The relay across API instances, over Redis pub/sub on `KV_URL`. Each task has a channel for its
- * events and keys for its last status and frame; each host has a channel for its commands. One connection
+ * events and keys for its last status and frame; each host has a channel for its commands and a set
+ * of the tasks it published a status for. One connection
  * publishes and reads statuses; a second one, in subscriber mode, carries every subscription of
  * this instance.
  */
@@ -84,6 +85,19 @@ export const makeRedisBrowserRelayBackend = (publisher: Redis, subscriber: Redis
 				? attempt('delete', () => publisher.del(key)).pipe(Effect.asVoid)
 				: attempt('set', () => publisher.set(key, value, 'EX', BROWSER_RELAY_TTL_SECONDS)).pipe(Effect.asVoid),
 		get: (key) => attempt('get', () => publisher.get(key)),
+		addMember: (key, member) =>
+			attempt('add member', () =>
+				publisher.multi().sadd(key, member).expire(key, BROWSER_RELAY_TTL_SECONDS).exec(),
+			).pipe(Effect.asVoid),
+		takeMembers: (key) =>
+			attempt('take members', async () => {
+				const results = await publisher.multi().smembers(key).del(key).exec()
+				const [error, members] = results?.[0] ?? [null, []]
+				if (error) throw error
+				return Array.isArray(members)
+					? members.filter((member): member is string => typeof member === 'string')
+					: []
+			}),
 	}
 }
 

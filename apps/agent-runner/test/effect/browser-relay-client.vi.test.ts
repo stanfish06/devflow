@@ -60,11 +60,14 @@ class Feed<T> implements AsyncIterable<T> {
 function makeFakeTransport() {
 	const streams: Array<Feed<BrowserHostCommand> | Error> = []
 	const published: BrowserEvent[][] = []
+	/** The live task ids each connection named, in order. */
+	const liveOnConnect: string[][] = []
 	let connects = 0
 	let failPublish = false
 	const transport: BrowserRelayTransport = {
-		commands: async () => {
+		commands: async (liveTaskIds) => {
 			connects += 1
+			liveOnConnect.push([...liveTaskIds])
 			const next = streams.shift()
 			if (next === undefined || next instanceof Error) throw next ?? new Error('connection refused')
 			return next
@@ -77,6 +80,7 @@ function makeFakeTransport() {
 	return {
 		transport,
 		published,
+		liveOnConnect,
 		connects: () => connects,
 		queueStream: () => {
 			const feed = new Feed<BrowserHostCommand>()
@@ -105,7 +109,14 @@ const makeFakeBrowser = Effect.gen(function* () {
 				calls.push(`start ${taskId}`)
 				return { state: 'running' as const }
 			}),
+		restart: (taskId) =>
+			Effect.sync(() => {
+				calls.push(`restart ${taskId}`)
+				return { state: 'running' as const }
+			}),
 		stop: (taskId) => Effect.sync(() => void calls.push(`stop ${taskId}`)),
+		purge: () => Effect.die('unused'),
+		storedTaskIds: Effect.succeed([]),
 		status: () => Effect.succeed({ state: 'stopped' as const }),
 		page: () => Effect.die('unused'),
 		withAgentLease: () => Effect.die('unused'),
@@ -152,7 +163,7 @@ const waitUntil = (check: () => boolean, what: string) =>
 	})
 
 describe('browser relay client', () => {
-	it.live('carries out start and stop commands from the command stream', () =>
+	it.live('carries out start, stop and restart commands from the command stream', () =>
 		Effect.gen(function* () {
 			const browser = yield* makeFakeBrowser
 			const api = makeFakeTransport()
@@ -165,8 +176,9 @@ describe('browser relay client', () => {
 
 			feed.push({ taskId: TASK_ID, command: { type: 'start' } })
 			feed.push({ taskId: OTHER_TASK_ID, command: { type: 'stop' } })
-			yield* waitUntil(() => browser.calls.length === 2, 'both commands')
-			expect(browser.calls).toEqual([`start ${TASK_ID}`, `stop ${OTHER_TASK_ID}`])
+			feed.push({ taskId: TASK_ID, command: { type: 'restart' } })
+			yield* waitUntil(() => browser.calls.length === 3, 'every command')
+			expect(browser.calls).toEqual([`start ${TASK_ID}`, `stop ${OTHER_TASK_ID}`, `restart ${TASK_ID}`])
 
 			yield* Fiber.interrupt(client)
 			expect(feed.returned).toBe(true)
@@ -227,6 +239,8 @@ describe('browser relay client', () => {
 			yield* waitUntil(() => browser.calls.length === 1, 'the command on the new stream')
 			expect(browser.calls).toEqual([`stop ${TASK_ID}`])
 
+			// Each connection names the browsers that still run, so the API forgets only the others.
+			expect(api.liveOnConnect).toEqual([[TASK_ID], [TASK_ID], [TASK_ID]])
 			// The API may have restarted and forgotten every status: each connection republishes them.
 			yield* waitUntil(() => api.published.flat().length >= 2, 'the republished statuses')
 			expect(api.published.flat().slice(0, 2)).toEqual([

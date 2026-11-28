@@ -32,7 +32,11 @@ describe.each(backends)('BrowserRelay over %s', (_, layer) => {
 		open.push(iterator)
 		return iterator as AsyncIterator<BrowserEvent>
 	}
-	const publish = (event: BrowserEvent) => run(BrowserRelay.use((relay) => relay.publish(event)))
+	const HOST = `host-${crypto.randomUUID()}`
+	const publish = (event: BrowserEvent, hostId = HOST) =>
+		run(BrowserRelay.use((relay) => relay.publish(hostId, event)))
+	const clearHost = (hostId: string, keep: ReadonlyArray<string> = []) =>
+		run(BrowserRelay.use((relay) => relay.clearHost(hostId, keep)))
 
 	it('leads a watch with the last status, then streams events in order', async () => {
 		const id = taskId()
@@ -92,6 +96,50 @@ describe.each(backends)('BrowserRelay over %s', (_, layer) => {
 		expect(await run(BrowserRelay.use((relay) => relay.lastStatus(id)))).toBeNull()
 		const events = await watch(id)
 		expect(await nextEvent(events)).toEqual({ type: 'status', taskId: id, status: { state: 'stopped' } })
+	})
+
+	it("clears a reconnecting host's statuses but the live ones, and tells their watchers", async () => {
+		const hostId = `host-${crypto.randomUUID()}`
+		const [gone, crashed, live, stopped, elsewhere] = [taskId(), taskId(), taskId(), taskId(), taskId()]
+		const running = { state: 'running' as const, url: 'http://localhost:5173/' }
+		await publish({ type: 'status', taskId: gone, status: running }, hostId)
+		await publish({ type: 'frame', taskId: gone, jpegBase64: 'f', width: 8, height: 5, seq: 0 }, hostId)
+		await publish(
+			{ type: 'status', taskId: crashed, status: { state: 'crashed', error: 'Chromium exited.' } },
+			hostId,
+		)
+		await publish({ type: 'status', taskId: live, status: running }, hostId)
+		await publish({ type: 'status', taskId: stopped, status: running }, hostId)
+		await publish({ type: 'status', taskId: stopped, status: { state: 'stopped' } }, hostId)
+		await publish({ type: 'status', taskId: elsewhere, status: running }, `host-${crypto.randomUUID()}`)
+		const watcher = await watch(gone)
+		expect(await nextEvent(watcher, 'first status')).toEqual({ type: 'status', taskId: gone, status: running })
+		expect((await nextEvent(watcher, 'last frame')).type).toBe('frame')
+
+		const cleared = await clearHost(hostId, [live])
+		expect([...cleared].sort()).toEqual([gone, crashed].sort())
+		expect(await nextEvent(watcher, 'stopped')).toEqual({
+			type: 'status',
+			taskId: gone,
+			status: { state: 'stopped' },
+		})
+		const lastStatus = (id: string) => run(BrowserRelay.use((relay) => relay.lastStatus(id)))
+		expect(await lastStatus(gone)).toBeNull()
+		expect(await lastStatus(crashed)).toBeNull()
+		expect(await lastStatus(live)).toEqual(running)
+		expect(await lastStatus(elsewhere)).toEqual(running)
+		// A new watcher of the cleared browser gets no stale frame either. (Over Redis the stopped
+		// message may still be in flight and reach it too.)
+		const late = await watch(gone)
+		expect(await nextEvent(late)).toEqual({ type: 'status', taskId: gone, status: { state: 'stopped' } })
+		const more: unknown[] = []
+		for (let next = await quietFor(late.next()); next !== 'quiet'; next = await quietFor(late.next()))
+			more.push(next)
+		expect(more.filter((event) => (event as BrowserEvent).type === 'frame')).toEqual([])
+
+		// The live browser stays in the host's index: the next reconnect without it clears it.
+		expect(await clearHost(hostId)).toEqual([live])
+		expect(await clearHost(hostId)).toEqual([])
 	})
 
 	it('delivers a command to the host only while its daemon listens, even when the daemon left mid-wait', async () => {

@@ -12,6 +12,15 @@ export class BrowserNotRunningError extends Data.TaggedError('BrowserNotRunningE
 	}
 }
 
+/** Chromium exited without being asked to; it stays down until the agent or the user restarts it. */
+export class BrowserCrashedError extends Data.TaggedError('BrowserCrashedError')<{
+	readonly taskId: string
+}> {
+	override get message() {
+		return 'The task browser crashed. Call browser_restart to start it again on the same profile and page.'
+	}
+}
+
 /** The user took control of the browser, and kept it longer than an agent call waits. */
 export class BrowserUserInControlError extends Data.TaggedError('BrowserUserInControlError')<{
 	readonly taskId: string
@@ -57,6 +66,10 @@ export class BrowserPageError extends Data.TaggedError('BrowserPageError')<{
 	readonly cause: unknown
 }> {
 	override get message() {
+		// The browser went away under the call: what to do next matters more than what failed.
+		if (this.cause instanceof BrowserCrashedError || this.cause instanceof BrowserNotRunningError) {
+			return this.cause.message
+		}
 		return `${this.action} failed: ${describeCause(this.cause)}`
 	}
 }

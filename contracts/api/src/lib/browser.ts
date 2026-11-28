@@ -5,7 +5,11 @@
  */
 import z from 'zod/v4'
 
-export const BrowserStateSchema = z.enum(['stopped', 'starting', 'running'])
+/**
+ * `crashed`: Chromium exited without being asked to. Nothing restarts it; the agent or the user
+ * restarts it, which reopens the profile and the last page.
+ */
+export const BrowserStateSchema = z.enum(['stopped', 'starting', 'running', 'crashed'])
 export type BrowserState = z.infer<typeof BrowserStateSchema>
 
 export const BrowserAgentSchema = z.enum(['claude', 'codex'])
@@ -37,12 +41,17 @@ export const BrowserStatusSchema = z.object({
 	state: BrowserStateSchema,
 	url: z.string().max(8_192).optional(),
 	title: z.string().max(1_024).optional(),
-	/** Why the last start failed, for a browser that is stopped because of it. */
+	/** Why the last start failed, for a browser that is stopped because of it, or why it crashed. */
 	error: z.string().max(2_048).optional(),
 	/** Who drives a running browser; absent reads as idle. */
 	driver: BrowserDriverSchema.optional(),
 	/** A running browser's page diagnostics; absent reads as none. */
 	diagnostics: BrowserDiagnosticsSchema.optional(),
+	/**
+	 * Whether the daemon of the task's host is online. The API sets it on what it sends watchers;
+	 * daemons leave it out. While it is false, the status is the last one the host sent.
+	 */
+	hostOnline: z.boolean().optional(),
 })
 export type BrowserStatus = z.infer<typeof BrowserStatusSchema>
 
@@ -134,6 +143,8 @@ export const BROWSER_INPUT_BATCH_MAX = 64
 export const BrowserCommandSchema = z.discriminatedUnion('type', [
 	z.object({ type: z.literal('start') }),
 	z.object({ type: z.literal('stop') }),
+	/** Stops a running browser and starts it again; a crashed or stopped one just starts. */
+	z.object({ type: z.literal('restart') }),
 	z.object({ type: z.literal('navigate'), url: z.string().min(1).max(8_192) }),
 	z.object({ type: z.literal('back') }),
 	z.object({ type: z.literal('forward') }),

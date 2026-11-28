@@ -6,7 +6,7 @@
  *
  * Tools that act on or read the page run under the agent's driver lease (BrowserService), so the
  * user's pane shows the agent at work, and they wait while the user has taken control. The
- * lifecycle tools (start, stop, status) never wait, and neither do console and network: they read
+ * lifecycle tools (start, restart, stop, status) never wait, and neither do console and network: they read
  * what the page already reported, not the page, so the agent can read them while the user
  * reproduces a bug.
  *
@@ -20,7 +20,13 @@ import * as z from 'zod'
 import { BrowserPageError, describeCause } from '@/effects/services/browser/browser.errors'
 import type { BrowserService, BrowserStatus } from '@/effects/services/browser/browser.service'
 
-import type { BrowserActionResult, BrowserNavigation, BrowserPage, BrowserPageAction } from './browser-launcher'
+import {
+	BROWSER_VIEWPORT_LIMITS,
+	type BrowserActionResult,
+	type BrowserNavigation,
+	type BrowserPage,
+	type BrowserPageAction,
+} from './browser-launcher'
 import { type DiagnosticsCursor, formatConsole, formatNetwork, troubleHint } from './page-diagnostics'
 import type { ScreenshotStore } from './screenshot-store'
 import { ElementRefError, formatSnapshot, SNAPSHOT_REF_PATTERN } from './snapshot'
@@ -51,6 +57,7 @@ export const BROWSER_TOOL_EVENT_PREFIX = 'mcp__browser__'
 
 export type BrowserToolName =
 	| 'start'
+	| 'restart'
 	| 'stop'
 	| 'status'
 	| 'navigate'
@@ -107,7 +114,7 @@ export const WAIT_FOR_MAX_MS = 30_000
 export const EVALUATE_TIMEOUT_MS = 10_000
 /** An evaluate result past this is cut; the agent can evaluate a narrower expression. */
 export const EVALUATE_RESULT_MAX_CHARS = 20_000
-export const VIEWPORT_LIMITS = { minWidth: 240, maxWidth: 3_840, minHeight: 240, maxHeight: 2_400 } as const
+export const VIEWPORT_LIMITS = BROWSER_VIEWPORT_LIMITS
 
 function defineBrowserTool<I extends z.ZodObject>(spec: BrowserToolSpec<I>): BrowserTool {
 	return {
@@ -161,6 +168,8 @@ function describeStatus(status: BrowserStatus): string {
 			return 'The task browser is stopped. Call browser_start to start it.'
 		case 'starting':
 			return 'The task browser is starting.'
+		case 'crashed':
+			return `The task browser crashed${status.error ? ` (${status.error.replace(/\.$/, '')})` : ''}. Call browser_restart to start it again on the same profile and page.`
 		case 'running': {
 			const lines = [
 				`The task browser is running.`,
@@ -208,7 +217,7 @@ function navigationHint(error: BrowserPageError): string {
 	if (text.includes('ERR_SOCKS_CONNECTION_HOST_UNREACHABLE'))
 		return "\nThe agent's sandbox cannot reach that host. In the Docker sandbox, the agent's container may have stopped."
 	if (text.includes('ERR_PROXY_CONNECTION_FAILED'))
-		return "\nThe browser lost its connection into the agent's sandbox (did its VM stop?). Call browser_stop, then browser_start."
+		return "\nThe browser lost its connection into the agent's sandbox (did its VM stop?). Call browser_restart to connect again."
 	if (text.includes('ERR_NAME_NOT_RESOLVED')) return '\nThe host name does not resolve.'
 	if (text.includes('Timeout'))
 		return '\nThe page did not finish loading in time; it may still be usable. Call browser_snapshot.'
@@ -218,11 +227,23 @@ function navigationHint(error: BrowserPageError): string {
 const start = defineBrowserTool({
 	name: 'start',
 	description:
-		"Start this task's browser: a Chromium run by devflow, shared with the user, that keeps its cookies and logins for this task across sessions. Call it before browser_navigate or browser_snapshot. Starting a browser that is already running just reports its current page. The first start may download Chromium, which takes a minute.",
+		"Start this task's browser: a Chromium run by devflow, shared with the user, that keeps its cookies and logins for this task across sessions and reopens the page it showed last. Call it before browser_navigate or browser_snapshot. Starting a browser that is already running just reports its current page. The first start may download Chromium, which takes a minute.",
 	input: z.object({}),
 	run: (browser, ctx) =>
 		browser.start(ctx.taskId).pipe(
 			Effect.map((status) => success(describeStatus(status))),
+			Effect.catch(failWith),
+		),
+})
+
+const restart = defineBrowserTool({
+	name: 'restart',
+	description:
+		"Restart this task's browser: close it if it runs, then start it again on the same profile (cookies, logins) and reopen the page it showed last. Call it after the browser crashed, or when it stopped responding or lost its connection to your dev server. A stopped browser just starts.",
+	input: z.object({}),
+	run: (browser, ctx) =>
+		browser.restart(ctx.taskId).pipe(
+			Effect.map((status) => success(describeStatus(status).replace('is running.', 'restarted and is running.'))),
 			Effect.catch(failWith),
 		),
 })
@@ -265,6 +286,7 @@ const navigate = defineBrowserTool({
 			}).pipe(
 				Effect.catchTags({
 					BrowserNotRunningError: failWith,
+					BrowserCrashedError: failWith,
 					BrowserPageError: (error) => Effect.succeed(failure(`${error.message}${navigationHint(error)}`)),
 				}),
 			),
@@ -289,7 +311,13 @@ const snapshot = defineBrowserTool({
 				})
 				const title = yield* Effect.tryPromise(() => page.title()).pipe(Effect.orElseSucceed(() => ''))
 				return success(formatSnapshot({ url: page.url(), title, snapshot: tree }))
-			}).pipe(Effect.catchTags({ BrowserNotRunningError: failWith, BrowserPageError: failWith })),
+			}).pipe(
+				Effect.catchTags({
+					BrowserNotRunningError: failWith,
+					BrowserCrashedError: failWith,
+					BrowserPageError: failWith,
+				}),
+			),
 		),
 })
 
@@ -348,7 +376,13 @@ const screenshot = defineBrowserTool({
 					image: { jpegBase64: Buffer.from(shot.jpeg).toString('base64'), artifactPath },
 				}
 				return result
-			}).pipe(Effect.catchTags({ BrowserNotRunningError: failWith, BrowserPageError: failWith })),
+			}).pipe(
+				Effect.catchTags({
+					BrowserNotRunningError: failWith,
+					BrowserCrashedError: failWith,
+					BrowserPageError: failWith,
+				}),
+			),
 		),
 })
 
@@ -379,6 +413,7 @@ const historyTool = (
 				}).pipe(
 					Effect.catchTags({
 						BrowserNotRunningError: failWith,
+						BrowserCrashedError: failWith,
 						BrowserPageError: (error) =>
 							Effect.succeed(failure(`${error.message}${navigationHint(error)}`)),
 					}),
@@ -472,7 +507,13 @@ const waitFor = defineBrowserTool({
 						? `${what} is on the page (${page.url()}).`
 						: `The page is ${page.url()}, which contains "${condition.url}".`,
 				)
-			}).pipe(Effect.catchTags({ BrowserNotRunningError: failWith, BrowserPageError: failPage })),
+			}).pipe(
+				Effect.catchTags({
+					BrowserNotRunningError: failWith,
+					BrowserCrashedError: failWith,
+					BrowserPageError: failPage,
+				}),
+			),
 		),
 })
 
@@ -491,7 +532,7 @@ const consoleTool = defineBrowserTool({
 	run: (browser, ctx, args) =>
 		browser.page(ctx.taskId).pipe(
 			Effect.map((page) => success(formatConsole(page.diagnostics, args.since))),
-			Effect.catchTag('BrowserNotRunningError', failWith),
+			Effect.catchTags({ BrowserNotRunningError: failWith, BrowserCrashedError: failWith }),
 		),
 })
 
@@ -505,7 +546,7 @@ const network = defineBrowserTool({
 	run: (browser, ctx, args) =>
 		browser.page(ctx.taskId).pipe(
 			Effect.map((page) => success(formatNetwork(page.diagnostics, args.failedOnly ?? false))),
-			Effect.catchTag('BrowserNotRunningError', failWith),
+			Effect.catchTags({ BrowserNotRunningError: failWith, BrowserCrashedError: failWith }),
 		),
 })
 
@@ -537,7 +578,13 @@ const actOnPage = (
 			const before = page.diagnostics.cursor()
 			const result = yield* onPage(ctx, label, () => page.act(action, ACTION_TIMEOUT_MS))
 			return success(yield* describeAfterAction(page, done(result), url, before))
-		}).pipe(Effect.catchTags({ BrowserNotRunningError: failWith, BrowserPageError: failPage })),
+		}).pipe(
+			Effect.catchTags({
+				BrowserNotRunningError: failWith,
+				BrowserCrashedError: failWith,
+				BrowserPageError: failPage,
+			}),
+		),
 	)
 
 const describeAfterAction = (page: BrowserPage, done: string, urlBefore: string, before: DiagnosticsCursor) =>
@@ -670,7 +717,13 @@ const resize = defineBrowserTool({
 				return success(
 					`Resized the viewport from ${before.width}×${before.height} to ${args.width}×${args.height}.`,
 				)
-			}).pipe(Effect.catchTags({ BrowserNotRunningError: failWith, BrowserPageError: failPage })),
+			}).pipe(
+				Effect.catchTags({
+					BrowserNotRunningError: failWith,
+					BrowserCrashedError: failWith,
+					BrowserPageError: failPage,
+				}),
+			),
 		),
 })
 
@@ -716,12 +769,19 @@ const evaluate = defineBrowserTool({
 					)
 				}
 				return success(formatEvaluateResult(value.value))
-			}).pipe(Effect.catchTags({ BrowserNotRunningError: failWith, BrowserPageError: failPage })),
+			}).pipe(
+				Effect.catchTags({
+					BrowserNotRunningError: failWith,
+					BrowserCrashedError: failWith,
+					BrowserPageError: failPage,
+				}),
+			),
 		),
 })
 
 export const BROWSER_TOOLS: ReadonlyArray<BrowserTool> = [
 	start,
+	restart,
 	stop,
 	status,
 	navigate,

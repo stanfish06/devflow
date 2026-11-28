@@ -9,10 +9,11 @@
  * minute and on every reconnect, because the API keeps them only briefly and forgets them when it
  * restarts, and a still page sends no new frame for a watcher who arrives later.
  *
- * Start and stop run on their own, since a start can take a minute. Everything else the user does
+ * Start, restart and stop run on their own, since a start can take a minute. Everything else the user does
  * from the pane (navigation, input, taking and handing back control) runs in order per task, so a
  * click lands after the move before it.
  */
+import { BROWSER_LIVE_TASKS_MAX } from '@devflow/api-contract/daemon/browser/commands'
 import type { BrowserCommand, BrowserEvent, BrowserHostCommand } from '@devflow/api-contract/lib/browser'
 import { Clock, Data, Duration, Effect, Exit, Queue, Stream } from 'effect'
 
@@ -20,8 +21,15 @@ import { BrowserService } from '@/effects/services/browser/browser.service'
 import type { ORPCClient } from '@/orpc/client'
 
 export interface BrowserRelayTransport {
-	/** The host's command stream. It ends or throws when the connection drops. */
-	readonly commands: (signal: AbortSignal) => Promise<AsyncIterable<BrowserHostCommand>>
+	/**
+	 * The host's command stream. It ends or throws when the connection drops. Opening it clears the
+	 * statuses the API remembers for this host's browsers other than `liveTaskIds`, so a daemon that
+	 * restarted leaves none of its old browsers reading as running or crashed.
+	 */
+	readonly commands: (
+		liveTaskIds: ReadonlyArray<string>,
+		signal: AbortSignal,
+	) => Promise<AsyncIterable<BrowserHostCommand>>
 	readonly publish: (events: ReadonlyArray<BrowserEvent>, signal: AbortSignal) => Promise<void>
 }
 
@@ -53,11 +61,16 @@ const FINAL_FLUSH_TIMEOUT = Duration.seconds(2)
 /** A pane command that takes longer than this is abandoned, so the task's later ones still run. */
 const PANE_COMMAND_TIMEOUT = Duration.seconds(10)
 
-type PaneCommand = Exclude<BrowserCommand, { readonly type: 'start' | 'stop' }>
+type LifecycleCommand = Extract<BrowserCommand, { readonly type: 'start' | 'restart' | 'stop' }>
+type PaneCommand = Exclude<BrowserCommand, LifecycleCommand>
+
+const isLifecycle = (command: BrowserCommand): command is LifecycleCommand =>
+	command.type === 'start' || command.type === 'restart' || command.type === 'stop'
 
 export const makeOrpcBrowserRelayTransport = (orpc: ORPCClient): BrowserRelayTransport => ({
 	// The relay retries on its own schedule, so the client's retry plugin stays out of it.
-	commands: (signal) => orpc.browser.commands({}, { signal, context: { retry: 0 } }),
+	commands: (liveTaskIds, signal) =>
+		orpc.browser.commands({ liveTaskIds: [...liveTaskIds] }, { signal, context: { retry: 0 } }),
 	publish: async (events, signal) => {
 		await orpc.browser.publish({ events: [...events] }, { signal, context: { retry: 0 } })
 	},
@@ -129,11 +142,22 @@ export const runBrowserRelayClient = (options: BrowserRelayClientOptions) =>
 			),
 		)
 
-		const runLifecycle = (taskId: string, command: { readonly type: 'start' | 'stop' }) =>
+		const lifecycle = (taskId: string, command: LifecycleCommand) => {
+			switch (command.type) {
+				case 'start':
+					return browser.start(taskId)
+				case 'restart':
+					return browser.restart(taskId)
+				case 'stop':
+					return browser.stop(taskId)
+			}
+		}
+
+		const runLifecycle = (taskId: string, command: LifecycleCommand) =>
 			// A failed start already reads as a stopped status with its reason; the log is for us.
 			Effect.logInfo('Task browser command received').pipe(
 				Effect.annotateLogs({ taskId, command: command.type }),
-				Effect.andThen(command.type === 'start' ? browser.start(taskId) : browser.stop(taskId)),
+				Effect.andThen(lifecycle(taskId, command)),
 				Effect.catchCause((cause) =>
 					Effect.logWarning('Task browser command failed').pipe(
 						Effect.annotateLogs({ taskId, command: command.type, cause }),
@@ -190,7 +214,7 @@ export const runBrowserRelayClient = (options: BrowserRelayClientOptions) =>
 
 		const handle = (message: BrowserHostCommand) => {
 			const { taskId, command } = message
-			if (command.type === 'start' || command.type === 'stop') return runLifecycle(taskId, command)
+			if (isLifecycle(command)) return runLifecycle(taskId, command)
 			return paneQueue(taskId).pipe(
 				Effect.flatMap((queue) => Queue.offer(queue, command)),
 				Effect.asVoid,
@@ -204,8 +228,10 @@ export const runBrowserRelayClient = (options: BrowserRelayClientOptions) =>
 					Effect.sync(() => new AbortController()),
 					(abort) => Effect.sync(() => abort.abort()),
 				)
+				// The browsers this daemon runs now; the API forgets the statuses of the rest.
+				const live = (yield* browser.list).map((entry) => entry.taskId).slice(0, BROWSER_LIVE_TASKS_MAX)
 				const commands = yield* Effect.tryPromise({
-					try: () => transport.commands(controller.signal),
+					try: () => transport.commands(live, controller.signal),
 					catch: (cause) => new BrowserRelayConnectionError({ cause }),
 				})
 				onConnected()

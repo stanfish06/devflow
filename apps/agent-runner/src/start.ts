@@ -5,10 +5,12 @@ import * as Schema from 'effect/Schema'
 import { defaultShutdownCoordinator } from './agents/claudecode/shutdown'
 import type { DaemonServices } from './agents/claudecode/types'
 import { makeOrpcBrowserRelayTransport, runBrowserRelayClient } from './browser/relay-client'
+import { watchTaskBrowsers } from './browser/watch-task-browsers'
 import { executeCodelayerSlot, failUnsupportedAgent } from './devflow/codex-app-server'
 import { removeStaleSandboxContainers } from './devflow/docker-sandbox'
 import { watchTaskVms } from './devflow/vm-sandbox'
 import { createDaemonRuntime } from './effects/runtime'
+import { BrowserService } from './effects/services/browser/browser.service'
 import { createClaudeSessionExecutor } from './effects/services/claude-sessions/claude-session-executor'
 import { DaemonCollections } from './effects/services/daemon-collections/daemon-collections.service'
 import { DaemonInstanceAlreadyRunning, DaemonInstanceLeaseState } from './effects/services/daemon-instance-lock'
@@ -157,6 +159,11 @@ async function startDaemonInitialized(
 		logger.debug('Collections initialized')
 		// Adopt VMs left by an earlier daemon; delete task VMs once their task is seen archived.
 		const stopTaskVms = watchTaskVms(collections)
+		// Delete a task's browser profile once the task is seen archived.
+		const stopTaskBrowsers = watchTaskBrowsers(collections, {
+			purge: (taskId) => daemonRuntime.runPromise(BrowserService.use((browser) => browser.purge(taskId))),
+			storedTaskIds: () => daemonRuntime.runPromise(BrowserService.use((browser) => browser.storedTaskIds)),
+		})
 		// The task browsers' live view and the users' commands, through the API. It takes commands
 		// only while the user has the agent browser on, and checks again every minute.
 		const browserRelay = daemonRuntime.runFork(
@@ -287,6 +294,7 @@ async function startDaemonInitialized(
 			stopSelfUpdate: () => Effect.runPromise(Scope.close(selfUpdateScope, Exit.void)),
 			stopCaptureSources: async () => {
 				stopTaskVms()
+				stopTaskBrowsers()
 				// After the browsers stopped, so their last statuses still reach the watchers.
 				await Effect.runPromise(Fiber.interrupt(browserRelay))
 				commitWatcher?.stop()

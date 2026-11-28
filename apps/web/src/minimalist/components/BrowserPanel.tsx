@@ -1,15 +1,18 @@
 import type { BrowserCommand } from '@devflow/api-contract/lib/browser'
-import { ArrowLeft, ArrowRight, Globe, RotateCw, Square } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Globe, RotateCcw, RotateCw, Square } from 'lucide-react'
 import { useRef, useState } from 'react'
 
 import { agentName, type BrowserStatus, browserDriver, useTaskBrowser } from '@/minimalist/lib/browser'
 
 import { BrowserViewport } from './BrowserViewport'
 
+type LifecycleCommand = 'start' | 'restart' | 'stop'
+
 /**
  * The task's browser in the center of the task page: the daemon's Chromium as a live screencast.
- * The agent and the user share it. Here the user starts and stops it, and browses in it while no
- * agent is using it.
+ * The agent and the user share it. Here the user starts, restarts and stops it, and browses in it
+ * while no agent is using it. While the machine that runs the task is offline, the pane says so
+ * rather than show a page it cannot reach.
  */
 export function BrowserPanel({ taskId }: { taskId: string }) {
 	const { status, connected, unavailable, send } = useTaskBrowser(taskId)
@@ -18,7 +21,7 @@ export function BrowserPanel({ taskId }: { taskId: string }) {
 		pending: false,
 		undelivered: false,
 	})
-	const command = async (type: 'start' | 'stop') => {
+	const command = async (type: LifecycleCommand) => {
 		setRequest({ pending: true, undelivered: false })
 		try {
 			const delivered = await send({ type })
@@ -30,7 +33,9 @@ export function BrowserPanel({ taskId }: { taskId: string }) {
 	}
 	/** Toolbar actions; the API client tells the user if one fails to go out. */
 	const browse = (next: BrowserCommand) => void send(next).catch(() => undefined)
-	const state = status?.state
+	const offline = status?.hostOnline === false
+	// A browser on a machine that went offline is out of reach, whatever it last reported.
+	const state = offline ? undefined : status?.state
 	const live = state === 'running' || state === 'starting'
 	// While an agent drives, the daemon ignores the user's navigation, so the toolbar says so.
 	const canBrowse = state === 'running' && driver.kind !== 'agent'
@@ -75,6 +80,18 @@ export function BrowserPanel({ taskId }: { taskId: string }) {
 				<span className="browser-status" role="status">
 					{statusLabel(status, connected, unavailable)}
 				</span>
+				{state === 'running' ? (
+					<button
+						type="button"
+						className="iconbtn"
+						aria-label="Restart browser"
+						title="Restart browser: reopen this page on the same profile"
+						disabled={request.pending}
+						onClick={() => void command('restart')}
+					>
+						<RotateCcw className="i sm" strokeWidth={1.6} />
+					</button>
+				) : null}
 				{live ? (
 					<button
 						type="button"
@@ -103,7 +120,7 @@ export function BrowserPanel({ taskId }: { taskId: string }) {
 						unavailable={unavailable}
 						pending={request.pending}
 						undelivered={request.undelivered}
-						onStart={() => void command('start')}
+						onCommand={(type) => void command(type)}
 					/>
 				</div>
 			)}
@@ -115,6 +132,8 @@ function statusLabel(status: BrowserStatus | null, connected: boolean, unavailab
 	if (unavailable) return 'Unavailable'
 	if (status === null) return 'Connecting…'
 	if (!connected) return 'Reconnecting…'
+	if (status.hostOnline === false) return 'Offline'
+	if (status.state === 'crashed') return 'Crashed'
 	if (status.state === 'running') {
 		const driver = browserDriver(status)
 		if (driver.kind === 'agent') return `${agentName(driver.agent)} is driving`
@@ -130,13 +149,13 @@ function BrowserIdle({
 	unavailable,
 	pending,
 	undelivered,
-	onStart,
+	onCommand,
 }: {
 	status: BrowserStatus | null
 	unavailable: boolean
 	pending: boolean
 	undelivered: boolean
-	onStart: () => void
+	onCommand: (type: LifecycleCommand) => void
 }) {
 	if (unavailable)
 		return (
@@ -151,6 +170,16 @@ function BrowserIdle({
 				<span className="spin" aria-hidden="true" />
 			</div>
 		)
+	if (status.hostOnline === false)
+		return (
+			<div>
+				<h3>The browser's machine is offline</h3>
+				<p>
+					devflow isn't running on the machine that runs this task, so its browser can't be reached. Start
+					devflow there to use the browser.
+				</p>
+			</div>
+		)
 	if (status.state === 'starting')
 		return (
 			<div>
@@ -158,23 +187,41 @@ function BrowserIdle({
 				<p>The first start on this machine downloads Chromium, which takes a minute.</p>
 			</div>
 		)
+	const undeliveredNote = undelivered ? (
+		<p className="browser-error" role="alert">
+			devflow isn't running on the machine that runs this task. Start it there, then try again.
+		</p>
+	) : null
+	if (status.state === 'crashed')
+		return (
+			<div>
+				<h3>The browser crashed</h3>
+				<p>Restart it to reopen the last page with the same cookies and logins.</p>
+				{status.error ? (
+					<p className="browser-error" role="alert">
+						{status.error}
+					</p>
+				) : null}
+				{undeliveredNote}
+				<button type="button" className="btn primary" disabled={pending} onClick={() => onCommand('restart')}>
+					Restart browser
+				</button>
+			</div>
+		)
 	return (
 		<div>
 			<h3>Browser is off</h3>
 			<p>
-				The agent can start it with <code>browser_start</code>, or you can start it here.
+				The agent can start it with <code>browser_start</code>, or you can start it here. It reopens the last
+				page it showed.
 			</p>
 			{status.error ? (
 				<p className="browser-error" role="alert">
 					{status.error}
 				</p>
 			) : null}
-			{undelivered ? (
-				<p className="browser-error" role="alert">
-					devflow isn't running on the machine that runs this task. Start it there, then try again.
-				</p>
-			) : null}
-			<button type="button" className="btn primary" disabled={pending} onClick={onStart}>
+			{undeliveredNote}
+			<button type="button" className="btn primary" disabled={pending} onClick={() => onCommand('start')}>
 				Start browser
 			</button>
 		</div>

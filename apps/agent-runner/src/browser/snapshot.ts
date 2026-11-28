@@ -48,9 +48,21 @@ export function locatorForRef(page: Page, ref: string): Locator {
  */
 export async function resolveRef(page: Page, ref: string): Promise<Locator> {
 	const locator = locatorForRef(page, ref)
-	if ((await locator.count()) === 0) throw staleRefError(ref)
+	let count: number
+	try {
+		count = await locator.count()
+	} catch (error) {
+		// After a few navigations Playwright names refs by frame (`f1e8`); once that document is
+		// gone, the ref names a frame that no longer exists, which is just as stale.
+		if (error instanceof Error && error.name !== 'TargetClosedError' && INVALID_FRAME_REF.test(error.message))
+			throw staleRefError(ref)
+		throw error
+	}
+	if (count === 0) throw staleRefError(ref)
 	return locator
 }
+
+const INVALID_FRAME_REF = /Invalid frame in aria-ref selector/
 
 const DESCRIPTION_MAX_CHARS = 100
 

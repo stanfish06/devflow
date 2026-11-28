@@ -78,6 +78,7 @@ describe('Claude browser tools', () => {
 	test('registers the whole tool set', () => {
 		const names = [
 			'start',
+			'restart',
 			'stop',
 			'status',
 			'navigate',
@@ -120,6 +121,67 @@ describe('Claude browser tools', () => {
 		expect(await call('snapshot')).toEqual(notRunning)
 		expect(await call('status')).toEqual({
 			content: [{ type: 'text', text: 'The task browser is stopped. Call browser_start to start it.' }],
+		})
+	})
+
+	test('a crash fails the call in flight and later calls with "call browser_restart", which brings the page back', async () => {
+		const { call } = tools()
+		await call('start')
+		const launch = fake.launches[0]
+		if (!launch) throw new Error('no launch')
+		await call('navigate', { url: 'http://localhost:5173/signup' })
+		launch.page.onGoto = () => launch.page.closed
+		const inFlight = call('navigate', { url: 'http://localhost:5173/next' })
+		await new Promise((resolve) => setTimeout(resolve, 10))
+		launch.crash()
+		launch.page.close(
+			Object.assign(new Error('page.goto: Target page, context or browser has been closed'), {
+				name: 'TargetClosedError',
+			}),
+		)
+		const crashed = {
+			content: [
+				{
+					type: 'text',
+					text: 'The task browser crashed. Call browser_restart to start it again on the same profile and page.',
+				},
+			],
+			isError: true,
+		}
+		expect(await inFlight).toEqual(crashed)
+		expect(await call('snapshot')).toEqual(crashed)
+		expect(await call('console')).toEqual(crashed)
+		expect(await call('status')).toEqual({
+			content: [
+				{
+					type: 'text',
+					text: 'The task browser crashed (Chromium exited unexpectedly). Call browser_restart to start it again on the same profile and page.',
+				},
+			],
+		})
+
+		expect(await call('restart')).toEqual({
+			content: [
+				{
+					type: 'text',
+					text: 'The task browser restarted and is running.\nURL: http://localhost:5173/signup\nTitle: (untitled)',
+				},
+			],
+		})
+		expect(fake.launches[1]?.page.visited).toEqual(['http://localhost:5173/signup'])
+	})
+
+	test('a browser that lost its way into the VM says to restart it', async () => {
+		const { call } = tools()
+		await call('start')
+		const page = fake.launches[0]?.page
+		if (!page) throw new Error('no launch')
+		page.onGoto = () =>
+			Promise.reject(new Error('page.goto: net::ERR_PROXY_CONNECTION_FAILED at http://localhost:5173/'))
+		const result = await call('navigate', { url: 'http://localhost:5173/' })
+		expect(result.isError).toBe(true)
+		expect(result.content[0]).toMatchObject({
+			text: expect.stringContaining('Call browser_restart to connect again.'),
 		})
 	})
 

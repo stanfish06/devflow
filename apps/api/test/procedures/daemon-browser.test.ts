@@ -15,7 +15,7 @@ import { createMockApiAuth, createMockApiContext, createMockDaemonAuth, createMo
 import { bindProcedureToRuntime, createRuntimeWithTestPostgresLayer } from '../utils/effect-procedure-test-runtime'
 import { requireExternalTestServices } from '../utils/external-test-services'
 import { createTestDb } from '../utils/test-db'
-import { nextEvent, quietFor, seedBrowserTask, uniqueHost } from './browser-relay-helpers'
+import { nextEvent, quietFor, seedBrowserTask, uniqueHost, watched } from './browser-relay-helpers'
 
 await requireExternalTestServices()
 
@@ -94,8 +94,11 @@ describe('daemon browser.publish and browser.commands', () => {
 
 		expect(await call(publish, { events }, asHost(hostId))).toEqual({})
 
+		const received = events.map((event) =>
+			event.type === 'status' ? { ...event, status: watched(event.status) } : event,
+		)
 		for (const watcher of [first, second]) {
-			expect([await nextEvent(watcher), await nextEvent(watcher), await nextEvent(watcher)]).toEqual(events)
+			expect([await nextEvent(watcher), await nextEvent(watcher), await nextEvent(watcher)]).toEqual(received)
 		}
 	})
 
@@ -122,7 +125,7 @@ describe('daemon browser.publish and browser.commands', () => {
 
 		const iterator = (await call(watch, { taskId }, asUser())) as AsyncIterator<BrowserEvent>
 		open.push(iterator)
-		expect(await nextEvent(iterator)).toEqual({ type: 'status', taskId, status: { state: 'stopped' } })
+		expect(await nextEvent(iterator)).toEqual({ type: 'status', taskId, status: watched({ state: 'stopped' }) })
 	})
 
 	it('keeps why a start failed as the last status', async () => {
@@ -133,7 +136,7 @@ describe('daemon browser.publish and browser.commands', () => {
 
 		const iterator = (await call(watch, { taskId }, asUser())) as AsyncIterator<BrowserEvent>
 		open.push(iterator)
-		expect(await nextEvent(iterator)).toEqual({ type: 'status', taskId, status: failed })
+		expect(await nextEvent(iterator)).toEqual({ type: 'status', taskId, status: watched(failed) })
 	})
 
 	it('refuses events for a task the host runs no session of, as not found', async () => {
