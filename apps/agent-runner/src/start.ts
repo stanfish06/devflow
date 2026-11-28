@@ -1,9 +1,10 @@
-import { Duration, Effect, Exit, Option, Queue, Scope } from 'effect'
+import { Duration, Effect, Exit, Fiber, Option, Queue, Scope } from 'effect'
 import * as Layer from 'effect/Layer'
 import * as Schema from 'effect/Schema'
 
 import { defaultShutdownCoordinator } from './agents/claudecode/shutdown'
 import type { DaemonServices } from './agents/claudecode/types'
+import { makeOrpcBrowserRelayTransport, runBrowserRelayClient } from './browser/relay-client'
 import { executeCodelayerSlot, failUnsupportedAgent } from './devflow/codex-app-server'
 import { removeStaleSandboxContainers } from './devflow/docker-sandbox'
 import { watchTaskVms } from './devflow/vm-sandbox'
@@ -156,6 +157,17 @@ async function startDaemonInitialized(
 		logger.debug('Collections initialized')
 		// Adopt VMs left by an earlier daemon; delete task VMs once their task is seen archived.
 		const stopTaskVms = watchTaskVms(collections)
+		// The task browsers' live view and the users' commands, through the API. It takes commands
+		// only while the user has the agent browser on, and checks again every minute.
+		const browserRelay = daemonRuntime.runFork(
+			runBrowserRelayClient({
+				transport: makeOrpcBrowserRelayTransport(orpc),
+				enabled: Effect.tryPromise(() => orpc.settings.get({}, { context: { retry: 0 } })).pipe(
+					Effect.map((settings) => settings.agentBrowserEnabled),
+					Effect.orElseSucceed(() => false),
+				),
+			}),
+		)
 		daemonRuntime.runFork(
 			Effect.gen(function* () {
 				const workspaceSetup = yield* WorkspaceSetup
@@ -275,6 +287,8 @@ async function startDaemonInitialized(
 			stopSelfUpdate: () => Effect.runPromise(Scope.close(selfUpdateScope, Exit.void)),
 			stopCaptureSources: async () => {
 				stopTaskVms()
+				// After the browsers stopped, so their last statuses still reach the watchers.
+				await Effect.runPromise(Fiber.interrupt(browserRelay))
 				commitWatcher?.stop()
 				repositoryObserver?.stop()
 				await daemonRuntime.runPromise(

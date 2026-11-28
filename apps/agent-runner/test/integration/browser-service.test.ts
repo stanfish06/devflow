@@ -12,7 +12,8 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 
-import { Effect, Exit, Scope } from 'effect'
+import type { BrowserEvent } from '@devflow/api-contract/lib/browser'
+import { Effect, Exit, Fiber, Scope, Stream } from 'effect'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 
 import { makePlaywrightLauncher } from '../../src/browser/browser-launcher'
@@ -144,6 +145,34 @@ describe.skipIf(!ENABLED)('task browser with real Chromium', () => {
 		expect(await call('stop')).toEqual({ isError: false, text: 'The task browser is stopped.' })
 		expect(await Effect.runPromise(browser.status(TASK_ID))).toEqual({ state: 'stopped' })
 	}, 600_000)
+
+	test('streams JPEG frames and the new page to the relay while the page changes', async () => {
+		const events: BrowserEvent[] = []
+		const collector = Effect.runFork(
+			browser.events.pipe(Stream.runForEach((event) => Effect.sync(() => events.push(event)))),
+		)
+		await new Promise((resolveWait) => setTimeout(resolveWait, 50))
+		await call('start')
+		await call('navigate', { url: `${origin}/signup` })
+		const deadline = Date.now() + 15_000
+		while (Date.now() < deadline && !events.some((event) => event.type === 'frame')) {
+			await new Promise((resolveWait) => setTimeout(resolveWait, 100))
+		}
+		await call('stop')
+		await Effect.runPromise(Fiber.interrupt(collector))
+
+		const frames = events.flatMap((event) => (event.type === 'frame' ? [event] : []))
+		expect(frames.length).toBeGreaterThan(0)
+		const first = frames[0]
+		expect(Buffer.from(first?.jpegBase64 ?? '', 'base64').subarray(0, 3)).toEqual(Buffer.from([0xff, 0xd8, 0xff]))
+		expect({ width: first?.width, height: first?.height }).toEqual({ width: 1280, height: 800 })
+		// Numbered per task for the daemon's life, so they keep rising across the earlier tests' runs.
+		expect(frames.map((frame) => frame.seq)).toEqual(frames.map((_, index) => (first?.seq ?? 0) + index))
+		const statuses = events.flatMap((event) => (event.type === 'status' ? [event.status] : []))
+		expect(statuses[0]).toEqual({ state: 'starting' })
+		expect(statuses).toContainEqual({ state: 'running', url: `${origin}/signup`, title: 'Sign up' })
+		expect(statuses.at(-1)).toEqual({ state: 'stopped' })
+	}, 120_000)
 
 	test('the profile keeps cookies across a stop and start', async () => {
 		await call('start')

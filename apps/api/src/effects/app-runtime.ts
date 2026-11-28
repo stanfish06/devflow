@@ -12,6 +12,8 @@ import { getLocalDirectory } from '../devflow/local-auth'
 import { type TokenCipher, TokenCipherLive } from './github-accounts/token-cipher'
 import type { ArtifactComments } from './services/artifact-comments/artifact-comments'
 import { ArtifactCommentsLive } from './services/artifact-comments/artifact-comments-live'
+import { BrowserRelayLive } from './services/browser-relay/browser-relay.layer'
+import type { BrowserRelay } from './services/browser-relay/browser-relay.service'
 import type { DiffComments } from './services/diff-comments/diff-comments'
 import { DiffCommentsLive } from './services/diff-comments/diff-comments-live'
 import {
@@ -71,6 +73,7 @@ export type AppRuntimeServices =
 	| PrStatusStream
 	| SessionTitleGeneration
 	| TokenCipher
+	| BrowserRelay
 
 /**
  * The type for the actual runtime
@@ -99,6 +102,8 @@ const BaseRuntimeLive = Layer.mergeAll(
 	DurableStreamsConfigLive.pipe(Layer.orDie),
 	// Never fails: without GITHUB_ACCOUNT_TOKEN_KEY only the GitHub-account token procedures do.
 	TokenCipherLive,
+	// The task browser relay: Redis on KV_URL, else within this process.
+	BrowserRelayLive,
 )
 	// The one fetch transport, provided once. GitHub operations declare HttpClient in R and receive
 	// this instance ambiently.

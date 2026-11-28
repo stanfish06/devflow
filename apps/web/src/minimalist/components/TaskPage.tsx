@@ -4,6 +4,7 @@ import { MessageSquare, PanelLeft, PanelRightClose } from 'lucide-react'
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 
 import { TaskDiffScope } from '@/components/diffs/TaskDiffScope'
+import { useSettingsStore } from '@/hooks/stores/settingsStore'
 import { useMountEffect } from '@/hooks/useMountEffect'
 import { useSessionAccess } from '@/minimalist/lib/access'
 import { useTask, useTaskArtifacts } from '@/minimalist/lib/data'
@@ -18,6 +19,7 @@ import { linkRequest } from '@/minimalist/lib/thread-panel'
 import { useUi } from '@/minimalist/lib/ui-state'
 
 import { ArtifactView } from './ArtifactPanel'
+import { BrowserPanel } from './BrowserPanel'
 import { PullRequestPanel } from './PullRequestPanel'
 import { ResizeHandle } from './ResizeHandle'
 import { ReviewPanel } from './ReviewPanel'
@@ -46,12 +48,16 @@ export function MinimalistTaskPage({ taskId, sessionId }: { taskId: string; sess
 	)
 	const artifactId = search.artifactId
 	const hasArtifact = Boolean(artifactId && !changes)
+	const agentBrowserEnabled = useSettingsStore((state) => state.agentBrowserEnabled)
+	const browser = Boolean(task) && agentBrowserEnabled && search.view === 'browser' && !changes && !hasArtifact
+	// An artifact or the browser takes the center; the session moves to the right beside it.
+	const companion = hasArtifact || browser
 	const pr = Boolean(search.pr && task && canReview(task))
-	const sessionVisible = !changes && (!hasArtifact || !pr)
-	const sessionRead = sessionVisible && (!hasArtifact || !compact || panelOpen)
+	const sessionVisible = !changes && (!companion || !pr)
+	const sessionRead = sessionVisible && (!companion || !compact || panelOpen)
 	const opener = useRef<HTMLElement | null>(null)
 	const drawerOpen =
-		(taskSidebarOpen && matchMedia('(max-width: 1050px)').matches) || (panelOpen && compact && (hasArtifact || pr))
+		(taskSidebarOpen && matchMedia('(max-width: 1050px)').matches) || (panelOpen && compact && (companion || pr))
 	useEffect(() => {
 		if (!drawerOpen) return
 		opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
@@ -88,7 +94,7 @@ export function MinimalistTaskPage({ taskId, sessionId }: { taskId: string; sess
 
 	const content = (
 		<div
-			className={`task-content${hasArtifact ? ' reading-artifact' : ''}${changes ? ' reading-changes' : ''}${pr ? ' showing-pr' : ''}${panelOpen ? ' right-open' : ''}`}
+			className={`task-content${hasArtifact ? ' reading-artifact' : ''}${browser ? ' showing-browser' : ''}${changes ? ' reading-changes' : ''}${pr ? ' showing-pr' : ''}${panelOpen ? ' right-open' : ''}`}
 		>
 			<div className="task-content-bar">
 				<button
@@ -102,7 +108,7 @@ export function MinimalistTaskPage({ taskId, sessionId }: { taskId: string; sess
 				</button>
 				<span className="t">{task?.name}</span>
 				<span className="sp" />
-				{(hasArtifact && session) || pr ? (
+				{(companion && session) || pr ? (
 					<button
 						type="button"
 						className="btn ghost"
@@ -116,10 +122,10 @@ export function MinimalistTaskPage({ taskId, sessionId }: { taskId: string; sess
 			</div>
 			{/* This position never changes when moving a session between main and right. */}
 			<div
-				className={`task-thread${hasArtifact ? ' task-right' : ' task-primary'}`}
+				className={`task-thread${companion ? ' task-right' : ' task-primary'}`}
 				hidden={!sessionVisible}
 				tabIndex={-1}
-				aria-label={hasArtifact ? 'Companion session' : 'Session'}
+				aria-label={companion ? 'Companion session' : 'Session'}
 			>
 				{session ? (
 					<ThreadView
@@ -129,11 +135,16 @@ export function MinimalistTaskPage({ taskId, sessionId }: { taskId: string; sess
 						visible={sessionRead}
 						workspaceFocused={search.focus === 'workspace'}
 					/>
-				) : !hasArtifact && !changes ? (
+				) : !companion && !changes ? (
 					<NoSession task={task} isReady={isReady} requestedSession={sessionId} />
 				) : null}
-				{hasArtifact ? <ResizeHandle pane="task-right" edge="left" /> : null}
+				{companion ? <ResizeHandle pane="task-right" edge="left" /> : null}
 			</div>
+			{browser ? (
+				<main className="main task-primary task-browser" tabIndex={-1} aria-label="Browser">
+					<BrowserPanel taskId={taskId} />
+				</main>
+			) : null}
 			{task
 				? visited.map((id) => {
 						const artifact = artifacts.find((entry) => entry.id === id)
@@ -188,7 +199,7 @@ export function MinimalistTaskPage({ taskId, sessionId }: { taskId: string; sess
 					<ResizeHandle pane="task-right" edge="left" />
 				</aside>
 			) : null}
-			{hasArtifact && session && !pr ? (
+			{companion && session && !pr ? (
 				<button
 					className="task-right-close iconbtn"
 					type="button"
@@ -198,7 +209,7 @@ export function MinimalistTaskPage({ taskId, sessionId }: { taskId: string; sess
 					<PanelRightClose className="i" />
 				</button>
 			) : null}
-			{panelOpen && (hasArtifact || pr) ? (
+			{panelOpen && (companion || pr) ? (
 				<button
 					className="task-right-scrim"
 					type="button"

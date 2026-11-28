@@ -29,6 +29,8 @@ import { revokePersonalAccessTokenProcedure } from './api/auth/user/personal-acc
 import { getUserSettingsEffectProcedure } from './api/auth/user/settings-get.effect'
 import { updateUserSettingsEffectProcedure } from './api/auth/user/settings-update.effect'
 import { automationRunPrepareProcedure } from './api/automation-run-prepare.effect'
+import { browserCommandProcedure } from './api/browser/command.effect'
+import { watchBrowserProcedure } from './api/browser/watch.effect'
 import { createCommentProcedure } from './api/comments/create'
 import { deleteCommentProcedure } from './api/comments/delete.effect'
 import { editCommentProcedure } from './api/comments/edit.effect'
@@ -208,6 +210,8 @@ import { createApprovalProcedure } from './daemon/approvals/create'
 import { daemonCreateUploadProcedure } from './daemon/artifacts/create-upload'
 import { getDaemonDownloadUrlProcedure } from './daemon/artifacts/download-url'
 import { upsertArtifactProcedure } from './daemon/artifacts/upsert'
+import { browserCommandsProcedure } from './daemon/browser/commands.effect'
+import { publishBrowserEventsProcedure } from './daemon/browser/publish.effect'
 import { getCommentsProcedure } from './daemon/comments/get'
 import { replyCommentProcedure } from './daemon/comments/reply'
 import { updateCommentProcedure } from './daemon/comments/update'
@@ -429,6 +433,10 @@ export const apiRouter = os.router({
 	approvals: {
 		resolve: resolveApprovalEffectProcedure,
 	},
+	browser: {
+		watch: watchBrowserProcedure,
+		command: browserCommandProcedure,
+	},
 	durableStreams: {
 		sessions: {
 			getOrHydrate: getOrHydrateDurableStreamSessionsProcedure,
@@ -630,6 +638,10 @@ export const daemonRouter = daemonBase.router({
 	},
 	approvals: {
 		create: createApprovalProcedure,
+	},
+	browser: {
+		publish: publishBrowserEventsProcedure,
+		commands: browserCommandsProcedure,
 	},
 	agents: {
 		research: researchProcedure,

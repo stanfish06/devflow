@@ -4643,6 +4643,109 @@
 	.task-artifact {
 		overflow: hidden;
 	}
+	/* The task browser: a live screencast of the daemon's Chromium, with the session to its right. */
+	.task-browser {
+		order: 1;
+		overflow: hidden;
+	}
+	.task-nav-browser {
+		flex: none;
+		padding: 0 8px 6px;
+	}
+	.browser-pane {
+		flex: 1;
+		display: flex;
+		flex-direction: column;
+		min-width: 0;
+		min-height: 0;
+	}
+	.browser-toolbar {
+		display: flex;
+		align-items: center;
+		gap: 6px;
+		padding: 8px 10px;
+		border-bottom: 1px solid var(--line);
+	}
+	.browser-url {
+		flex: 1;
+		min-width: 0;
+		height: 28px;
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		padding: 0 10px;
+		border-radius: 7px;
+		background: var(--surface-2);
+		color: var(--fg);
+		font-size: 12px;
+	}
+	.browser-url .i {
+		flex: none;
+		color: var(--fg-3);
+	}
+	.browser-url .t {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.browser-status {
+		display: inline-flex;
+		align-items: center;
+		height: 22px;
+		padding: 0 8px;
+		border-radius: 999px;
+		border: 1px solid var(--line-2);
+		color: var(--fg-2);
+		font-size: 11.5px;
+		white-space: nowrap;
+	}
+	.browser-viewport {
+		flex: 1;
+		min-height: 0;
+		display: flex;
+		padding: 14px;
+		background: var(--surface-2);
+	}
+	/* Letterboxed: the page keeps its aspect ratio whatever the pane's size. */
+	.browser-canvas {
+		flex: 1;
+		min-width: 0;
+		min-height: 0;
+		width: 100%;
+		height: 100%;
+		object-fit: contain;
+	}
+	.browser-empty {
+		flex: 1;
+		display: grid;
+		place-items: center;
+		padding: 24px;
+		text-align: center;
+		color: var(--fg-2);
+	}
+	.browser-empty h3 {
+		margin: 0 0 4px;
+		color: var(--fg);
+		font-size: 14px;
+		font-weight: 500;
+	}
+	.browser-empty p {
+		max-width: 420px;
+		margin: 0 auto 12px;
+	}
+	.browser-empty .browser-error {
+		color: var(--del);
+	}
+	.browser-foot {
+		display: flex;
+		align-items: center;
+		gap: 14px;
+		min-height: 29px;
+		padding: 6px 12px;
+		border-top: 1px solid var(--line);
+		color: var(--fg-2);
+		font-size: 12px;
+	}
 	.task-right {
 		position: relative;
 		order: 2;

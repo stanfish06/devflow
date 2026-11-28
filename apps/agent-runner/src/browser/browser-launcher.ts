@@ -6,6 +6,7 @@
 import type { BrowserContext, Page } from 'playwright-core'
 
 import { ensureChromium, loadPlaywright } from './browser-install'
+import { type Screencast, type ScreencastFrame, startScreencast } from './screencast'
 import { takeAiSnapshot } from './snapshot'
 
 export interface BrowserViewport {
@@ -40,6 +41,13 @@ export interface BrowserPage {
 	goto(url: string, timeoutMs: number): Promise<BrowserNavigation>
 	/** An AI snapshot with `[ref=eN]` markers (snapshot.ts). */
 	snapshot(timeoutMs: number): Promise<string>
+	/**
+	 * Streams the page as JPEG frames while it repaints (screencast.ts). One screencast at a time;
+	 * it follows the page if the page is reopened.
+	 */
+	startScreencast(onFrame: (frame: ScreencastFrame) => void): Promise<Screencast>
+	/** Calls the listener after each top-level navigation and page load; returns an unsubscribe. */
+	onNavigated(listener: () => void): () => void
 }
 
 export interface LaunchedBrowser {
@@ -57,12 +65,35 @@ export interface BrowserLauncher {
 
 /**
  * The context's first page, reopened if something closed it. The task browser has no tabs: a page
- * that opens a popup keeps working in this one.
+ * that opens a popup keeps working in this one. Navigation listeners and the screencast move to a
+ * reopened page.
  */
 function makePageAdapter(context: BrowserContext, first: Page): BrowserPage {
 	let page = first
+	const navigationListeners = new Set<() => void>()
+	let screencast: { readonly onFrame: (frame: ScreencastFrame) => void; running: Promise<Screencast> } | null = null
+	const notify = () => {
+		for (const listener of navigationListeners) listener()
+	}
+	const watch = (target: Page) => {
+		target.on('framenavigated', (frame) => {
+			if (frame === target.mainFrame()) notify()
+		})
+		target.on('load', notify)
+	}
+	watch(first)
 	const current = async (): Promise<Page> => {
-		if (page.isClosed()) page = await context.newPage()
+		if (page.isClosed()) {
+			page = await context.newPage()
+			watch(page)
+			if (screencast !== null) {
+				const running = startScreencast(page, screencast.onFrame)
+				// A reopened page that cannot screencast just shows no frames; stop() ignores the failure.
+				running.catch(() => undefined)
+				screencast.running = running
+			}
+			notify()
+		}
 		return page
 	}
 	return {
@@ -74,6 +105,26 @@ function makePageAdapter(context: BrowserContext, first: Page): BrowserPage {
 			return { url: target.url(), status: response?.status() ?? null }
 		},
 		snapshot: async (timeoutMs) => takeAiSnapshot(await current(), timeoutMs),
+		startScreencast: async (onFrame) => {
+			const entry = { onFrame, running: startScreencast(await current(), onFrame) }
+			screencast = entry
+			try {
+				await entry.running
+			} catch (error) {
+				if (screencast === entry) screencast = null
+				throw error
+			}
+			return {
+				stop: async () => {
+					if (screencast === entry) screencast = null
+					await (await entry.running.catch(() => null))?.stop()
+				},
+			}
+		},
+		onNavigated: (listener) => {
+			navigationListeners.add(listener)
+			return () => navigationListeners.delete(listener)
+		},
 	}
 }
 

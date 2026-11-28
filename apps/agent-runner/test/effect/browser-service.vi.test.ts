@@ -2,14 +2,16 @@ import { mkdtemp, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import type { BrowserEvent } from '@devflow/api-contract/lib/browser'
 import { describe, expect, it } from '@effect/vitest'
-import { Effect, Exit } from 'effect'
+import { Effect, Exit, Stream } from 'effect'
 
 import { DEFAULT_BROWSER_VIEWPORT } from '@/browser/browser-launcher'
 import type { BrowserBridge, NetworkBridge } from '@/browser/network-bridge'
 import type { SessionSandbox } from '@/devflow/agent-sandbox'
 import { BrowserSandboxUnavailableError, BrowserTaskUnknownError } from '@/effects/services/browser/browser.errors'
 import { makeBrowserService } from '@/effects/services/browser/browser.layer'
+import type { BrowserService } from '@/effects/services/browser/browser.service'
 
 import { makeFakeBrowserLauncher } from '../mocks/browser.mock'
 
@@ -315,6 +317,166 @@ describe('BrowserService', () => {
 				expect(Exit.isFailure(exit)).toBe(true)
 				expect(fake.launches).toHaveLength(0)
 				expect(yield* service.status('../escape')).toEqual({ state: 'stopped' })
+			}).pipe(Effect.scoped),
+		),
+	)
+})
+
+/** Every event the service publishes from now on; a short wait lets the subscription open. */
+const collectEvents = (service: BrowserService['Service']) =>
+	Effect.gen(function* () {
+		const events: BrowserEvent[] = []
+		yield* service.events.pipe(
+			Stream.runForEach((event) => Effect.sync(() => events.push(event))),
+			Effect.forkScoped,
+		)
+		yield* settle
+		return events
+	})
+const settle = Effect.sleep('20 millis')
+const statuses = (events: ReadonlyArray<BrowserEvent>) =>
+	events.flatMap((event) => (event.type === 'status' ? [event.status] : []))
+
+describe('BrowserService events', () => {
+	it.live('publishes starting, then running with the page, then stopped', () =>
+		withHome((home) =>
+			Effect.gen(function* () {
+				const { service } = yield* makeService(home)
+				const events = yield* collectEvents(service)
+				yield* service.start(TASK_ID)
+				yield* service.start(TASK_ID)
+				yield* service.stop(TASK_ID)
+				yield* settle
+				expect(statuses(events)).toEqual([
+					{ state: 'starting' },
+					{ state: 'running', url: 'about:blank', title: '' },
+					{ state: 'stopped' },
+				])
+				expect(events.every((event) => event.taskId === TASK_ID)).toBe(true)
+			}).pipe(Effect.scoped),
+		),
+	)
+
+	it.live('streams screencast frames numbered per task, and ends the screencast with the browser', () =>
+		withHome((home) =>
+			Effect.gen(function* () {
+				const { service, fake } = yield* makeService(home)
+				const events = yield* collectEvents(service)
+				yield* service.start(TASK_ID)
+				const page = fake.launches[0]?.page
+				if (!page) throw new Error('no launch')
+				expect(page.screencastStarts).toBe(1)
+
+				page.paint({ jpegBase64: 'first', width: 1280, height: 800 })
+				page.paint({ jpegBase64: 'second', width: 1280, height: 800 })
+				yield* service.stop(TASK_ID)
+				page.paint({ jpegBase64: 'after stop', width: 1280, height: 800 })
+				yield* settle
+
+				expect(events.filter((event) => event.type === 'frame')).toEqual([
+					{ type: 'frame', taskId: TASK_ID, jpegBase64: 'first', width: 1280, height: 800, seq: 0 },
+					{ type: 'frame', taskId: TASK_ID, jpegBase64: 'second', width: 1280, height: 800, seq: 1 },
+				])
+				expect(page.screencastSink).toBeNull()
+			}).pipe(Effect.scoped),
+		),
+	)
+
+	it.live('publishes the new page after the browser navigates, however it navigated', () =>
+		withHome((home) =>
+			Effect.gen(function* () {
+				const { service, fake } = yield* makeService(home)
+				const events = yield* collectEvents(service)
+				yield* service.start(TASK_ID)
+				fake.launches[0]?.page.navigateTo('http://localhost:5173/signup', 'Sign up')
+				yield* settle
+				expect(statuses(events).at(-1)).toEqual({
+					state: 'running',
+					url: 'http://localhost:5173/signup',
+					title: 'Sign up',
+				})
+			}).pipe(Effect.scoped),
+		),
+	)
+
+	it.live('a failed start publishes the stopped status with its reason', () =>
+		withHome((home) =>
+			Effect.gen(function* () {
+				const reason = 'Start the agent in this task first; the Docker sandbox has no running container.'
+				const { service, fake } = yield* makeService(
+					home,
+					{ [TASK_ID]: 'docker', [OTHER_TASK_ID]: 'none' },
+					makeFakeBridge(reason),
+				)
+				const events = yield* collectEvents(service)
+				yield* Effect.flip(service.start(TASK_ID))
+				// A task that has not synced fails before anything starts.
+				yield* Effect.flip(service.start('0196a7b2-5c1e-7000-8000-00000000e5f6'))
+				fake.failNextLaunch(new Error('Failed to launch the browser process.'))
+				yield* Effect.flip(service.start(OTHER_TASK_ID))
+				yield* settle
+				expect(events).toEqual([
+					{ type: 'status', taskId: TASK_ID, status: { state: 'starting' } },
+					{ type: 'status', taskId: TASK_ID, status: { state: 'stopped', error: reason } },
+					{
+						type: 'status',
+						taskId: '0196a7b2-5c1e-7000-8000-00000000e5f6',
+						status: {
+							state: 'stopped',
+							error: 'Task 0196a7b2-5c1e-7000-8000-00000000e5f6 has not synced to this host yet, so its browser cannot start. Try again shortly.',
+						},
+					},
+					{ type: 'status', taskId: OTHER_TASK_ID, status: { state: 'starting' } },
+					{
+						type: 'status',
+						taskId: OTHER_TASK_ID,
+						status: {
+							state: 'stopped',
+							error: 'Could not start Chromium for the task browser: Failed to launch the browser process.',
+						},
+					},
+				])
+			}).pipe(Effect.scoped),
+		),
+	)
+
+	it.live('a browser that exits on its own publishes stopped with a reason', () =>
+		withHome((home) =>
+			Effect.gen(function* () {
+				const { service, fake } = yield* makeService(home)
+				const events = yield* collectEvents(service)
+				yield* service.start(TASK_ID)
+				fake.launches[0]?.crash()
+				yield* settle
+				expect(statuses(events).at(-1)).toEqual({ state: 'stopped', error: 'The browser closed unexpectedly.' })
+			}).pipe(Effect.scoped),
+		),
+	)
+
+	it.live('a browser whose screencast cannot start still runs for the agent', () =>
+		withHome((home) =>
+			Effect.gen(function* () {
+				const { service, fake } = yield* makeService(home)
+				fake.failNextScreencast(new Error('Target closed'))
+				const status = yield* service.start(TASK_ID)
+				expect(status.state).toBe('running')
+				expect(fake.launches[0]?.page.screencastStarts).toBe(0)
+				expect((yield* service.page(TASK_ID)).url()).toBe('about:blank')
+			}).pipe(Effect.scoped),
+		),
+	)
+
+	it.live('lists the browsers that are running', () =>
+		withHome((home) =>
+			Effect.gen(function* () {
+				const { service } = yield* makeService(home)
+				expect(yield* service.list).toEqual([])
+				yield* service.start(TASK_ID)
+				yield* service.start(OTHER_TASK_ID)
+				yield* service.stop(OTHER_TASK_ID)
+				expect(yield* service.list).toEqual([
+					{ taskId: TASK_ID, status: { state: 'running', url: 'about:blank', title: '' } },
+				])
 			}).pipe(Effect.scoped),
 		),
 	)

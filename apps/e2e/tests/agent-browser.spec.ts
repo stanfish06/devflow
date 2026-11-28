@@ -35,13 +35,33 @@ async function setAgentBrowser(page: Page, enabled: boolean): Promise<void> {
 	await expect(toggle).toHaveAttribute('aria-checked', String(enabled))
 }
 
-/** The agent serves a page in its sandbox, then opens it in the task browser through its own localhost. */
+/**
+ * The agent serves a page in its sandbox, then opens it in the task browser through its own
+ * localhost. The browser stays running so the test can watch it in the pane.
+ */
 const browsePrompt = (serve: string, port: number) =>
 	[
 		`${serve} Wait until \`curl -s localhost:${port}\` answers.`,
 		`Then call mcp__browser__start, then mcp__browser__navigate with the URL http://localhost:${port}.`,
-		'Finally call mcp__browser__stop, and reply with only the page title that browser_navigate reported.',
+		'Leave the browser running, and reply with only the page title that browser_navigate reported.',
 	].join(' ')
+
+/**
+ * The task sidebar's Browser row opens the live pane beside the session: it shows the page the
+ * agent opened, and its canvas has drawn a frame. Stop from the pane turns the browser off.
+ */
+async function expectLiveBrowserPane(page: Page, port: number): Promise<void> {
+	await page.getByRole('button', { name: 'Browser, running' }).click()
+	const pane = page.getByRole('main', { name: 'Browser' })
+	await expect(pane.getByRole('status')).toHaveText('Running')
+	await expect(pane.getByText(`http://localhost:${port}/`)).toBeVisible()
+	await expect(page.locator('.task-thread.task-right')).toBeVisible()
+	// The canvas takes the frame's size once it has drawn one.
+	await expect(pane.locator('canvas.browser-canvas')).toHaveAttribute('width', /^[1-9]\d*$/, { timeout: 30_000 })
+	await pane.getByRole('button', { name: 'Stop browser' }).click()
+	await expect(pane.getByRole('heading', { name: 'Browser is off' })).toBeVisible({ timeout: 30_000 })
+	await expect(page.getByRole('button', { name: 'Browser, off' })).toBeVisible()
+}
 
 test.describe('Agent browser', () => {
 	// Each case needs a sandbox; without either, the settings below are left alone.
@@ -84,6 +104,7 @@ test.describe('Agent browser', () => {
 		// can have served nginx's page.
 		await expect(page.getByText('Opened localhost:18080').first()).toBeVisible()
 		await expect(page.getByText(/^Welcome to nginx!?\.?$/).first()).toBeVisible()
+		await expectLiveBrowserPane(page, 18080)
 		await archiveTask(page, taskId)
 	})
 
@@ -104,6 +125,7 @@ test.describe('Agent browser', () => {
 		await waitForTurnEnd(page)
 		await expect(page.getByText('Opened localhost:18081').first()).toBeVisible()
 		await expect(page.getByText(/^"?Agent browser e2e"?\.?$/).first()).toBeVisible()
+		await expectLiveBrowserPane(page, 18081)
 		await archiveTask(page, taskId)
 	})
 })

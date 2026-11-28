@@ -2,7 +2,8 @@ import { mkdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
-import { Config, Duration, Effect, Layer, Option, Semaphore } from 'effect'
+import type { BrowserEvent } from '@devflow/api-contract/lib/browser'
+import { Cause, Config, Duration, Effect, Layer, Option, PubSub, Semaphore, Stream } from 'effect'
 
 import {
 	type BrowserLauncher,
@@ -13,12 +14,13 @@ import {
 } from '@/browser/browser-launcher'
 import { browsersDir, profileDir } from '@/browser/browser-paths'
 import { type BrowserBridge, defaultNetworkBridge, type NetworkBridge } from '@/browser/network-bridge'
+import type { Screencast, ScreencastFrame } from '@/browser/screencast'
 import { type SessionSandbox, sessionSandbox } from '@/devflow/agent-sandbox'
 import logger from '@/logger'
 
 import { DaemonCollections } from '../daemon-collections/daemon-collections.service'
-import { BrowserLaunchError, BrowserNotRunningError, BrowserTaskUnknownError } from './browser.errors'
-import { BrowserService, type BrowserStatus } from './browser.service'
+import { BrowserLaunchError, BrowserNotRunningError, BrowserTaskUnknownError, describeCause } from './browser.errors'
+import { BrowserService, type BrowserStatus, type TaskBrowserStatus } from './browser.service'
 
 const TITLE_TIMEOUT = Duration.seconds(2)
 const CLOSE_TIMEOUT = Duration.seconds(10)
@@ -34,9 +36,34 @@ export interface BrowserServiceOptions {
 	readonly viewport?: BrowserViewport
 }
 
+/** What a running browser hangs off its page: the navigation listener and the screencast. */
+interface Attachments {
+	unwatch: () => void
+	screencast: Screencast | null
+}
+
 type Entry =
 	| { readonly state: 'starting' }
-	| { readonly state: 'running'; readonly browser: LaunchedBrowser; readonly bridge: BrowserBridge | null }
+	| {
+			readonly state: 'running'
+			readonly browser: LaunchedBrowser
+			readonly bridge: BrowserBridge | null
+			readonly attachments: Attachments
+	  }
+
+/** Detaching never fails the caller: the browser is going away either way. */
+const detach = (attachments: Attachments) =>
+	Effect.promise(async () => {
+		attachments.unwatch()
+		await attachments.screencast?.stop().catch(() => undefined)
+	}).pipe(Effect.timeoutOption(CLOSE_TIMEOUT), Effect.asVoid)
+
+const startFailure = (cause: Cause.Cause<unknown>) => {
+	const error = Cause.squash(cause)
+	return typeof error === 'object' && error !== null && 'message' in error && typeof error.message === 'string'
+		? error.message
+		: describeCause(error)
+}
 
 /** Releases a bridge; it never fails the caller, whose browser is already gone. */
 const closeBridge = (taskId: string, bridge: BrowserBridge | null) =>
@@ -60,7 +87,17 @@ export const makeBrowserService = (options: BrowserServiceOptions) =>
 	Effect.gen(function* () {
 		const entries = new Map<string, Entry>()
 		const locks = new Map<string, Semaphore.Semaphore>()
+		const frameSeq = new Map<string, number>()
 		const viewport = options.viewport ?? DEFAULT_BROWSER_VIEWPORT
+		const events = yield* PubSub.unbounded<BrowserEvent>()
+
+		const emitStatus = (taskId: string, status: BrowserStatus) => {
+			PubSub.publishUnsafe(events, { type: 'status', taskId, status })
+		}
+		const isCurrent = (taskId: string, browser: LaunchedBrowser) => {
+			const entry = entries.get(taskId)
+			return entry?.state === 'running' && entry.browser === browser
+		}
 
 		const withTaskLock = <A, E>(taskId: string, effect: Effect.Effect<A, E>) =>
 			Effect.suspend(() => {
@@ -79,6 +116,46 @@ export const makeBrowserService = (options: BrowserServiceOptions) =>
 				Effect.orElseSucceed(() => undefined),
 				Effect.map((title): BrowserStatus => ({ state: 'running', url: browser.page.url(), title })),
 			)
+
+		/** After a navigation: the new URL, and the title once the page has one. */
+		const publishRunning = (taskId: string, browser: LaunchedBrowser) => {
+			Effect.runFork(
+				runningStatus(browser).pipe(
+					Effect.tap((status) =>
+						Effect.sync(() => {
+							if (isCurrent(taskId, browser)) emitStatus(taskId, status)
+						}),
+					),
+				),
+			)
+		}
+
+		const publishFrame = (taskId: string, browser: LaunchedBrowser, frame: ScreencastFrame) => {
+			if (!isCurrent(taskId, browser)) return
+			const seq = frameSeq.get(taskId) ?? 0
+			frameSeq.set(taskId, seq + 1)
+			PubSub.publishUnsafe(events, { type: 'frame', taskId, seq, ...frame })
+		}
+
+		/**
+		 * Fills in the running entry's attachments. The entry exists first, so the screencast's first
+		 * frame is not dropped. A browser without a live view still works for the agent, so a failed
+		 * screencast is only logged.
+		 */
+		const attach = (taskId: string, browser: LaunchedBrowser, attachments: Attachments) =>
+			Effect.gen(function* () {
+				attachments.unwatch = browser.page.onNavigated(() => publishRunning(taskId, browser))
+				attachments.screencast = yield* Effect.tryPromise(() =>
+					browser.page.startScreencast((frame) => publishFrame(taskId, browser, frame)),
+				).pipe(
+					Effect.catchCause((cause) =>
+						Effect.logWarning('Could not start the task browser screencast').pipe(
+							Effect.annotateLogs({ taskId, cause }),
+							Effect.as(null),
+						),
+					),
+				)
+			})
 
 		const launch = (taskId: string, sandbox: SessionSandbox) =>
 			Effect.gen(function* () {
@@ -112,6 +189,7 @@ export const makeBrowserService = (options: BrowserServiceOptions) =>
 					if (existing?.state === 'running') return yield* runningStatus(existing.browser)
 					const sandbox = yield* options.taskSandbox(taskId)
 					entries.set(taskId, { state: 'starting' })
+					emitStatus(taskId, { state: 'starting' })
 					// Any failure, defects included, leaves the browser stopped rather than stuck starting.
 					const { browser, bridge } = yield* launch(taskId, sandbox).pipe(
 						Effect.onError(() => Effect.sync(() => entries.delete(taskId))),
@@ -120,17 +198,30 @@ export const makeBrowserService = (options: BrowserServiceOptions) =>
 						const entry = entries.get(taskId)
 						if (entry?.state !== 'running' || entry.browser !== browser) return
 						entries.delete(taskId)
+						entry.attachments.unwatch()
 						logger.warn({ taskId }, 'The task browser closed unexpectedly')
+						emitStatus(taskId, { state: 'stopped', error: 'The browser closed unexpectedly.' })
 						bridge
 							?.close()
 							.catch((error: unknown) =>
 								logger.warn({ taskId, error }, 'Could not close the task browser network bridge'),
 							)
 					})
-					entries.set(taskId, { state: 'running', browser, bridge })
+					const attachments: Attachments = { unwatch: () => undefined, screencast: null }
+					entries.set(taskId, { state: 'running', browser, bridge, attachments })
+					yield* attach(taskId, browser, attachments)
 					yield* Effect.logInfo('Task browser started').pipe(Effect.annotateLogs({ taskId, sandbox }))
-					return yield* runningStatus(browser)
-				}),
+					const status = yield* runningStatus(browser)
+					if (isCurrent(taskId, browser)) emitStatus(taskId, status)
+					return status
+				}).pipe(
+					Effect.onError((cause) =>
+						Effect.sync(() => {
+							if (entries.has(taskId)) return
+							emitStatus(taskId, { state: 'stopped', error: startFailure(cause) })
+						}),
+					),
+				),
 				// A caller that gives up must not leave a Chromium nobody tracks.
 			).pipe(Effect.uninterruptible)
 
@@ -141,10 +232,12 @@ export const makeBrowserService = (options: BrowserServiceOptions) =>
 					const entry = entries.get(taskId)
 					if (entry?.state !== 'running') return
 					entries.delete(taskId)
+					yield* detach(entry.attachments)
 					yield* Effect.promise(() => entry.browser.close().catch(() => undefined)).pipe(
 						Effect.timeoutOption(CLOSE_TIMEOUT),
 					)
 					yield* closeBridge(taskId, entry.bridge)
+					emitStatus(taskId, { state: 'stopped' })
 					yield* Effect.logInfo('Task browser stopped').pipe(Effect.annotateLogs({ taskId }))
 				}),
 			).pipe(Effect.uninterruptible)
@@ -169,9 +262,26 @@ export const makeBrowserService = (options: BrowserServiceOptions) =>
 			Effect.forEach([...entries.keys()], stop, { concurrency: 'unbounded' }),
 		).pipe(Effect.asVoid)
 
+		const list = Effect.suspend(() =>
+			Effect.forEach(
+				[...entries.keys()],
+				(taskId) =>
+					status(taskId).pipe(Effect.map((current): TaskBrowserStatus => ({ taskId, status: current }))),
+				{ concurrency: 'unbounded' },
+			),
+		).pipe(Effect.map((all) => all.filter((entry) => entry.status.state !== 'stopped')))
+
 		yield* Effect.addFinalizer(() => stopAll)
 
-		return BrowserService.of({ start, stop, status, page, stopAll })
+		return BrowserService.of({
+			start,
+			stop,
+			status,
+			page,
+			stopAll,
+			list,
+			events: Stream.fromPubSub(events),
+		})
 	})
 
 /** Playwright Chromium under DEVFLOW_HOME; a task's sandbox comes from its synced row. */

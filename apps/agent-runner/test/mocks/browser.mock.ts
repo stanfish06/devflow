@@ -1,4 +1,5 @@
-import { Effect, Layer } from 'effect'
+import type { BrowserEvent } from '@devflow/api-contract/lib/browser'
+import { Effect, Layer, Stream } from 'effect'
 
 import type {
 	BrowserLaunchOptions,
@@ -7,6 +8,7 @@ import type {
 	BrowserPage,
 	LaunchedBrowser,
 } from '@/browser/browser-launcher'
+import type { Screencast, ScreencastFrame } from '@/browser/screencast'
 import { BrowserNotRunningError } from '@/effects/services/browser/browser.errors'
 import { BrowserService } from '@/effects/services/browser/browser.service'
 
@@ -20,6 +22,8 @@ export function makeUnusedBrowserService() {
 			status: () => Effect.die('unused BrowserService.status'),
 			page: () => Effect.die('unused BrowserService.page'),
 			stopAll: Effect.void,
+			list: Effect.succeed([]),
+			events: Stream.empty,
 		}),
 	)
 }
@@ -45,8 +49,11 @@ export function makeFakeBrowserService() {
 			Effect.sync(() =>
 				running ? { state: 'running' as const, url: page.url() } : { state: 'stopped' as const },
 			),
-		page: (taskId) => (running ? Effect.succeed(page) : Effect.fail(new BrowserNotRunningError({ taskId }))),
+		page: (taskId) =>
+			running ? Effect.succeed<BrowserPage>(page) : Effect.fail(new BrowserNotRunningError({ taskId })),
 		stopAll: Effect.void,
+		list: Effect.succeed([]),
+		events: Stream.empty as Stream.Stream<BrowserEvent>,
 	})
 	return { browser, page }
 }
@@ -78,6 +85,43 @@ export class FakeBrowserPage implements BrowserPage {
 	snapshot() {
 		return Promise.resolve(this.snapshotText)
 	}
+
+	/** The running screencast's frame sink; null while none runs. */
+	screencastSink: ((frame: ScreencastFrame) => void) | null = null
+	screencastStarts = 0
+	/** Makes the next screencast fail to start. */
+	failScreencast: Error | undefined
+	private readonly navigationListeners = new Set<() => void>()
+
+	startScreencast(onFrame: (frame: ScreencastFrame) => void): Promise<Screencast> {
+		if (this.failScreencast) return Promise.reject(this.failScreencast)
+		this.screencastStarts += 1
+		this.screencastSink = onFrame
+		return Promise.resolve({
+			stop: async () => {
+				if (this.screencastSink === onFrame) this.screencastSink = null
+			},
+		})
+	}
+
+	onNavigated(listener: () => void) {
+		this.navigationListeners.add(listener)
+		return () => {
+			this.navigationListeners.delete(listener)
+		}
+	}
+
+	/** Simulates the page navigating on its own, as a click or a redirect would. */
+	navigateTo(url: string, title = '') {
+		this.currentUrl = url
+		this.currentTitle = title
+		for (const listener of this.navigationListeners) listener()
+	}
+
+	/** Simulates Chromium painting a frame. */
+	paint(frame: ScreencastFrame = { jpegBase64: '/9j/AA==', width: 1280, height: 800 }) {
+		this.screencastSink?.(frame)
+	}
 }
 
 export interface FakeLaunch {
@@ -94,6 +138,7 @@ export function makeFakeBrowserLauncher() {
 	const launches: FakeLaunch[] = []
 	let installs = 0
 	let failNextLaunch: Error | undefined
+	let failNextScreencast: Error | undefined
 	const launcher: BrowserLauncher = {
 		install: async () => {
 			installs += 1
@@ -108,10 +153,13 @@ export function makeFakeBrowserLauncher() {
 			const fire = () => {
 				for (const listener of listeners.splice(0)) listener()
 			}
+			const page = new FakeBrowserPage()
+			page.failScreencast = failNextScreencast
+			failNextScreencast = undefined
 			const launch: FakeLaunch = {
 				profileDir,
 				options,
-				page: new FakeBrowserPage(),
+				page,
 				closed: false,
 				crash: () => {
 					launch.closed = true
@@ -138,6 +186,9 @@ export function makeFakeBrowserLauncher() {
 		installs: () => installs,
 		failNextLaunch: (error: Error) => {
 			failNextLaunch = error
+		},
+		failNextScreencast: (error: Error) => {
+			failNextScreencast = error
 		},
 	}
 }

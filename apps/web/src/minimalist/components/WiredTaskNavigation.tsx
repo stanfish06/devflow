@@ -18,6 +18,7 @@ import { TaskDiffContext } from '@/components/diffs/task-diff-context'
 import { groupChecks } from '@/components/github/check-groups'
 import type { TaskArtifact } from '@/hooks/live-queries/useTaskArtifacts'
 import { usePrStatusStream } from '@/hooks/session-detail/usePrStatusStream'
+import { useSettingsStore } from '@/hooks/stores/settingsStore'
 import { useUnreadStore } from '@/hooks/stores/unreadStore'
 import { useTaskWorkflowInfo } from '@/hooks/task-detail/useTaskWorkflowInfo'
 import { toWorkflowSessions } from '@/lib/workflow-phases'
@@ -33,6 +34,7 @@ import { useUi } from '@/minimalist/lib/ui-state'
 import { useCopy } from '@/minimalist/lib/use-copy'
 import { useApi } from '@/orpc/client'
 
+import { BrowserNavButton } from './BrowserNavButton'
 import { ResizeHandle } from './ResizeHandle'
 import { useDiffTotals } from './ReviewPanel'
 import { WiredTaskDetails } from './TaskDetails'
@@ -45,6 +47,7 @@ export function WiredTaskNavigation({ taskId, sessionId }: { taskId: string; ses
 	const workflowSessions = useMemo(() => toWorkflowSessions(sessions, workflowPhases), [sessions, workflowPhases])
 	const navigation = useTaskNavigation(taskId, sessionId)
 	const { taskSidebarOpen, toggleTaskSidebar, closeTaskSidebarOnNarrow } = useUi()
+	const agentBrowserEnabled = useSettingsStore((state) => state.agentBrowserEnabled)
 	// Newest first: the session you are most likely to want sits under the title.
 	const newestFirst = [...sessions].reverse()
 	const active = newestFirst.filter((session) => !session.archived && session.status !== 'draft')
@@ -71,6 +74,11 @@ export function WiredTaskNavigation({ taskId, sessionId }: { taskId: string; ses
 			</header>
 			<WiredTaskTools taskId={taskId} />
 			<WiredTaskDetails taskId={taskId} />
+			{agentBrowserEnabled ? (
+				<div className="task-nav-browser">
+					<BrowserNavButton taskId={taskId} sessionId={sessionId} />
+				</div>
+			) : null}
 			{workflowPhases.length > 0 ? (
 				<section className="task-nav-graph" aria-label="Workflow graph">
 					<div className="minimalist-shared h-full">
@@ -188,17 +196,24 @@ function WiredTaskSessionRow({ sessionId, selectedSessionId }: { sessionId: stri
 	const navigation = useTaskNavigation(session?.task_id ?? null, selectedSessionId)
 	const unread = useUnreadStore((state) => state.unreadSessionIds.has(sessionId))
 	const { closeTaskSidebarOnNarrow } = useUi()
+	const agentBrowserEnabled = useSettingsStore((state) => state.agentBrowserEnabled)
 	const anchor = useRef<HTMLButtonElement>(null)
 	const [menu, setMenu] = useState(false)
 	const [dialog, setDialog] = useState<SessionDialog | null>(null)
 	if (!session) return null
+	// With the agent browser off, a browser link shows the session as usual.
+	const browserOpen = navigation.search.view === 'browser' && agentBrowserEnabled
+	const view = navigation.search.view === 'browser' && !agentBrowserEnabled ? undefined : navigation.search.view
 	const main =
 		sessionId === selectedSessionId &&
 		!navigation.search.artifactId &&
-		!navigation.search.view &&
+		!view &&
 		!navigation.search.diffFileId &&
 		!navigation.search.diffCommentId
-	const companion = sessionId === selectedSessionId && Boolean(navigation.search.artifactId) && !navigation.search.pr
+	const companion =
+		sessionId === selectedSessionId &&
+		(Boolean(navigation.search.artifactId) || browserOpen) &&
+		!navigation.search.pr
 	const name = sessionName(session)
 	return (
 		<>

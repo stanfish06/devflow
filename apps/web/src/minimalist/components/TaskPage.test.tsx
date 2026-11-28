@@ -3,15 +3,24 @@ import { cleanup, fireEvent, render, screen, within } from '@testing-library/rea
 import { type ReactNode, useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { useSettingsStore } from '@/hooks/stores/settingsStore'
+import type { BrowserStatus } from '@/minimalist/lib/browser'
 import { UiProvider } from '@/minimalist/lib/ui-state'
 
 import { MinimalistTaskPage } from './TaskPage'
 
-const { data, route, navigate, mounts } = vi.hoisted(() => ({
+const { data, route, navigate, mounts, browser } = vi.hoisted(() => ({
 	data: { task: null as unknown, sessions: [] as Session[], artifacts: [] as unknown[], canSend: true },
 	route: { search: {} as Record<string, unknown> },
 	navigate: vi.fn(),
 	mounts: vi.fn(),
+	browser: { status: null as BrowserStatus | null },
+}))
+vi.mock('./BrowserPanel', () => ({
+	BrowserPanel: ({ taskId }: { taskId: string }) => <div>Live browser of {taskId}</div>,
+}))
+vi.mock('@/minimalist/lib/browser', () => ({
+	useTaskBrowser: () => ({ status: browser.status, connected: true, unavailable: false, send: vi.fn() }),
 }))
 vi.mock('./TaskDetails', () => ({ WiredTaskDetails: () => null }))
 vi.mock('@/minimalist/lib/auto-advance', () => ({
@@ -112,6 +121,8 @@ beforeEach(() => {
 		{ id: 'research', file_name: 'research.md' },
 	]
 	data.canSend = true
+	browser.status = { state: 'stopped' }
+	useSettingsStore.setState({ agentBrowserEnabled: false })
 	route.search = {}
 	navigate.mockImplementation(({ search }) => {
 		route.search = search
@@ -253,5 +264,52 @@ describe('task destinations', () => {
 		expect(screen.getByTestId('target-research')).toHaveTextContent('first')
 		view.click('Pull requests')
 		expect(screen.getByTestId('target-research')).toHaveTextContent('first')
+	})
+})
+
+describe('task browser', () => {
+	it('opens the browser in the center from the sidebar, with the session beside it', () => {
+		useSettingsStore.setState({ agentBrowserEnabled: true })
+		const view = openPage('first')
+		fireEvent.change(screen.getByRole('textbox', { name: 'Draft first' }), { target: { value: 'Unsent' } })
+		view.click('Browser, off')
+
+		expect(route.search).toEqual({ session: 'first', view: 'browser' })
+		expect(screen.getByRole('main', { name: 'Browser' })).toHaveTextContent('Live browser of task')
+		const thread = screen.getByRole('textbox', { name: 'Draft first' }).closest('.task-thread')
+		expect(thread).toHaveClass('task-right')
+		expect(thread).toHaveAttribute('aria-label', 'Companion session')
+		expect(screen.getByRole('textbox', { name: 'Draft first' })).toHaveValue('Unsent')
+		expect(screen.getByRole('button', { name: 'Browser, off' })).toHaveAttribute('aria-current', 'page')
+		expect(
+			screen.getByRole('button', { name: 'first session, The agent finished, open in right panel' }),
+		).toBeVisible()
+
+		// Picking the session again brings it back to the center.
+		view.click('first session, The agent finished, open in right panel')
+		expect(screen.queryByRole('main', { name: 'Browser' })).toBeNull()
+		expect(screen.getByRole('textbox', { name: 'Draft first' }).closest('.task-thread')).toHaveClass('task-primary')
+	})
+
+	it("shows the browser's status in its sidebar row", () => {
+		useSettingsStore.setState({ agentBrowserEnabled: true })
+		browser.status = { state: 'running', url: 'http://localhost:5173/' }
+		const view = openPage('first')
+		expect(screen.getByRole('button', { name: 'Browser, running' })).toBeVisible()
+		browser.status = { state: 'starting' }
+		view.update()
+		expect(screen.getByRole('button', { name: 'Browser, starting' })).toBeVisible()
+	})
+
+	it('has no browser while the agent browser is off, even from a browser link', () => {
+		route.search = { view: 'browser' }
+		openPage('first')
+		expect(screen.queryByRole('button', { name: /^Browser/ })).toBeNull()
+		expect(screen.queryByRole('main', { name: 'Browser' })).toBeNull()
+		expect(screen.getByTestId('thread').closest('.task-thread')).toHaveClass('task-primary')
+		expect(screen.getByRole('button', { name: 'first session, The agent finished' })).toHaveAttribute(
+			'aria-current',
+			'page',
+		)
 	})
 })
