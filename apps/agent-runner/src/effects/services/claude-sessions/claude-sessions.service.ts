@@ -5,6 +5,7 @@ import * as Path from 'effect/Path'
 import type { ForkMeta, SessionContext } from '@/agents/shared/run-session'
 import type { HostUsageLimits } from '@/lib/usage-limits/host-usage-limits'
 
+import type { BrowserService } from '../browser/browser.service'
 import type { DaemonApi } from '../daemon-api/daemon-api.service'
 import type { DaemonCollections } from '../daemon-collections/daemon-collections.service'
 import type { DaemonTaskSync } from '../daemon-task-sync'
@@ -21,6 +22,7 @@ import type {
 import type { ClaudeSdk } from './sdk/claude-sdk-session.service'
 
 type ClaudeExecutionDependencies =
+	| BrowserService
 	| ClaudeSdk
 	| Crypto.Crypto
 	| DaemonApi

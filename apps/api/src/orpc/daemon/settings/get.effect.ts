@@ -1,5 +1,5 @@
 import { organizationSettings } from '@devflow/db/tables/organization-settings'
-import { userSettings } from '@devflow/db/tables/user-settings'
+import { type ExperimentFlags, userSettings } from '@devflow/db/tables/user-settings'
 import { and, eq } from 'drizzle-orm'
 import { Effect } from 'effect'
 
@@ -16,6 +16,7 @@ const USER_DEFAULTS = {
 	// governs collection for a fresh member — the column default never runs for them, because no
 	// row is ever inserted until they change a setting.
 	metrics_advanced_enabled: true,
+	experiment_flags: {} as ExperimentFlags,
 }
 
 const ORG_DEFAULTS = {
@@ -70,6 +71,8 @@ export const daemonGetSettingsEffectProcedure = effectOrpcDaemonBase.settings.ge
 				commitTrackingEnabled: (org.commit_tracking_enabled ?? false) && user.metrics_advanced_enabled,
 				// Org-wide: the member exclusion does not apply to pull request tracking.
 				prTrackingEnabled: org.pr_tracking_enabled ?? false,
+				// A per-user experiment flag. The key is absent until the user flips it.
+				agentBrowserEnabled: user.experiment_flags.agentBrowserEnabled ?? false,
 			}
 		}),
 		Effect.tapError((e) => Effect.logError(e)),

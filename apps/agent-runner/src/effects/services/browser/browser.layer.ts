@@ -1,0 +1,167 @@
+import { mkdir } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+
+import { Config, Duration, Effect, Layer, Option, Semaphore } from 'effect'
+
+import {
+	type BrowserLauncher,
+	type BrowserViewport,
+	DEFAULT_BROWSER_VIEWPORT,
+	type LaunchedBrowser,
+	makePlaywrightLauncher,
+} from '@/browser/browser-launcher'
+import { browsersDir, profileDir } from '@/browser/browser-paths'
+import { forTask } from '@/browser/network-bridge'
+import { type SessionSandbox, sessionSandbox } from '@/devflow/agent-sandbox'
+import logger from '@/logger'
+
+import { DaemonCollections } from '../daemon-collections/daemon-collections.service'
+import { BrowserLaunchError, BrowserNotRunningError, BrowserTaskUnknownError } from './browser.errors'
+import { BrowserService, type BrowserStatus } from './browser.service'
+
+const TITLE_TIMEOUT = Duration.seconds(2)
+const CLOSE_TIMEOUT = Duration.seconds(10)
+
+export interface BrowserServiceOptions {
+	readonly launcher: BrowserLauncher
+	/** DEVFLOW_HOME: profiles go in `browser/<taskId>/profile`. */
+	readonly home: string
+	/** The sandbox the task's agents run in, which decides how the browser reaches their `localhost`. */
+	readonly taskSandbox: (taskId: string) => Effect.Effect<SessionSandbox, BrowserTaskUnknownError>
+	readonly viewport?: BrowserViewport
+}
+
+type Entry = { readonly state: 'starting' } | { readonly state: 'running'; readonly browser: LaunchedBrowser }
+
+/**
+ * The per-task browser registry. Start and stop for one task run one at a time; `status` and `page`
+ * read without waiting, so a browser that is still starting reads as `starting`.
+ */
+export const makeBrowserService = (options: BrowserServiceOptions) =>
+	Effect.gen(function* () {
+		const entries = new Map<string, Entry>()
+		const locks = new Map<string, Semaphore.Semaphore>()
+		const viewport = options.viewport ?? DEFAULT_BROWSER_VIEWPORT
+
+		const withTaskLock = <A, E>(taskId: string, effect: Effect.Effect<A, E>) =>
+			Effect.suspend(() => {
+				let lock = locks.get(taskId)
+				if (lock === undefined) {
+					lock = Semaphore.makeUnsafe(1)
+					locks.set(taskId, lock)
+				}
+				return lock.withPermits(1)(effect)
+			})
+
+		const runningStatus = (browser: LaunchedBrowser) =>
+			Effect.tryPromise(() => browser.page.title()).pipe(
+				Effect.timeoutOption(TITLE_TIMEOUT),
+				Effect.map(Option.getOrUndefined),
+				Effect.orElseSucceed(() => undefined),
+				Effect.map((title): BrowserStatus => ({ state: 'running', url: browser.page.url(), title })),
+			)
+
+		const launch = (taskId: string, sandbox: SessionSandbox) =>
+			Effect.gen(function* () {
+				const proxy = yield* forTask({ id: taskId, sandbox })
+				yield* Effect.tryPromise({
+					try: () => options.launcher.install(),
+					catch: (cause) => new BrowserLaunchError({ taskId, stage: 'install', cause }),
+				})
+				const profile = profileDir(options.home, taskId)
+				return yield* Effect.tryPromise({
+					try: async () => {
+						await mkdir(profile, { recursive: true })
+						return options.launcher.launchPersistentContext(profile, {
+							proxy,
+							viewport,
+							ignoreHTTPSErrors: true,
+						})
+					},
+					catch: (cause) => new BrowserLaunchError({ taskId, stage: 'launch', cause }),
+				})
+			})
+
+		const start = (taskId: string) =>
+			withTaskLock(
+				taskId,
+				Effect.gen(function* () {
+					const existing = entries.get(taskId)
+					if (existing?.state === 'running') return yield* runningStatus(existing.browser)
+					const sandbox = yield* options.taskSandbox(taskId)
+					entries.set(taskId, { state: 'starting' })
+					// Any failure, defects included, leaves the browser stopped rather than stuck starting.
+					const browser = yield* launch(taskId, sandbox).pipe(
+						Effect.onError(() => Effect.sync(() => entries.delete(taskId))),
+					)
+					browser.onClose(() => {
+						const entry = entries.get(taskId)
+						if (entry?.state !== 'running' || entry.browser !== browser) return
+						entries.delete(taskId)
+						logger.warn({ taskId }, 'The task browser closed unexpectedly')
+					})
+					entries.set(taskId, { state: 'running', browser })
+					yield* Effect.logInfo('Task browser started').pipe(Effect.annotateLogs({ taskId, sandbox }))
+					return yield* runningStatus(browser)
+				}),
+				// A caller that gives up must not leave a Chromium nobody tracks.
+			).pipe(Effect.uninterruptible)
+
+		const stop = (taskId: string) =>
+			withTaskLock(
+				taskId,
+				Effect.gen(function* () {
+					const entry = entries.get(taskId)
+					if (entry?.state !== 'running') return
+					entries.delete(taskId)
+					yield* Effect.promise(() => entry.browser.close().catch(() => undefined)).pipe(
+						Effect.timeoutOption(CLOSE_TIMEOUT),
+					)
+					yield* Effect.logInfo('Task browser stopped').pipe(Effect.annotateLogs({ taskId }))
+				}),
+			).pipe(Effect.uninterruptible)
+
+		const status = (taskId: string) =>
+			Effect.suspend(() => {
+				const entry = entries.get(taskId)
+				if (entry === undefined) return Effect.succeed<BrowserStatus>({ state: 'stopped' })
+				if (entry.state === 'starting') return Effect.succeed<BrowserStatus>({ state: 'starting' })
+				return runningStatus(entry.browser)
+			})
+
+		const page = (taskId: string) =>
+			Effect.suspend(() => {
+				const entry = entries.get(taskId)
+				return entry?.state === 'running'
+					? Effect.succeed(entry.browser.page)
+					: Effect.fail(new BrowserNotRunningError({ taskId }))
+			})
+
+		const stopAll = Effect.suspend(() =>
+			Effect.forEach([...entries.keys()], stop, { concurrency: 'unbounded' }),
+		).pipe(Effect.asVoid)
+
+		yield* Effect.addFinalizer(() => stopAll)
+
+		return BrowserService.of({ start, stop, status, page, stopAll })
+	})
+
+/** Playwright Chromium under DEVFLOW_HOME; a task's sandbox comes from its synced row. */
+export const BrowserServiceLive = Layer.effect(
+	BrowserService,
+	Effect.gen(function* () {
+		const collections = yield* DaemonCollections
+		const home = yield* Config.String('DEVFLOW_HOME').pipe(Config.withDefault(join(homedir(), '.devflow')))
+		const taskSandbox = (taskId: string) =>
+			collections.current.pipe(
+				Effect.flatMap((current) => {
+					const task = current.tasks.toArray.find((row) => row.id === taskId)
+					return task === undefined
+						? Effect.fail(new BrowserTaskUnknownError({ taskId }))
+						: Effect.succeed(sessionSandbox(task))
+				}),
+			)
+		return yield* makeBrowserService({ launcher: makePlaywrightLauncher(browsersDir(home)), home, taskSandbox })
+	}),
+)

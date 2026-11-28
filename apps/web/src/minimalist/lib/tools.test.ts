@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { askSummary, changesFiles, editCounts, latestTodos, turnWrites } from '@/minimalist/lib/tools'
+import { askSummary, changesFiles, editCounts, latestTodos, summarizeStep, turnWrites } from '@/minimalist/lib/tools'
 import type { ToolStep } from '@/minimalist/lib/transcript'
 
 describe('changesFiles', () => {
@@ -117,5 +117,87 @@ describe('latestTodos', () => {
 			{ content: 'Write', status: 'pending' },
 		])
 		expect(latestTodos([])).toEqual([])
+	})
+})
+
+describe('summarizeStep for task browser tools', () => {
+	const browser = (
+		tool: string,
+		input: Record<string, unknown> = {},
+		{
+			result = null,
+			done = true,
+			isError = false,
+		}: { result?: string | null; done?: boolean; isError?: boolean } = {},
+	) =>
+		({
+			kind: 'tool',
+			name: `mcp__browser__${tool}`,
+			input,
+			result,
+			isError,
+			approvalStatus: null,
+			startedAt: 0,
+			endedAt: done ? 1 : null,
+			children: [],
+		}) as unknown as ToolStep
+
+	it('names the page the agent opened, without the scheme', () => {
+		expect(summarizeStep(browser('navigate', { url: 'http://localhost:5173' }))).toEqual({
+			icon: 'globe',
+			verb: 'Opened',
+			target: 'localhost:5173',
+			meta: null,
+		})
+		expect(summarizeStep(browser('navigate', { url: 'http://localhost:5173/' }))).toMatchObject({
+			target: 'localhost:5173',
+		})
+		expect(summarizeStep(browser('navigate', { url: 'https://example.test/signup?x=1' }))).toMatchObject({
+			target: 'example.test/signup?x=1',
+		})
+		expect(summarizeStep(browser('navigate', { url: 'localhost:3000/a' }, { done: false }))).toMatchObject({
+			verb: 'Opening',
+			target: 'localhost:3000/a',
+		})
+	})
+
+	it('labels starting, stopping and checking the browser', () => {
+		expect(summarizeStep(browser('start'))).toEqual({
+			icon: 'globe',
+			verb: 'Started the browser',
+			target: null,
+			meta: null,
+		})
+		expect(summarizeStep(browser('start', {}, { done: false })).verb).toBe('Starting the browser')
+		expect(summarizeStep(browser('stop')).verb).toBe('Stopped the browser')
+		expect(summarizeStep(browser('status')).verb).toBe('Checked the browser')
+	})
+
+	it('names the page a snapshot read, from its result', () => {
+		const result = 'Page: Sign up\nURL: http://localhost:5173/signup\nElements are marked [ref=eN]'
+		expect(summarizeStep(browser('snapshot', {}, { result }))).toEqual({
+			icon: 'globe',
+			verb: 'Read',
+			target: 'localhost:5173/signup',
+			meta: null,
+		})
+		expect(summarizeStep(browser('snapshot', {}, { done: false }))).toMatchObject({
+			verb: 'Reading the page',
+			target: null,
+		})
+		const notRunning = 'The task browser is not running. Call browser_start.'
+		expect(summarizeStep(browser('snapshot', {}, { result: notRunning, isError: true }))).toMatchObject({
+			verb: 'Read the page',
+			target: null,
+		})
+	})
+
+	it('falls back to the generic MCP label for browser tools it does not know', () => {
+		expect(summarizeStep(browser('future_tool'))).toEqual({
+			icon: 'plug',
+			verb: 'Called',
+			target: 'browser.future_tool',
+			meta: null,
+		})
 	})
 })

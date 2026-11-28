@@ -30,6 +30,7 @@ import {
 	makeTaskWorkspaceContext,
 	type MakeTaskWorkspaceContextInput,
 } from '../helpers/task-workspace-context-fixture'
+import { makeUnusedBrowserService } from '../mocks/browser.mock'
 import { makeMockDaemonApiLayer } from '../mocks/daemon-api.mock'
 import { makeHostLoginGithubCredentials } from '../mocks/github-credentials.mock'
 import { makeMockTaskWorkspaceContextLayer } from '../mocks/task-workspace-context.mock'
@@ -58,6 +59,7 @@ const settings = {
 	haikuResearchSubagentsEnabled: false,
 	commitTrackingEnabled: false,
 	prTrackingEnabled: false,
+	agentBrowserEnabled: false,
 }
 
 /** Opens a Claude session against a recording SDK and returns the query options it was handed. */
@@ -131,6 +133,7 @@ const openWithContext = (
 			Layer.succeed(ClaudeProcessEnvironment, process.env),
 			makeHostLoginGithubCredentials(),
 			Layer.succeed(DurableStreamFetch, { fetch }),
+			makeUnusedBrowserService(),
 		).pipe(Layer.provideMerge(BunServices.layer))
 		const sdk = Layer.succeed(ClaudeSdk, {
 			open: (input) =>

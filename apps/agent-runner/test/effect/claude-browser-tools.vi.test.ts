@@ -1,0 +1,215 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { Effect, Exit, Scope } from 'effect'
+import { afterEach, beforeEach, describe, expect, test } from 'vitest'
+
+import { createBrowserMcpServer, createClaudeBrowserTools } from '@/agents/claudecode/mcp/browser-server'
+import { BROWSER_TOOLS, normalizeBrowserUrl } from '@/browser/browser-tools'
+import { BrowserTaskUnknownError } from '@/effects/services/browser/browser.errors'
+import { makeBrowserService } from '@/effects/services/browser/browser.layer'
+import type { BrowserService } from '@/effects/services/browser/browser.service'
+
+import { makeFakeBrowserLauncher } from '../mocks/browser.mock'
+
+const TASK_ID = '0196a7b2-5c1e-7000-8000-00000000a1b2'
+const SESSION_ID = '0196a7b2-5c1e-7000-8000-0000000000aa'
+
+let home: string
+let scope: Scope.Closeable
+let browser: BrowserService['Service']
+let fake: ReturnType<typeof makeFakeBrowserLauncher>
+
+beforeEach(async () => {
+	home = await mkdtemp(join(tmpdir(), 'claude-browser-tools-'))
+	fake = makeFakeBrowserLauncher()
+	scope = Scope.makeUnsafe()
+	browser = await Effect.runPromise(
+		makeBrowserService({
+			launcher: fake.launcher,
+			home,
+			taskSandbox: (taskId) =>
+				taskId === TASK_ID
+					? Effect.succeed('none' as const)
+					: Effect.fail(new BrowserTaskUnknownError({ taskId })),
+		}).pipe(Scope.provide(scope)),
+	)
+})
+
+afterEach(async () => {
+	await Effect.runPromise(Scope.close(scope, Exit.void))
+	await rm(home, { recursive: true, force: true })
+})
+
+function tools() {
+	const byName = new Map(
+		createClaudeBrowserTools(browser, { taskId: TASK_ID, sessionId: SESSION_ID, agent: 'claude' }).map((tool) => [
+			tool.name,
+			tool,
+		]),
+	)
+	const call = async (name: string, args: Record<string, unknown> = {}) => {
+		const tool = byName.get(name)
+		if (!tool) throw new Error(`no tool ${name}`)
+		return tool.handler(args as never, {})
+	}
+	return { byName, call }
+}
+
+describe('Claude browser tools', () => {
+	test('registers start, stop, status, navigate and snapshot', () => {
+		expect([...tools().byName.keys()]).toEqual(['start', 'stop', 'status', 'navigate', 'snapshot'])
+		expect(BROWSER_TOOLS.map((tool) => tool.name)).toEqual(['start', 'stop', 'status', 'navigate', 'snapshot'])
+		expect(tools().byName.get('navigate')?.inputSchema).toHaveProperty('url')
+	})
+
+	test('no browser server for a session without a task', () => {
+		expect(createBrowserMcpServer(browser, { taskId: null, sessionId: SESSION_ID })).toBeNull()
+		expect(createBrowserMcpServer(browser, { taskId: TASK_ID, sessionId: SESSION_ID })).toMatchObject({
+			type: 'sdk',
+			name: 'browser',
+		})
+	})
+
+	test('navigate and snapshot tell the agent to start the browser first', async () => {
+		const { call } = tools()
+		const notRunning = {
+			content: [{ type: 'text', text: 'The task browser is not running. Call browser_start.' }],
+			isError: true,
+		}
+		expect(await call('navigate', { url: 'http://localhost:5173' })).toEqual(notRunning)
+		expect(await call('snapshot')).toEqual(notRunning)
+		expect(await call('status')).toEqual({
+			content: [{ type: 'text', text: 'The task browser is stopped. Call browser_start to start it.' }],
+		})
+	})
+
+	test('start, navigate, snapshot and stop return text content', async () => {
+		const { call } = tools()
+		expect(await call('start')).toEqual({
+			content: [{ type: 'text', text: 'The task browser is running.\nURL: about:blank\nTitle: (untitled)' }],
+		})
+
+		const page = fake.launches[0]?.page
+		if (!page) throw new Error('no launch')
+		page.onGoto = async (url) => {
+			page.currentUrl = `${url}signup`
+			page.currentTitle = 'Sign up'
+			return { url: page.currentUrl, status: 200 }
+		}
+		expect(await call('navigate', { url: 'localhost:5173' })).toEqual({
+			content: [{ type: 'text', text: 'Opened http://localhost:5173/signup\nStatus: 200\nTitle: Sign up' }],
+		})
+		expect(page.visited).toEqual(['http://localhost:5173/'])
+
+		page.snapshotText = '- heading "Sign up" [level=1] [ref=e2]\n- button "Create account" [ref=e5]'
+		const snapshot = await call('snapshot')
+		expect(snapshot.isError).toBeUndefined()
+		expect(snapshot.content).toEqual([
+			{
+				type: 'text',
+				text: [
+					'Page: Sign up',
+					'URL: http://localhost:5173/signup',
+					'Elements are marked [ref=eN]; a ref stays valid until the next snapshot.',
+					'```yaml',
+					'- heading "Sign up" [level=1] [ref=e2]',
+					'- button "Create account" [ref=e5]',
+					'```',
+				].join('\n'),
+			},
+		])
+
+		expect(await call('stop')).toEqual({ content: [{ type: 'text', text: 'The task browser is stopped.' }] })
+		expect(fake.launches[0]?.closed).toBe(true)
+	})
+
+	test('navigation failures are tool errors with a hint', async () => {
+		const { call } = tools()
+		await call('start')
+		const page = fake.launches[0]?.page
+		if (!page) throw new Error('no launch')
+		page.onGoto = () =>
+			Promise.reject(
+				new Error(
+					'page.goto: net::ERR_CONNECTION_REFUSED at http://localhost:5173/\nCall log:\n  - navigating to "http://localhost:5173/"',
+				),
+			)
+		expect(await call('navigate', { url: 'http://localhost:5173' })).toEqual({
+			content: [
+				{
+					type: 'text',
+					text: 'Opening http://localhost:5173/ failed: page.goto: net::ERR_CONNECTION_REFUSED at http://localhost:5173/\nNothing is listening at that address. Is the dev server running?',
+				},
+			],
+			isError: true,
+		})
+	})
+
+	test('navigate refuses non-http URLs without touching the page', async () => {
+		const { call } = tools()
+		await call('start')
+		const result = await call('navigate', { url: 'file:///etc/passwd' })
+		expect(result).toEqual({
+			content: [
+				{ type: 'text', text: 'Only http and https URLs can be opened in the task browser, not file: URLs.' },
+			],
+			isError: true,
+		})
+		expect(fake.launches[0]?.page.visited).toEqual([])
+	})
+
+	test('start reports sandboxes the browser cannot reach', async () => {
+		const docker = await Effect.runPromise(
+			makeBrowserService({
+				launcher: fake.launcher,
+				home,
+				taskSandbox: () => Effect.succeed('docker' as const),
+			}).pipe(Scope.provide(scope)),
+		)
+		const start = createClaudeBrowserTools(docker, { taskId: TASK_ID, sessionId: SESSION_ID, agent: 'claude' })[0]
+		expect(await start?.handler({}, {})).toEqual({
+			content: [
+				{
+					type: 'text',
+					text: 'The task browser does not support the docker sandbox yet. It works for tasks that run without a sandbox.',
+				},
+			],
+			isError: true,
+		})
+	})
+
+	test('invalid arguments are a tool error, not a thrown exception', async () => {
+		const navigate = BROWSER_TOOLS.find((tool) => tool.name === 'navigate')
+		if (!navigate) throw new Error('no navigate tool')
+		const result = await Effect.runPromise(
+			navigate.execute(browser, { taskId: TASK_ID, sessionId: SESSION_ID, agent: 'codex' }, { url: 42 }),
+		)
+		expect(result.isError).toBe(true)
+		expect(result.text).toContain('Invalid arguments for browser_navigate')
+	})
+})
+
+describe('normalizeBrowserUrl', () => {
+	test.each([
+		['localhost:5173', 'http://localhost:5173/'],
+		['localhost:5173/signup?x=1', 'http://localhost:5173/signup?x=1'],
+		['127.0.0.1:3000', 'http://127.0.0.1:3000/'],
+		['https://example.test/a', 'https://example.test/a'],
+		['  http://localhost:8080  ', 'http://localhost:8080/'],
+		['about:blank', 'about:blank'],
+	])('%s opens %s', (input, url) => {
+		expect(normalizeBrowserUrl(input)).toEqual({ url })
+	})
+
+	test.each([
+		'file:///etc/passwd',
+		'javascript:alert(1)',
+		'chrome://settings',
+		'data:text/html,hi',
+		'view-source:http://x',
+	])('%s is refused', (input) => {
+		expect(normalizeBrowserUrl(input)).toHaveProperty('error')
+	})
+})

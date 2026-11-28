@@ -14,9 +14,11 @@ import { createGithubRejectionHook } from '@/agents/claudecode/hooks/github-reje
 import { createSkillTaskUrlHook } from '@/agents/claudecode/hooks/skill-task-url-hook'
 import { createClaudeTaskDiffCaptureHook } from '@/agents/claudecode/hooks/task-diff-capture-hook'
 import { createWorkflowRoutingHook } from '@/agents/claudecode/hooks/workflow-routing-hook'
+import { createBrowserMcpServer } from '@/agents/claudecode/mcp/browser-server'
 import { createMcpServer } from '@/agents/claudecode/mcp/devflow-server'
 import { renderContextShardsPromptBlock } from '@/agents/shared/context-shards'
 import type { InterruptStateService } from '@/agents/shared/interrupt-state.service'
+import { isBrowserSandboxSupported } from '@/browser/network-bridge'
 import { githubCredentialScope, isVmSandbox, sessionSandbox, waitForTaskSandbox } from '@/devflow/agent-sandbox'
 import { sandboxMountPaths } from '@/devflow/docker-sandbox'
 import { getArtifactSymlinkPath } from '@/lib/artifact-paths'
@@ -33,6 +35,7 @@ import {
 } from '@/lib/workspace/render-workspace-information'
 import logger from '@/logger'
 
+import { BrowserService } from '../browser/browser.service'
 import { DaemonApi } from '../daemon-api/daemon-api.service'
 import { DaemonCollections } from '../daemon-collections/daemon-collections.service'
 import { DaemonTaskSync } from '../daemon-task-sync'
@@ -53,7 +56,7 @@ import {
 } from './claude-session-preparation-adapters'
 import type { ExecuteClaudeSessionInput } from './claude-sessions.service'
 import { MULTIPLAYER_MESSAGE_CONTRACT, sessionHasActiveMultiplayerPrompting } from './multiplayer-message-contract'
-import { buildClaudeQueryOptions, type ClaudeSandbox } from './query-options'
+import { buildClaudeQueryOptions, type BuildClaudeQueryOptionsInput, type ClaudeSandbox } from './query-options'
 import type { OpenClaudeSdkSessionInput } from './sdk/claude-sdk-session.service'
 import { requestToolApproval } from './workflows/approvals'
 
@@ -425,6 +428,17 @@ export function prepareClaudeRun(input: ExecuteClaudeSessionInput, configuration
 			taskId: session.task_id,
 			enableLibraryResearcher: effectiveSettings.experimentalSubagentsEnabled,
 		})
+		// The task browser, behind the user's agentBrowserEnabled experiment. Sandboxes the browser
+		// cannot reach yet get no tools rather than tools that always fail.
+		const browser = yield* BrowserService
+		const runInDaemon = Effect.runPromiseWith(yield* Effect.context<never>())
+		const browserServer =
+			effectiveSettings.agentBrowserEnabled && isBrowserSandboxSupported(sandbox)
+				? createBrowserMcpServer(browser, { taskId: session.task_id, sessionId }, runInDaemon)
+				: null
+		const mcpServers: NonNullable<BuildClaudeQueryOptionsInput['mcpServers']> = {}
+		if (appServer) mcpServers.devflow = appServer
+		if (browserServer) mcpServers.browser = browserServer
 		const postToolUseHooks: NonNullable<
 			NonNullable<ReturnType<typeof buildClaudeQueryOptions>['hooks']>['PostToolUse']
 		> = [
@@ -475,7 +489,7 @@ export function prepareClaudeRun(input: ExecuteClaudeSessionInput, configuration
 			systemPromptAdditions,
 			resumeSessionId: input.resumeSessionId,
 			forkMeta: input.forkMeta,
-			mcpServers: appServer ? { devflow: appServer } : undefined,
+			mcpServers: Object.keys(mcpServers).length > 0 ? mcpServers : undefined,
 			commitAttributionEnv: commitEnv,
 			githubEnv,
 			inheritedEnv: configuration.inheritedEnvironment,

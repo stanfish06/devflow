@@ -74,6 +74,11 @@ describe('settingsStore migration', () => {
 		expect(migrateSettingsState({ projectsV2Enabled: true }, 34).projectsV2Enabled).toBe(true)
 	})
 
+	test('defaults the Agent browser experiment off at v41 and preserves an existing opt-in', () => {
+		expect(migrateSettingsState({}, 40).agentBrowserEnabled).toBe(false)
+		expect(migrateSettingsState({ agentBrowserEnabled: true }, 40).agentBrowserEnabled).toBe(true)
+	})
+
 	test('hydrates v9 fast mode and effort defaults into v10 state', () => {
 		const state = migrateSettingsState(
 			{
@@ -343,6 +348,7 @@ describe('settingsStore migration', () => {
 		)
 
 		expect(state).toEqual({
+			agentBrowserEnabled: false,
 			agentCommandDiscoveryEnabled: true,
 			archiveKeybinding: 'mod+e',
 			daemonDrivenWorkspaceSetupEnabled: true,
@@ -381,6 +387,7 @@ describe('settingsStore migration', () => {
 		)
 
 		expect(state).toEqual({
+			agentBrowserEnabled: false,
 			agentCommandDiscoveryEnabled: true,
 			archiveKeybinding: 'mod+e',
 			daemonDrivenWorkspaceSetupEnabled: true,

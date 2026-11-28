@@ -19,6 +19,7 @@ import { TaskDiffServiceRegistry } from '@/effects/services/task-diff/task-diff-
 import { HostUsageLimitsLive } from '@/lib/usage-limits/host-usage-limits'
 
 import { makeBasicEffectSession, makeSessionContext } from '../fixtures/effect-claude-runtime'
+import { makeUnusedBrowserService } from '../mocks/browser.mock'
 import { makeHostLoginGithubCredentials } from '../mocks/github-credentials.mock'
 import { makeMockTaskWorkspaceContextLayer } from '../mocks/task-workspace-context.mock'
 
@@ -69,6 +70,7 @@ function makeClaudeSessionsTestLayer(
 					haikuResearchSubagentsEnabled: false,
 					commitTrackingEnabled: false,
 					prTrackingEnabled: false,
+					agentBrowserEnabled: false,
 				}),
 			listEnabledContextShards: () => Effect.succeed({ data: [] }),
 			updateSession: (input) =>
@@ -118,6 +120,7 @@ function makeClaudeSessionsTestLayer(
 		}),
 		Layer.succeed(ClaudeProcessEnvironment, process.env),
 		Layer.succeed(DurableStreamFetch, { fetch }),
+		makeUnusedBrowserService(),
 	).pipe(Layer.provideMerge(BunServices.layer))
 	const sdk = Layer.succeed(ClaudeSdk, {
 		open: (input) =>

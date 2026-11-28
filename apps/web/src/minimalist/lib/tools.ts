@@ -171,12 +171,73 @@ export function summarizeStep(step: ToolStep): StepSummary {
 		case 'exitplanmode':
 			return { icon: 'list', verb: 'Proposed a plan', target: null, meta: null }
 		default:
+			if (step.name.startsWith(BROWSER_TOOL_PREFIX)) {
+				const summary = summarizeBrowserStep(step.name.slice(BROWSER_TOOL_PREFIX.length), step)
+				if (summary) return summary
+			}
 			if (step.name.startsWith('mcp__')) {
 				const [, server, tool] = step.name.split('__')
 				return { icon: 'plug', verb: 'Called', target: `${server}.${tool}`, meta: null }
 			}
 			return { icon: 'tool', verb: 'Used', target: step.name, meta: null }
 	}
+}
+
+// The task browser's tools. Claude calls them as mcp__browser__<tool>, and Codex's calls are
+// recorded under the same names.
+const BROWSER_TOOL_PREFIX = 'mcp__browser__'
+
+function summarizeBrowserStep(tool: string, step: ToolStep): StepSummary | null {
+	const done = step.endedAt !== null
+	const verb = (past: string, present: string) => (done ? past : present)
+	switch (tool) {
+		case 'start':
+			return {
+				icon: 'globe',
+				verb: verb('Started the browser', 'Starting the browser'),
+				target: null,
+				meta: null,
+			}
+		case 'stop':
+			return {
+				icon: 'globe',
+				verb: verb('Stopped the browser', 'Stopping the browser'),
+				target: null,
+				meta: null,
+			}
+		case 'status':
+			return {
+				icon: 'globe',
+				verb: verb('Checked the browser', 'Checking the browser'),
+				target: null,
+				meta: null,
+			}
+		case 'navigate':
+			return {
+				icon: 'globe',
+				verb: verb('Opened', 'Opening'),
+				target: displayUrl(str(step.input.url)),
+				meta: null,
+			}
+		case 'snapshot': {
+			// The snapshot names the page it read: "URL: http://localhost:5173/signup".
+			const page = displayUrl(step.isError ? null : (step.result?.match(/^URL: (.+)$/m)?.[1] ?? null))
+			return page
+				? { icon: 'globe', verb: verb('Read', 'Reading'), target: page, meta: null }
+				: { icon: 'globe', verb: verb('Read the page', 'Reading the page'), target: null, meta: null }
+		}
+		default:
+			return null
+	}
+}
+
+/** A URL as people say it: `localhost:5173/signup`, without the scheme or a bare trailing slash. */
+function displayUrl(url: string | null): string | null {
+	if (!url) return null
+	return url
+		.trim()
+		.replace(/^https?:\/\//i, '')
+		.replace(/^([^/?#]+)\/$/, '$1')
 }
 
 /** A call that needs approval: waiting on you, denied (so it never ran), done, or running. */
