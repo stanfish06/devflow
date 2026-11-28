@@ -77,7 +77,7 @@ function sandboxSpawner(input: BuildClaudeQueryOptionsInput): Options['spawnClau
 	}
 	switch (input.sandbox.kind) {
 		case 'docker':
-			return createDockerSandboxSpawner(launch)
+			return createDockerSandboxSpawner({ ...launch, taskId: input.session.task_id })
 		case 'vm':
 			return createVmSandboxSpawner(input.sandbox.lease, launch)
 		case 'none':

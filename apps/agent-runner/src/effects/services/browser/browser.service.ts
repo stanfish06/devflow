@@ -5,7 +5,7 @@ import type { BrowserPage } from '@/browser/browser-launcher'
 import type {
 	BrowserLaunchError,
 	BrowserNotRunningError,
-	BrowserSandboxUnsupportedError,
+	BrowserSandboxUnavailableError,
 	BrowserTaskUnknownError,
 } from './browser.errors'
 
@@ -17,7 +17,7 @@ export interface BrowserStatus {
 	readonly title?: string
 }
 
-export type BrowserStartError = BrowserSandboxUnsupportedError | BrowserTaskUnknownError | BrowserLaunchError
+export type BrowserStartError = BrowserSandboxUnavailableError | BrowserTaskUnknownError | BrowserLaunchError
 
 /**
  * One Chromium per task, owned by the daemon. A browser is off until the agent or the user starts

@@ -1,5 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer, type Server } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -29,6 +31,7 @@ import {
 	type VmConfig,
 	VmBusyError,
 	VmManager,
+	VmNotRunningError,
 	watchTaskVms,
 } from '@/devflow/vm-sandbox'
 
@@ -498,5 +501,92 @@ describe('VmManager', () => {
 		expect(task).toContain(worktree)
 		expect(task).not.toContain(`"${join(devflowHome, 'workspaces')}"`)
 		expect(shared).toContain(`"${join(devflowHome, 'workspaces')}"`)
+	})
+})
+
+/**
+ * Stands in for `ssh -D`: a child that listens on the requested loopback port until killed, or
+ * one that exits with an error.
+ */
+function fakeSsh(behavior: 'listen' | 'fail' = 'listen') {
+	const spawned: Array<{ args: string[]; child: EventEmitter & { kill: () => boolean } }> = []
+	const servers: Server[] = []
+	const spawnProcess = vi.fn((command: string, args: string[]) => {
+		const child = Object.assign(new EventEmitter(), {
+			exitCode: null as number | null,
+			signalCode: null as string | null,
+			stderr: new EventEmitter(),
+			kill: vi.fn(() => {
+				child.signalCode = 'SIGTERM'
+				server?.close()
+				child.emit('exit', null, 'SIGTERM')
+				return true
+			}),
+		})
+		let server: Server | undefined
+		spawned.push({ args, child })
+		const forward = args[args.indexOf('-D') + 1]
+		if (command === 'ssh' && forward) {
+			if (behavior === 'fail') {
+				setTimeout(() => {
+					child.stderr.emit('data', Buffer.from('ssh: connect to host 127.0.0.1 port 60022: Connection refused\n'))
+					child.exitCode = 255
+					child.emit('exit', 255, null)
+				}, 10)
+			} else {
+				server = createServer((socket) => socket.end())
+				servers.push(server)
+				server.listen(Number(forward.split(':')[1]), '127.0.0.1')
+			}
+		}
+		return child
+	})
+	return { spawnProcess, spawned, closeAll: () => servers.forEach((server) => server.close()) }
+}
+
+describe('VmManager.socksForward', () => {
+	it('opens one ssh -D SOCKS proxy per running VM with the Lima ssh config, and reuses it', async () => {
+		const { manager, lima, worktree } = setup()
+		const ssh = fakeSsh()
+		const vm = new VmManager(manager['config'], lima.run, ssh.spawnProcess as never)
+		await expect(vm.socksForward(SHARED_VM)).rejects.toBeInstanceOf(VmNotRunningError)
+
+		const lease = await vm.acquire({ scope: 'shared', taskId: null, paths: [worktree] })
+		const [first, second] = await Promise.all([vm.socksForward(SHARED_VM), vm.socksForward(SHARED_VM)])
+		expect(second).toBe(first)
+		expect(ssh.spawned).toHaveLength(1)
+		expect(ssh.spawned[0]?.args).toEqual([
+			'-F',
+			join(manager['config'].limaHome, SHARED_VM, 'ssh.config'),
+			'-N',
+			'-o',
+			'ExitOnForwardFailure=yes',
+			'-o',
+			'ControlMaster=no',
+			'-o',
+			'ControlPath=none',
+			'-D',
+			`127.0.0.1:${first}`,
+			`lima-${SHARED_VM}`,
+		])
+		lease.release()
+
+		// Stopping the VM's forwarding (shutdown, stop, delete) ends the proxy; the next call opens another.
+		vm.shutdown()
+		expect(ssh.spawned[0]?.child.kill).toHaveBeenCalled()
+		await vm.socksForward(SHARED_VM)
+		expect(ssh.spawned).toHaveLength(2)
+		vm.shutdown()
+		ssh.closeAll()
+	})
+
+	it("reports ssh's error when the proxy does not come up", async () => {
+		const { manager, lima, worktree } = setup()
+		const ssh = fakeSsh('fail')
+		const vm = new VmManager(manager['config'], lima.run, ssh.spawnProcess as never)
+		const lease = await vm.acquire({ scope: 'task', taskId: TASK_ID, paths: [worktree] })
+		await expect(vm.socksForward(taskVmName(TASK_ID))).rejects.toThrow(/ssh exited \(255\): ssh: connect to host/)
+		lease.release()
+		vm.shutdown()
 	})
 })

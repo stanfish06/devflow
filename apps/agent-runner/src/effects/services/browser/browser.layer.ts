@@ -12,7 +12,7 @@ import {
 	makePlaywrightLauncher,
 } from '@/browser/browser-launcher'
 import { browsersDir, profileDir } from '@/browser/browser-paths'
-import { forTask } from '@/browser/network-bridge'
+import { type BrowserBridge, defaultNetworkBridge, type NetworkBridge } from '@/browser/network-bridge'
 import { type SessionSandbox, sessionSandbox } from '@/devflow/agent-sandbox'
 import logger from '@/logger'
 
@@ -29,10 +29,28 @@ export interface BrowserServiceOptions {
 	readonly home: string
 	/** The sandbox the task's agents run in, which decides how the browser reaches their `localhost`. */
 	readonly taskSandbox: (taskId: string) => Effect.Effect<SessionSandbox, BrowserTaskUnknownError>
+	/** Opens the way into that sandbox (network-bridge.ts). */
+	readonly bridge: NetworkBridge
 	readonly viewport?: BrowserViewport
 }
 
-type Entry = { readonly state: 'starting' } | { readonly state: 'running'; readonly browser: LaunchedBrowser }
+type Entry =
+	| { readonly state: 'starting' }
+	| { readonly state: 'running'; readonly browser: LaunchedBrowser; readonly bridge: BrowserBridge | null }
+
+/** Releases a bridge; it never fails the caller, whose browser is already gone. */
+const closeBridge = (taskId: string, bridge: BrowserBridge | null) =>
+	bridge === null
+		? Effect.void
+		: Effect.tryPromise(() => bridge.close()).pipe(
+				Effect.timeoutOption(CLOSE_TIMEOUT),
+				Effect.catchCause((cause) =>
+					Effect.logWarning('Could not close the task browser network bridge').pipe(
+						Effect.annotateLogs({ taskId, cause }),
+					),
+				),
+				Effect.asVoid,
+			)
 
 /**
  * The per-task browser registry. Start and stop for one task run one at a time; `status` and `page`
@@ -64,23 +82,26 @@ export const makeBrowserService = (options: BrowserServiceOptions) =>
 
 		const launch = (taskId: string, sandbox: SessionSandbox) =>
 			Effect.gen(function* () {
-				const proxy = yield* forTask({ id: taskId, sandbox })
-				yield* Effect.tryPromise({
-					try: () => options.launcher.install(),
-					catch: (cause) => new BrowserLaunchError({ taskId, stage: 'install', cause }),
-				})
-				const profile = profileDir(options.home, taskId)
-				return yield* Effect.tryPromise({
-					try: async () => {
-						await mkdir(profile, { recursive: true })
-						return options.launcher.launchPersistentContext(profile, {
-							proxy,
-							viewport,
-							ignoreHTTPSErrors: true,
-						})
-					},
-					catch: (cause) => new BrowserLaunchError({ taskId, stage: 'launch', cause }),
-				})
+				const bridge = yield* options.bridge.forTask({ id: taskId, sandbox })
+				const browser = yield* Effect.gen(function* () {
+					yield* Effect.tryPromise({
+						try: () => options.launcher.install(),
+						catch: (cause) => new BrowserLaunchError({ taskId, stage: 'install', cause }),
+					})
+					const profile = profileDir(options.home, taskId)
+					return yield* Effect.tryPromise({
+						try: async () => {
+							await mkdir(profile, { recursive: true })
+							return options.launcher.launchPersistentContext(profile, {
+								proxy: bridge?.proxy ?? null,
+								viewport,
+								ignoreHTTPSErrors: true,
+							})
+						},
+						catch: (cause) => new BrowserLaunchError({ taskId, stage: 'launch', cause }),
+					})
+				}).pipe(Effect.onError(() => closeBridge(taskId, bridge)))
+				return { browser, bridge }
 			})
 
 		const start = (taskId: string) =>
@@ -92,7 +113,7 @@ export const makeBrowserService = (options: BrowserServiceOptions) =>
 					const sandbox = yield* options.taskSandbox(taskId)
 					entries.set(taskId, { state: 'starting' })
 					// Any failure, defects included, leaves the browser stopped rather than stuck starting.
-					const browser = yield* launch(taskId, sandbox).pipe(
+					const { browser, bridge } = yield* launch(taskId, sandbox).pipe(
 						Effect.onError(() => Effect.sync(() => entries.delete(taskId))),
 					)
 					browser.onClose(() => {
@@ -100,8 +121,13 @@ export const makeBrowserService = (options: BrowserServiceOptions) =>
 						if (entry?.state !== 'running' || entry.browser !== browser) return
 						entries.delete(taskId)
 						logger.warn({ taskId }, 'The task browser closed unexpectedly')
+						bridge
+							?.close()
+							.catch((error: unknown) =>
+								logger.warn({ taskId, error }, 'Could not close the task browser network bridge'),
+							)
 					})
-					entries.set(taskId, { state: 'running', browser })
+					entries.set(taskId, { state: 'running', browser, bridge })
 					yield* Effect.logInfo('Task browser started').pipe(Effect.annotateLogs({ taskId, sandbox }))
 					return yield* runningStatus(browser)
 				}),
@@ -118,6 +144,7 @@ export const makeBrowserService = (options: BrowserServiceOptions) =>
 					yield* Effect.promise(() => entry.browser.close().catch(() => undefined)).pipe(
 						Effect.timeoutOption(CLOSE_TIMEOUT),
 					)
+					yield* closeBridge(taskId, entry.bridge)
 					yield* Effect.logInfo('Task browser stopped').pipe(Effect.annotateLogs({ taskId }))
 				}),
 			).pipe(Effect.uninterruptible)
@@ -162,6 +189,11 @@ export const BrowserServiceLive = Layer.effect(
 						: Effect.succeed(sessionSandbox(task))
 				}),
 			)
-		return yield* makeBrowserService({ launcher: makePlaywrightLauncher(browsersDir(home)), home, taskSandbox })
+		return yield* makeBrowserService({
+			launcher: makePlaywrightLauncher(browsersDir(home)),
+			home,
+			taskSandbox,
+			bridge: defaultNetworkBridge,
+		})
 	}),
 )

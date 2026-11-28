@@ -7,7 +7,7 @@
 import { execFile } from 'node:child_process'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
-import type { AddressInfo } from 'node:net'
+import { type AddressInfo, connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -18,6 +18,8 @@ import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 import { makePlaywrightLauncher } from '../../src/browser/browser-launcher'
 import { browsersDir, devflowHome } from '../../src/browser/browser-paths'
 import { BROWSER_TOOLS, type BrowserToolContext, type BrowserToolName } from '../../src/browser/browser-tools'
+import { makeNetworkBridge, type NetworkBridge } from '../../src/browser/network-bridge'
+import { DockerDialError } from '../../src/devflow/docker-sandbox'
 import { makeBrowserService } from '../../src/effects/services/browser/browser.layer'
 import type { BrowserService } from '../../src/effects/services/browser/browser.service'
 
@@ -25,6 +27,32 @@ const ENABLED = process.env.DEVFLOW_RUN_BROWSER_TESTS === '1'
 const BROWSERS_PATH = browsersDir(devflowHome())
 const TASK_ID = '0196a7b2-5c1e-7000-8000-0000000b0b0b'
 const CONTEXT: BrowserToolContext = { taskId: TASK_ID, sessionId: 'integration-session', agent: 'claude' }
+const DOCKER_TASK_ID = '0196a7b2-5c1e-7000-8000-0000000d0c0e'
+const DOCKER_CONTEXT: BrowserToolContext = { ...CONTEXT, taskId: DOCKER_TASK_ID }
+/** The "container's" dev server port. The proxy carries it, so what listens there on the host does not matter. */
+const SANDBOX_PORT = 5174
+
+/**
+ * The real bridge for a fake Docker sandbox: each connection is dialed by a stand-in for
+ * `docker exec`, which serves SANDBOX_PORT from `realPort` and refuses every other port.
+ */
+function fakeDockerBridge(realPort: () => number, dialed: string[]): NetworkBridge {
+	return makeNetworkBridge({
+		socksForward: () => Promise.reject(new Error('no VMs here')),
+		liveAgentContainer: async () => 'container-1',
+		execDial: (_container, host, port) =>
+			new Promise((resolveDial, reject) => {
+				dialed.push(`${host}:${port}`)
+				if (port !== SANDBOX_PORT) {
+					reject(new DockerDialError('refused in the container', 'ECONNREFUSED'))
+					return
+				}
+				const socket = connect(realPort(), '127.0.0.1')
+				socket.once('connect', () => resolveDial(socket))
+				socket.once('error', reject)
+			}),
+	})
+}
 
 const SIGNUP_PAGE = `<!doctype html>
 <html><head><title>Sign up</title></head>
@@ -58,10 +86,12 @@ describe.skipIf(!ENABLED)('task browser with real Chromium', () => {
 	let scope: Scope.Closeable
 	let browser: BrowserService['Service']
 
-	const call = async (name: BrowserToolName, args: Record<string, unknown> = {}) => {
+	const dialed: string[] = []
+
+	const call = async (name: BrowserToolName, args: Record<string, unknown> = {}, context = CONTEXT) => {
 		const tool = BROWSER_TOOLS.find((candidate) => candidate.name === name)
 		if (!tool) throw new Error(`no tool ${name}`)
-		return Effect.runPromise(tool.execute(browser, CONTEXT, args))
+		return Effect.runPromise(tool.execute(browser, context, args))
 	}
 
 	beforeAll(async () => {
@@ -73,7 +103,8 @@ describe.skipIf(!ENABLED)('task browser with real Chromium', () => {
 			makeBrowserService({
 				launcher: makePlaywrightLauncher(BROWSERS_PATH),
 				home,
-				taskSandbox: () => Effect.succeed('none' as const),
+				taskSandbox: (taskId) => Effect.succeed(taskId === DOCKER_TASK_ID ? 'docker' : 'none'),
+				bridge: fakeDockerBridge(() => (server.address() as AddressInfo).port, dialed),
 			}).pipe(Scope.provide(scope)),
 		)
 	}, 600_000)
@@ -137,6 +168,25 @@ describe.skipIf(!ENABLED)('task browser with real Chromium', () => {
 		expect(result.text).toContain('ERR_CONNECTION_REFUSED')
 		expect(result.text).toContain('Is the dev server running?')
 		await call('stop')
+	}, 120_000)
+
+	test("a sandboxed task's localhost goes through the SOCKS bridge into the sandbox", async () => {
+		dialed.length = 0
+		await call('start', {}, DOCKER_CONTEXT)
+		const opened = await call('navigate', { url: `http://localhost:${SANDBOX_PORT}/signup` }, DOCKER_CONTEXT)
+		expect(opened).toEqual({
+			isError: false,
+			text: `Opened http://localhost:${SANDBOX_PORT}/signup\nStatus: 200\nTitle: Sign up`,
+		})
+		// Chromium sent localhost to the proxy instead of connecting itself, and the host name
+		// reached the sandbox unresolved.
+		expect(dialed).toContain(`localhost:${SANDBOX_PORT}`)
+
+		const refused = await call('navigate', { url: 'http://localhost:5173/' }, DOCKER_CONTEXT)
+		expect(refused.isError).toBe(true)
+		expect(dialed).toContain('localhost:5173')
+		expect(refused.text).toContain('Is the dev server running?')
+		await call('stop', {}, DOCKER_CONTEXT)
 	}, 120_000)
 
 	test('the Playwright launcher works under Bun, the daemon runtime', async () => {

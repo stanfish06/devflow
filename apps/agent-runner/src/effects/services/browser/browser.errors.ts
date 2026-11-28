@@ -12,12 +12,14 @@ export class BrowserNotRunningError extends Data.TaggedError('BrowserNotRunningE
 	}
 }
 
-export class BrowserSandboxUnsupportedError extends Data.TaggedError('BrowserSandboxUnsupportedError')<{
+/** The browser cannot reach into the task's sandbox right now; `reason` says why and what to do. */
+export class BrowserSandboxUnavailableError extends Data.TaggedError('BrowserSandboxUnavailableError')<{
 	readonly taskId: string
 	readonly sandbox: SessionSandbox
+	readonly reason: string
 }> {
 	override get message() {
-		return `The task browser does not support the ${this.sandbox} sandbox yet. It works for tasks that run without a sandbox.`
+		return this.reason
 	}
 }
 

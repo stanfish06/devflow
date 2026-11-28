@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'vitest'
 
 import { createBrowserMcpServer, createClaudeBrowserTools } from '@/agents/claudecode/mcp/browser-server'
 import { BROWSER_TOOLS, normalizeBrowserUrl } from '@/browser/browser-tools'
+import { makeNetworkBridge } from '@/browser/network-bridge'
 import { BrowserTaskUnknownError } from '@/effects/services/browser/browser.errors'
 import { makeBrowserService } from '@/effects/services/browser/browser.layer'
 import type { BrowserService } from '@/effects/services/browser/browser.service'
@@ -15,6 +16,13 @@ import { makeFakeBrowserLauncher } from '../mocks/browser.mock'
 
 const TASK_ID = '0196a7b2-5c1e-7000-8000-00000000a1b2'
 const SESSION_ID = '0196a7b2-5c1e-7000-8000-0000000000aa'
+
+/** The real bridge, on a host where no agent container or VM runs. */
+const idleSandboxes = makeNetworkBridge({
+	socksForward: (vm) => Promise.reject(new Error(`no VM ${vm}`)),
+	liveAgentContainer: async () => null,
+	execDial: () => Promise.reject(new Error('no container')),
+})
 
 let home: string
 let scope: Scope.Closeable
@@ -33,6 +41,7 @@ beforeEach(async () => {
 				taskId === TASK_ID
 					? Effect.succeed('none' as const)
 					: Effect.fail(new BrowserTaskUnknownError({ taskId })),
+			bridge: idleSandboxes,
 		}).pipe(Scope.provide(scope)),
 	)
 })
@@ -160,12 +169,13 @@ describe('Claude browser tools', () => {
 		expect(fake.launches[0]?.page.visited).toEqual([])
 	})
 
-	test('start reports sandboxes the browser cannot reach', async () => {
+	test('start tells the agent to start itself first when its Docker sandbox has no container', async () => {
 		const docker = await Effect.runPromise(
 			makeBrowserService({
 				launcher: fake.launcher,
 				home,
 				taskSandbox: () => Effect.succeed('docker' as const),
+				bridge: idleSandboxes,
 			}).pipe(Scope.provide(scope)),
 		)
 		const start = createClaudeBrowserTools(docker, { taskId: TASK_ID, sessionId: SESSION_ID, agent: 'claude' })[0]
@@ -173,11 +183,12 @@ describe('Claude browser tools', () => {
 			content: [
 				{
 					type: 'text',
-					text: 'The task browser does not support the docker sandbox yet. It works for tasks that run without a sandbox.',
+					text: 'Start the agent in this task first; the Docker sandbox has no running container.',
 				},
 			],
 			isError: true,
 		})
+		expect(fake.launches).toHaveLength(0)
 	})
 
 	test('invalid arguments are a tool error, not a thrown exception', async () => {

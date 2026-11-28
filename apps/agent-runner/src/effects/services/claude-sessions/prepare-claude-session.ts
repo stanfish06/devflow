@@ -18,7 +18,6 @@ import { createBrowserMcpServer } from '@/agents/claudecode/mcp/browser-server'
 import { createMcpServer } from '@/agents/claudecode/mcp/devflow-server'
 import { renderContextShardsPromptBlock } from '@/agents/shared/context-shards'
 import type { InterruptStateService } from '@/agents/shared/interrupt-state.service'
-import { isBrowserSandboxSupported } from '@/browser/network-bridge'
 import { githubCredentialScope, isVmSandbox, sessionSandbox, waitForTaskSandbox } from '@/devflow/agent-sandbox'
 import { sandboxMountPaths } from '@/devflow/docker-sandbox'
 import { getArtifactSymlinkPath } from '@/lib/artifact-paths'
@@ -428,14 +427,13 @@ export function prepareClaudeRun(input: ExecuteClaudeSessionInput, configuration
 			taskId: session.task_id,
 			enableLibraryResearcher: effectiveSettings.experimentalSubagentsEnabled,
 		})
-		// The task browser, behind the user's agentBrowserEnabled experiment. Sandboxes the browser
-		// cannot reach yet get no tools rather than tools that always fail.
+		// The task browser, behind the user's agentBrowserEnabled experiment. It reaches the agent's
+		// localhost in every sandbox (browser/network-bridge.ts).
 		const browser = yield* BrowserService
 		const runInDaemon = Effect.runPromiseWith(yield* Effect.context<never>())
-		const browserServer =
-			effectiveSettings.agentBrowserEnabled && isBrowserSandboxSupported(sandbox)
-				? createBrowserMcpServer(browser, { taskId: session.task_id, sessionId }, runInDaemon)
-				: null
+		const browserServer = effectiveSettings.agentBrowserEnabled
+			? createBrowserMcpServer(browser, { taskId: session.task_id, sessionId }, runInDaemon)
+			: null
 		const mcpServers: NonNullable<BuildClaudeQueryOptionsInput['mcpServers']> = {}
 		if (appServer) mcpServers.devflow = appServer
 		if (browserServer) mcpServers.browser = browserServer

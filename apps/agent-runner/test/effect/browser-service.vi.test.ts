@@ -6,8 +6,9 @@ import { describe, expect, it } from '@effect/vitest'
 import { Effect, Exit } from 'effect'
 
 import { DEFAULT_BROWSER_VIEWPORT } from '@/browser/browser-launcher'
+import type { BrowserBridge, NetworkBridge } from '@/browser/network-bridge'
 import type { SessionSandbox } from '@/devflow/agent-sandbox'
-import { BrowserTaskUnknownError } from '@/effects/services/browser/browser.errors'
+import { BrowserSandboxUnavailableError, BrowserTaskUnknownError } from '@/effects/services/browser/browser.errors'
 import { makeBrowserService } from '@/effects/services/browser/browser.layer'
 
 import { makeFakeBrowserLauncher } from '../mocks/browser.mock'
@@ -22,9 +23,37 @@ const withHome = <A, E>(use: (home: string) => Effect.Effect<A, E>) =>
 		(home) => Effect.promise(() => rm(home, { recursive: true, force: true })),
 	)
 
+/**
+ * A bridge that connects `none` directly and gives every other sandbox a recorded fake proxy, or
+ * the error in `unavailable`.
+ */
+function makeFakeBridge(unavailable?: string) {
+	const opened: Array<{ readonly taskId: string; readonly sandbox: SessionSandbox; closed: boolean }> = []
+	const bridge: NetworkBridge = {
+		forTask: (task) => {
+			if (task.sandbox === 'none') return Effect.succeed(null)
+			if (unavailable !== undefined) {
+				return Effect.fail(
+					new BrowserSandboxUnavailableError({ taskId: task.id, sandbox: task.sandbox, reason: unavailable }),
+				)
+			}
+			const record = { taskId: task.id, sandbox: task.sandbox, closed: false }
+			opened.push(record)
+			return Effect.succeed<BrowserBridge>({
+				proxy: { server: `socks5://127.0.0.1:${1080 + opened.length}`, bypass: '<-loopback>' },
+				close: async () => {
+					record.closed = true
+				},
+			})
+		},
+	}
+	return { bridge, opened }
+}
+
 const makeService = (
 	home: string,
 	sandboxes: Record<string, SessionSandbox> = { [TASK_ID]: 'none', [OTHER_TASK_ID]: 'none' },
+	fakeBridge = makeFakeBridge(),
 ) => {
 	const fake = makeFakeBrowserLauncher()
 	return makeBrowserService({
@@ -36,7 +65,8 @@ const makeService = (
 				? Effect.fail(new BrowserTaskUnknownError({ taskId }))
 				: Effect.succeed(sandbox)
 		},
-	}).pipe(Effect.map((service) => ({ service, fake })))
+		bridge: fakeBridge.bridge,
+	}).pipe(Effect.map((service) => ({ service, fake, bridges: fakeBridge.opened })))
 }
 
 describe('BrowserService', () => {
@@ -149,13 +179,54 @@ describe('BrowserService', () => {
 		),
 	)
 
-	it.live('refuses sandboxes the browser cannot reach yet, without launching', () =>
+	it.live("launches a sandboxed task's browser through its bridge, and closes the bridge with the browser", () =>
 		withHome((home) =>
 			Effect.gen(function* () {
-				const { service, fake } = yield* makeService(home, { [TASK_ID]: 'docker' })
+				const { service, fake, bridges } = yield* makeService(home, {
+					[TASK_ID]: 'docker',
+					[OTHER_TASK_ID]: 'vm-task',
+				})
+				yield* service.start(TASK_ID)
+				expect(fake.launches[0]?.options.proxy).toEqual({
+					server: 'socks5://127.0.0.1:1081',
+					bypass: '<-loopback>',
+				})
+				expect(bridges).toEqual([{ taskId: TASK_ID, sandbox: 'docker', closed: false }])
+				// A running browser keeps its bridge; start opens no second one.
+				yield* service.start(TASK_ID)
+				expect(bridges).toHaveLength(1)
+
+				yield* service.stop(TASK_ID)
+				expect(bridges[0]?.closed).toBe(true)
+
+				// A crash releases the bridge too.
+				yield* service.start(OTHER_TASK_ID)
+				expect(bridges[1]).toMatchObject({ taskId: OTHER_TASK_ID, sandbox: 'vm-task', closed: false })
+				fake.launches[1]?.crash()
+				expect(bridges[1]?.closed).toBe(true)
+			}).pipe(Effect.scoped),
+		),
+	)
+
+	it.live('closes the bridge when Chromium fails to launch', () =>
+		withHome((home) =>
+			Effect.gen(function* () {
+				const { service, fake, bridges } = yield* makeService(home, { [TASK_ID]: 'vm-shared' })
+				fake.failNextLaunch(new Error('Failed to launch the browser process.'))
+				expect((yield* Effect.flip(service.start(TASK_ID)))._tag).toBe('BrowserLaunchError')
+				expect(bridges).toEqual([{ taskId: TASK_ID, sandbox: 'vm-shared', closed: true }])
+			}).pipe(Effect.scoped),
+		),
+	)
+
+	it.live('a sandbox the bridge cannot reach fails the start with its reason, without launching', () =>
+		withHome((home) =>
+			Effect.gen(function* () {
+				const reason = 'Start the agent in this task first; the Docker sandbox has no running container.'
+				const { service, fake } = yield* makeService(home, { [TASK_ID]: 'docker' }, makeFakeBridge(reason))
 				const error = yield* Effect.flip(service.start(TASK_ID))
-				expect(error._tag).toBe('BrowserSandboxUnsupportedError')
-				expect(error.message).toContain('docker sandbox')
+				expect(error._tag).toBe('BrowserSandboxUnavailableError')
+				expect(error.message).toBe(reason)
 				expect(fake.installs()).toBe(0)
 				expect(fake.launches).toHaveLength(0)
 				expect(yield* service.status(TASK_ID)).toEqual({ state: 'stopped' })

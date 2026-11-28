@@ -15,7 +15,7 @@ export interface BrowserViewport {
 
 export const DEFAULT_BROWSER_VIEWPORT: BrowserViewport = { width: 1280, height: 800 }
 
-/** A proxy Chromium sends all traffic through, `localhost` included (see network-bridge.ts). */
+/** A proxy Chromium sends all traffic through, `localhost` included (see launch-args.ts). */
 export interface BrowserProxy {
 	readonly server: string
 	readonly bypass?: string

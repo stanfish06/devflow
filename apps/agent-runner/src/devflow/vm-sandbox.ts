@@ -1,7 +1,7 @@
 import { type ChildProcess, spawn, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer } from 'node:net'
+import { connect, createServer } from 'node:net'
 import { homedir } from 'node:os'
 import { join, relative } from 'node:path'
 
@@ -322,6 +322,12 @@ interface Forward {
 	readonly process: ChildProcess
 }
 
+/** An ssh `-D` SOCKS5 proxy into a VM, on the host's loopback. */
+interface SocksForward {
+	readonly port: number
+	readonly process: ChildProcess
+}
+
 interface VmEntry {
 	readonly name: string
 	readonly kind: VmScope
@@ -333,6 +339,8 @@ interface VmEntry {
 	idleTimer?: ReturnType<typeof setTimeout>
 	deleteWhenIdle: boolean
 	forwards: Map<number, Forward>
+	/** The task browser's way into the VM (socksForward); stopped with the port forwards. */
+	socks?: SocksForward
 	poller?: ReturnType<typeof setInterval>
 	/** Bumped when forwarding stops, so a poll still awaiting Lima cannot spawn forwarders afterwards. */
 	forwardGeneration: number
@@ -360,6 +368,44 @@ export interface VmLease {
 }
 
 export class VmBusyError extends Error {}
+
+/** The VM is not running, so nothing can connect into it. */
+export class VmNotRunningError extends Error {
+	constructor(readonly vm: string) {
+		super(`VM ${vm} is not running`)
+	}
+}
+
+const SOCKS_READY_TIMEOUT_MS = 15_000
+
+const isAlive = (process: ChildProcess) => process.exitCode === null && process.signalCode === null
+
+/** Resolves once something accepts TCP connections on 127.0.0.1:`port`. */
+const acceptsConnections = (port: number) =>
+	new Promise<boolean>((resolve) => {
+		const socket = connect(port, '127.0.0.1')
+		socket.once('connect', () => {
+			socket.destroy()
+			resolve(true)
+		})
+		socket.once('error', () => resolve(false))
+	})
+
+/** Waits until the ssh `-D` listener on `port` is up; fails when ssh exits first or takes too long. */
+async function waitForSocks(child: ChildProcess, port: number, stderr: () => string): Promise<void> {
+	let failure: Error | undefined
+	child.once('error', (error) => {
+		failure = error
+	})
+	const deadline = Date.now() + SOCKS_READY_TIMEOUT_MS
+	while (Date.now() < deadline) {
+		if (failure) throw failure
+		if (!isAlive(child)) throw new Error(`ssh exited (${child.exitCode ?? child.signalCode}): ${stderr().trim() || 'no output'}`)
+		if (await acceptsConnections(port)) return
+		await new Promise((resolve) => setTimeout(resolve, 100))
+	}
+	throw new Error(`ssh did not open its SOCKS port within ${SOCKS_READY_TIMEOUT_MS / 1000} s`)
+}
 
 /** `preferred` when it is free on the host's loopback and not `taken`, else any free port. */
 export const freeHostPort = (preferred: number, taken: ReadonlySet<number>) =>
@@ -523,6 +569,55 @@ export class VmManager {
 			this.startForwarding(entry)
 			this.armIdleStop(entry)
 		}
+	}
+
+	/**
+	 * A SOCKS5 proxy on the host's loopback whose connections are opened inside the running VM
+	 * `name` (ssh `-D`), so the task browser's `localhost` is the guest's. One per VM, shared by its
+	 * tasks; it stops when the VM's port forwarding does. Resolves to the proxy's port.
+	 */
+	socksForward(name: string): Promise<number> {
+		return this.locked(`socks:${name}`, async () => {
+			const entry = this.entries.get(name)
+			if (entry?.status !== 'running') throw new VmNotRunningError(name)
+			if (entry.socks && isAlive(entry.socks.process)) return entry.socks.port
+			const generation = entry.forwardGeneration
+			const port = await freeHostPort(0, this.hostPortsInUse())
+			if (entry.forwardGeneration !== generation || entry.status !== 'running') throw new VmNotRunningError(name)
+			const sshConfig = join(this.config.limaHome, name, 'ssh.config')
+			const child = this.spawnProcess(
+				'ssh',
+				[
+					'-F',
+					sshConfig,
+					'-N',
+					'-o',
+					'ExitOnForwardFailure=yes',
+					'-o',
+					'ControlMaster=no',
+					'-o',
+					'ControlPath=none',
+					'-D',
+					`127.0.0.1:${port}`,
+					`lima-${name}`,
+				],
+				{ env: limaEnvironment(), stdio: ['ignore', 'ignore', 'pipe'] },
+			)
+			let stderr = ''
+			child.stderr?.on('data', (chunk: Buffer) => {
+				if (stderr.length < 4_096) stderr += chunk.toString()
+			})
+			entry.socks = { port, process: child }
+			try {
+				await waitForSocks(child, port, () => stderr)
+			} catch (error) {
+				child.kill('SIGTERM')
+				if (entry.socks?.process === child) entry.socks = undefined
+				throw error
+			}
+			logger.info({ vm: name, port }, 'Opened a SOCKS proxy into the VM for the task browser')
+			return port
+		})
 	}
 
 	/** Task ids of the task VMs this daemon knows of. */
@@ -835,11 +930,7 @@ export class VmManager {
 					entry.forwards.delete(guestPort)
 				}
 			}
-			const taken = new Set(
-				[...this.entries.values()].flatMap((other) =>
-					[...other.forwards.values()].map((forward) => forward.hostPort),
-				),
-			)
+			const taken = this.hostPortsInUse()
 			for (const guestPort of listening) {
 				if (entry.forwards.has(guestPort)) continue
 				// One ssh process per port: keep the live set to what the task page can show.
@@ -891,12 +982,24 @@ export class VmManager {
 		entry.poller.unref?.()
 	}
 
+	/** Host ports this daemon's forwards and SOCKS proxies listen on. */
+	private hostPortsInUse(): Set<number> {
+		const ports = new Set<number>()
+		for (const entry of this.entries.values()) {
+			for (const forward of entry.forwards.values()) ports.add(forward.hostPort)
+			if (entry.socks) ports.add(entry.socks.port)
+		}
+		return ports
+	}
+
 	private stopForwarding(entry: VmEntry): void {
 		entry.forwardGeneration += 1
 		clearInterval(entry.poller)
 		entry.poller = undefined
 		for (const forward of entry.forwards.values()) forward.process.kill('SIGTERM')
 		entry.forwards.clear()
+		entry.socks?.process.kill('SIGTERM')
+		entry.socks = undefined
 	}
 
 	private async instance(name: string): Promise<Instance | undefined> {

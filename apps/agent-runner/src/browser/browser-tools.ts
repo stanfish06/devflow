@@ -119,8 +119,13 @@ export function normalizeBrowserUrl(input: string): { readonly url: string } | {
 
 function navigationHint(error: BrowserPageError): string {
 	const text = describeCause(error.cause)
-	if (text.includes('ERR_CONNECTION_REFUSED'))
+	// Through a sandbox's SOCKS bridge a refused connection reads as a failed SOCKS connection.
+	if (text.includes('ERR_CONNECTION_REFUSED') || text.includes('ERR_SOCKS_CONNECTION_FAILED'))
 		return '\nNothing is listening at that address. Is the dev server running?'
+	if (text.includes('ERR_SOCKS_CONNECTION_HOST_UNREACHABLE'))
+		return "\nThe agent's sandbox cannot reach that host. In the Docker sandbox, the agent's container may have stopped."
+	if (text.includes('ERR_PROXY_CONNECTION_FAILED'))
+		return "\nThe browser lost its connection into the agent's sandbox (did its VM stop?). Call browser_stop, then browser_start."
 	if (text.includes('ERR_NAME_NOT_RESOLVED')) return '\nThe host name does not resolve.'
 	if (text.includes('Timeout'))
 		return '\nThe page did not finish loading in time; it may still be usable. Call browser_snapshot.'
