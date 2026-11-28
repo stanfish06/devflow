@@ -4,6 +4,7 @@ import { type RawData, WebSocket } from 'ws'
 import logger from '@/logger'
 
 import { bunPtySpawner, type PtySpawner } from './pty'
+import type { TerminalEnvSources } from './terminal-env'
 import { type TerminalOutbound, TerminalService, type TerminalSources } from './terminal-service'
 
 export interface TerminalLinkInput {
@@ -11,6 +12,8 @@ export interface TerminalLinkInput {
 	readonly token: string
 	readonly hostId: string
 	readonly collections: TerminalSources
+	/** The session's GitHub credentials and commit attribution, for the agent's env. */
+	readonly environment: TerminalEnvSources
 	readonly spawner?: PtySpawner
 	/** Overrides DEVFLOW_TERMINAL_IDLE_MINUTES. */
 	readonly idleTimeoutMs?: number
@@ -56,6 +59,7 @@ export function startTerminalLink(input: TerminalLinkInput): TerminalLink {
 		collections: input.collections,
 		hostId: input.hostId,
 		spawner: input.spawner ?? bunPtySpawner,
+		environment: input.environment,
 		send,
 		idleTimeoutMs: input.idleTimeoutMs,
 	})

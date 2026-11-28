@@ -1,12 +1,10 @@
 import { decodeChannelFrame, type HostControl, type HostOpen } from '@devflow/schemas/zod/terminal/protocol'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { agentEnvironment } from '@/devflow/agent-env'
 import type { Pty, PtySpawner, PtySpawnOptions } from '@/devflow/terminal/pty'
-import {
-	expandWorkingDirectory,
-	hostShellEnvironment,
-	resolveTerminalCommand,
-} from '@/devflow/terminal/terminal-command'
+import { expandWorkingDirectory, resolveTerminalCommand } from '@/devflow/terminal/terminal-command'
+import { type TerminalEnvSources, terminalEnvironment } from '@/devflow/terminal/terminal-env'
 import { terminalDaemonUrl } from '@/devflow/terminal/terminal-link'
 import {
 	type TerminalOutbound,
@@ -23,6 +21,17 @@ const CHANNEL = '0123456789abcdef0123456789abcdef'
 const SECOND = 'fedcba9876543210fedcba9876543210'
 const THIRD = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
 const IDLE_MS = 60_000
+const GITHUB_ENV = { GH_CONFIG_DIR: '/run/s/github/gh', GIT_CONFIG_GLOBAL: '/run/s/github/gitconfig' }
+const COMMIT_ENV = { DEVFLOW_SESSION_ID: SESSION, GIT_CONFIG_COUNT: '1' }
+const INHERITED_ENV = {
+	PATH: '/usr/bin',
+	SHELL: '/bin/zsh',
+	DEVFLOW_DAEMON_TOKEN_PRIVATE_KEY: 'secret',
+	HOME: '/home/u',
+	PWD: '/daemon',
+	OLDPWD: '/before',
+	GH_TOKEN: 'host-token',
+}
 
 type FakePty = Pty & {
 	readonly argv: readonly string[]
@@ -56,6 +65,33 @@ function fakeSpawner(fail?: Error) {
 	return { spawner, spawned }
 }
 
+/** GitHub credentials and commit attribution that record who prepared and released what. */
+function fakeEnvironment(options: { account?: boolean; fail?: Error; prepare?: Promise<void> } = {}) {
+	const calls: string[] = []
+	const sources: TerminalEnvSources = {
+		githubCredentials: {
+			prepare: async (input) => {
+				calls.push(`prepare:${input.sessionId}:${input.scope}`)
+				await options.prepare
+				if (options.fail) throw options.fail
+				return options.account ? GITHUB_ENV : null
+			},
+			release: async (sessionId) => {
+				calls.push(`release:${sessionId}`)
+			},
+		},
+		commitAttributionEnv: async ({ sessionId }) => {
+			calls.push(`attribution:${sessionId}`)
+			return COMMIT_ENV
+		},
+	}
+	/** Holds still prepared and not yet released. */
+	const held = () =>
+		calls.filter((call) => call.startsWith('prepare:')).length -
+		calls.filter((call) => call.startsWith('release:')).length
+	return { sources, calls, held }
+}
+
 type SessionRow = NonNullable<ReturnType<TerminalSources['sessions']['get']>>
 type TaskRow = NonNullable<ReturnType<TerminalSources['tasks']['get']>>
 type TaskChanges = Parameters<Parameters<TerminalSources['tasks']['subscribeChanges']>[0]>[0]
@@ -68,6 +104,7 @@ function setup(
 		hostDefaultSandbox?: string
 		idleTimeoutMs?: number
 		replayBytes?: number
+		environment?: ReturnType<typeof fakeEnvironment>
 	} = {},
 ) {
 	const sessions = options.sessions ?? [
@@ -76,6 +113,7 @@ function setup(
 	const tasks = options.tasks ?? { [TASK]: { sandbox: 'none' } }
 	const sent: TerminalOutbound[] = []
 	const { spawner, spawned } = fakeSpawner(options.fail)
+	const environment = options.environment ?? fakeEnvironment()
 	const watchers = new Set<(changes: TaskChanges) => void>()
 	/** Archive a task the way sync would: the row changes, and subscribers hear about it. */
 	const archive = (taskId: string) => {
@@ -96,12 +134,8 @@ function setup(
 		hostId: HOST,
 		spawner,
 		send: (frame) => sent.push(frame),
-		inheritedEnv: {
-			PATH: '/usr/bin',
-			SHELL: '/bin/zsh',
-			DEVFLOW_DAEMON_TOKEN_PRIVATE_KEY: 'secret',
-			HOME: '/home/u',
-		},
+		environment: environment.sources,
+		inheritedEnv: INHERITED_ENV,
 		hostDefaultSandbox: options.hostDefaultSandbox ?? 'none',
 		homeDirectory: '/home/u',
 		taskSyncTimeoutMs: 50,
@@ -116,7 +150,7 @@ function setup(
 			.map((frame) => decodeChannelFrame(frame))
 			.filter((frame) => frame?.id === id)
 			.map((frame) => new TextDecoder().decode(frame?.bytes))
-	return { service, spawned, sent, controls, frames, output, archive, watchers }
+	return { service, spawned, sent, controls, frames, output, archive, watchers, environment }
 }
 
 const bytes = (text: string) => new TextEncoder().encode(text)
@@ -472,6 +506,153 @@ describe('TerminalService lifetime', () => {
 	})
 })
 
+describe('TerminalService environment', () => {
+	afterEach(() => {
+		vi.useRealTimers()
+	})
+
+	it("gives a Claude session's shell its agent's env plus TERM and COLORTERM", async () => {
+		const environment = fakeEnvironment({ account: true })
+		const { service, spawned } = setup({
+			environment,
+			sessions: [
+				{
+					id: SESSION,
+					task_id: TASK,
+					host_id: HOST,
+					working_directory: '/work/tree',
+					coding_agent: 'claude',
+					effort: 'max',
+				},
+			],
+		})
+		await service.open(open())
+		const {
+			DEVFLOW_DAEMON_TOKEN_PRIVATE_KEY: _secret,
+			OLDPWD: _previous,
+			...agent
+		} = agentEnvironment({
+			agent: 'claude',
+			kind: 'none',
+			inheritedEnv: INHERITED_ENV,
+			githubEnv: GITHUB_ENV,
+			commitAttributionEnv: COMMIT_ENV,
+			claudeOptions: { effortLevel: 'max' },
+		})
+		const env = spawned[0]?.options.env
+		expect(env).toEqual({ ...agent, PWD: '/work/tree', TERM: 'xterm-256color', COLORTERM: 'truecolor' })
+		expect(env).toMatchObject({ ...GITHUB_ENV, ...COMMIT_ENV, CLAUDE_CODE_EFFORT_LEVEL: 'max' })
+		expect(env).not.toHaveProperty('GH_TOKEN')
+		expect(env).not.toHaveProperty('DEVFLOW_DAEMON_TOKEN_PRIVATE_KEY')
+		expect(environment.calls).toEqual([`prepare:${SESSION}:host`, `attribution:${SESSION}`])
+	})
+
+	it("gives a Codex session's shell the Codex env, without commit attribution", async () => {
+		const environment = fakeEnvironment()
+		const { service, spawned } = setup({
+			environment,
+			sessions: [
+				{
+					id: SESSION,
+					task_id: TASK,
+					host_id: HOST,
+					working_directory: '/work/tree',
+					coding_agent: 'codelayer',
+				},
+			],
+		})
+		await service.open(open())
+		const {
+			DEVFLOW_DAEMON_TOKEN_PRIVATE_KEY: _secret,
+			OLDPWD: _previous,
+			...agent
+		} = agentEnvironment({ agent: 'codex', kind: 'none', inheritedEnv: INHERITED_ENV, githubEnv: null })
+		expect(spawned[0]?.options.env).toEqual({
+			...agent,
+			PWD: '/work/tree',
+			TERM: 'xterm-256color',
+			COLORTERM: 'truecolor',
+		})
+		expect(spawned[0]?.options.env).not.toHaveProperty('CLAUDE_CODE_EFFORT_LEVEL')
+		expect(spawned[0]?.options.env).toMatchObject({ GH_TOKEN: 'host-token' })
+		expect(environment.calls).toEqual([`prepare:${SESSION}:host`])
+	})
+
+	it.each([
+		['closed', (t: ReturnType<typeof setup>) => t.service.close(CHANNEL)],
+		['exits', (t: ReturnType<typeof setup>) => t.spawned[0]?.options.onExit(0)],
+		['is archived', (t: ReturnType<typeof setup>) => t.archive(TASK)],
+		['is shut down', (t: ReturnType<typeof setup>) => t.service.shutdown()],
+	])('releases the GitHub credentials when the shell is %s', async (_, end) => {
+		const terminal = setup({ environment: fakeEnvironment({ account: true }) })
+		await terminal.service.open(open())
+		expect(terminal.environment.held()).toBe(1)
+		end(terminal)
+		expect(terminal.environment.held()).toBe(0)
+		expect(terminal.environment.calls.at(-1)).toBe(`release:${SESSION}`)
+	})
+
+	it('releases the GitHub credentials when the shell idles out', async () => {
+		vi.useFakeTimers()
+		const terminal = setup({ environment: fakeEnvironment({ account: true }) })
+		await terminal.service.open(open())
+		terminal.service.detach(CHANNEL)
+		expect(terminal.environment.held()).toBe(1)
+		await vi.advanceTimersByTimeAsync(IDLE_MS)
+		expect(terminal.environment.held()).toBe(0)
+	})
+
+	it('holds the credentials once per shell, across reattaches and restarts', async () => {
+		const terminal = setup({ environment: fakeEnvironment({ account: true }) })
+		await terminal.service.open(open())
+		terminal.service.detach(CHANNEL)
+		await terminal.service.open(open({ id: SECOND }))
+		expect(terminal.environment.held()).toBe(1)
+
+		terminal.service.restart(SECOND)
+		await vi.waitFor(() => expect(terminal.spawned).toHaveLength(2))
+		expect(terminal.environment.held()).toBe(1)
+		expect(terminal.environment.calls.filter((call) => call.startsWith('release:'))).toHaveLength(1)
+	})
+
+	it("refuses to start a shell when the session's GitHub account can't be put in place", async () => {
+		const environment = fakeEnvironment({ fail: new Error('Could not set up the GitHub account octo') })
+		const { service, spawned, controls } = setup({ environment })
+		await service.open(open())
+		expect(spawned).toHaveLength(0)
+		expect(controls()).toEqual([
+			{ t: 'exited', id: CHANNEL, code: null, reason: 'Could not set up the GitHub account octo' },
+		])
+		// A failed prepare holds nothing, so there is nothing to release.
+		expect(environment.calls).toEqual([`prepare:${SESSION}:host`])
+	})
+
+	it('releases the credentials of a shell closed while its environment was being prepared', async () => {
+		let ready = () => {}
+		const environment = fakeEnvironment({
+			account: true,
+			prepare: new Promise<void>((resolve) => {
+				ready = resolve
+			}),
+		})
+		const { service, spawned } = setup({ environment })
+		const opening = service.open(open())
+		await vi.waitFor(() => expect(environment.calls).toHaveLength(1))
+		service.close(CHANNEL)
+		ready()
+		await opening
+		expect(spawned).toHaveLength(0)
+		expect(environment.held()).toBe(0)
+	})
+
+	it('prepares nothing for a sandbox the terminal does not support yet', async () => {
+		const environment = fakeEnvironment({ account: true })
+		const { service } = setup({ environment, tasks: { [TASK]: { sandbox: 'docker' } } })
+		await service.open(open())
+		expect(environment.calls).toEqual([])
+	})
+})
+
 describe('terminal idle timeout', () => {
 	it('reads DEVFLOW_TERMINAL_IDLE_MINUTES, defaulting to 30 minutes', () => {
 		expect(terminalIdleTimeoutMs({})).toBe(30 * 60_000)
@@ -483,14 +664,13 @@ describe('terminal idle timeout', () => {
 })
 
 describe('terminal commands', () => {
-	it('strips devflow secrets from the host environment and adds the terminal variables', () => {
+	it("strips devflow secrets from the agent's environment and adds the terminal variables", () => {
 		expect(
-			hostShellEnvironment(
+			terminalEnvironment(
 				{
 					PATH: '/bin',
 					DEVFLOW_DATABASE_URL: 'postgres://x',
 					DEVFLOW_HOME: '/d',
-					GONE: undefined,
 					PWD: '/daemon',
 					OLDPWD: '/before',
 				},
@@ -500,11 +680,7 @@ describe('terminal commands', () => {
 	})
 
 	it('falls back to bash without an absolute SHELL', () => {
-		const command = resolveTerminalCommand({
-			kind: 'none',
-			workingDirectory: '/w',
-			inheritedEnv: { SHELL: 'zsh' },
-		})
+		const command = resolveTerminalCommand({ kind: 'none', cwd: '/w', env: { SHELL: 'zsh' } })
 		expect(command).toMatchObject({ ok: true, argv: ['/bin/bash', '-l'], cwd: '/w', target: 'host' })
 	})
 

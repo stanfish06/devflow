@@ -38,6 +38,7 @@ import {
 import type { GithubEnv } from '@/effects/services/github-credentials/credential-files'
 import logger from '@/logger'
 
+import { vmGuestEnvironment } from './agent-env'
 import { outermost, sandboxLaunch } from './docker-sandbox'
 import { ensureVmWorkflowPlugin } from './vm-workflow-plugin'
 
@@ -1061,12 +1062,10 @@ export function createVmSandboxSpawner(
 		const uncovered = lease.uncovered(mounts)
 		if (uncovered.length > 0)
 			logger.warn({ vm: lease.name, uncovered }, 'Paths Claude Code was given are not mounted in its VM')
-		// The guest keeps its own HOME (tool caches, nix profile); only Claude's config comes from the host.
-		const { HOME: _home, ...vmEnv } = env
 		const { child, stop } = lease.run({
 			label: 'Claude Code',
 			cwd,
-			env: vmEnv,
+			env: vmGuestEnvironment(env),
 			command: ['claude', ...options.args],
 		})
 		child.stderr?.on('data', (chunk: Buffer) => process.stderr.write(`[vm] ${chunk.toString()}`))

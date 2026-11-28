@@ -11,7 +11,13 @@ import logger from '@/logger'
 import { sessionSandbox, waitForTaskSandbox } from '../agent-sandbox'
 import type { Pty, PtySpawner } from './pty'
 import { RingBuffer } from './ring-buffer'
-import { resolveTerminalCommand } from './terminal-command'
+import {
+	expandWorkingDirectory,
+	resolveTerminalCommand,
+	terminalSupports,
+	UNSUPPORTED_SANDBOX,
+} from './terminal-command'
+import { type PreparedTerminalEnvironment, prepareTerminalEnvironment, type TerminalEnvSources } from './terminal-env'
 
 /** The rows the service reads from the daemon's host-scoped collections. */
 export interface TerminalSources {
@@ -22,6 +28,9 @@ export interface TerminalSources {
 					readonly task_id: string | null
 					readonly host_id: string
 					readonly working_directory: string
+					/** Which agent's env the shell gets: 'codelayer' is Codex, anything else Claude. */
+					readonly coding_agent?: string | null
+					readonly effort?: string | null
 			  }
 			| undefined
 	}
@@ -51,6 +60,8 @@ export interface TerminalServiceDeps {
 	readonly hostId: string
 	readonly spawner: PtySpawner
 	readonly send: (frame: TerminalOutbound) => void
+	/** The session's GitHub credentials and commit attribution, for the agent's env. */
+	readonly environment: TerminalEnvSources
 	/** The daemon's environment; defaults to `process.env`. */
 	readonly inheritedEnv?: Readonly<Record<string, string | undefined>>
 	/** The host's DEVFLOW_AGENT_SANDBOX, for a task without its own sandbox. */
@@ -96,6 +107,8 @@ interface TerminalEntry {
 	sessionId: string
 	/** Null while the shell is starting (or restarting). */
 	pty: Pty | null
+	/** The shell's env, and its hold on the session's GitHub credentials; released when the shell ends. */
+	environment: PreparedTerminalEnvironment | null
 	opened: Opened | null
 	/** Replayed to each channel that attaches. */
 	readonly output: RingBuffer
@@ -108,6 +121,12 @@ interface TerminalEntry {
 	/** Bumped by every start, so a start that a restart or an end overtook drops its result. */
 	generation: number
 	ended: boolean
+}
+
+/** Anything that holds a prepared environment: an entry, or a start that lost its entry. */
+interface TerminalEnvironmentHolder {
+	readonly taskId: string
+	environment: PreparedTerminalEnvironment | null
 }
 
 const entryKey = (taskId: string, userId: string) => `${taskId}:${userId}`
@@ -164,6 +183,7 @@ export class TerminalService {
 			userId: message.userId,
 			sessionId: message.sessionId,
 			pty: null,
+			environment: null,
 			opened: null,
 			output: new RingBuffer(this.deps.replayBytes),
 			channels: new Set(),
@@ -217,6 +237,7 @@ export class TerminalService {
 		entry.pty = null
 		entry.opened = null
 		pty?.kill()
+		this.releaseEnvironment(entry)
 		logger.info({ taskId: entry.taskId }, 'Task terminal restarting')
 		void this.start(entry)
 	}
@@ -323,7 +344,19 @@ export class TerminalService {
 		const pty = entry.pty
 		entry.pty = null
 		pty?.kill()
+		this.releaseEnvironment(entry)
 		logger.info({ taskId: entry.taskId, reason }, 'Task terminal ended')
+	}
+
+	/** Drop the shell's hold on its session's GitHub credentials. */
+	private releaseEnvironment(entry: TerminalEnvironmentHolder): void {
+		const environment = entry.environment
+		entry.environment = null
+		environment
+			?.release()
+			.catch((error: unknown) =>
+				logger.warn({ error, taskId: entry.taskId }, 'Could not release a task terminal environment'),
+			)
 	}
 
 	/** Start (or restart) the entry's shell, then tell every attached channel it opened. */
@@ -355,12 +388,33 @@ export class TerminalService {
 			return
 		}
 
-		const command = resolveTerminalCommand({
-			kind,
-			workingDirectory: session.working_directory,
-			inheritedEnv: this.deps.inheritedEnv ?? process.env,
-			homeDirectory: this.deps.homeDirectory,
-		})
+		if (!terminalSupports(kind)) {
+			this.end(entry, UNSUPPORTED_SANDBOX, null)
+			return
+		}
+
+		const cwd = expandWorkingDirectory(session.working_directory, this.deps.homeDirectory)
+		let environment: PreparedTerminalEnvironment
+		try {
+			environment = await prepareTerminalEnvironment(this.deps.environment, {
+				session,
+				kind,
+				cwd,
+				inheritedEnv: this.deps.inheritedEnv ?? process.env,
+			})
+		} catch (error) {
+			logger.warn({ error, taskId: entry.taskId }, 'Could not prepare a task terminal environment')
+			if (current()) this.end(entry, errorMessage(error), null)
+			return
+		}
+		// Closed, ended or restarted while preparing: this start's credentials are nobody's.
+		if (!current()) {
+			this.releaseEnvironment({ taskId: entry.taskId, environment })
+			return
+		}
+		entry.environment = environment
+
+		const command = resolveTerminalCommand({ kind, cwd, env: environment.env })
 		if (!command.ok) {
 			this.end(entry, command.reason, null)
 			return

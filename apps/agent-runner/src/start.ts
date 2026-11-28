@@ -6,6 +6,7 @@ import { defaultShutdownCoordinator } from './agents/claudecode/shutdown'
 import type { DaemonServices } from './agents/claudecode/types'
 import { executeCodelayerSlot, failUnsupportedAgent } from './devflow/codex-app-server'
 import { removeStaleSandboxContainers } from './devflow/docker-sandbox'
+import { daemonTerminalEnvSources } from './devflow/terminal/terminal-env'
 import { startTerminalLink } from './devflow/terminal/terminal-link'
 import { watchTaskVms } from './devflow/vm-sandbox'
 import { createDaemonRuntime } from './effects/runtime'
@@ -163,6 +164,7 @@ async function startDaemonInitialized(
 			token: identity.token,
 			hostId: identity.hostId,
 			collections,
+			environment: daemonTerminalEnvSources(daemonRuntime),
 		})
 		daemonRuntime.runFork(
 			Effect.gen(function* () {

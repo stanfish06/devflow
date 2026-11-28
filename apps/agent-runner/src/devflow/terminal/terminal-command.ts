@@ -4,8 +4,6 @@ import { isAbsolute, join, resolve } from 'node:path'
 import type { TaskSandbox } from '@devflow/schemas/zod/host/agent-sandbox'
 import type { TerminalTarget } from '@devflow/schemas/zod/terminal/protocol'
 
-import { DEVFLOW_SECRET_ENV } from '../docker-sandbox'
-
 /** What a terminal runs: the process, where it starts, its environment, and where that is. */
 export interface TerminalCommand {
 	readonly argv: readonly string[]
@@ -20,14 +18,13 @@ export type ResolvedTerminalCommand =
 
 export interface TerminalCommandInput {
 	readonly kind: TaskSandbox
-	/** The session's working directory, as stored: it may start with `~`. */
-	readonly workingDirectory: string
-	/** The daemon's own environment. */
-	readonly inheritedEnv: Readonly<Record<string, string | undefined>>
-	readonly homeDirectory?: string
+	/** The shell's working directory: the session's worktree, expanded. */
+	readonly cwd: string
+	/** The shell's environment: the agent's, plus {@link TERMINAL_ENV} (see terminal-env.ts). */
+	readonly env: Record<string, string>
 }
 
-/** What every terminal advertises, on top of the environment it inherits. */
+/** What every terminal advertises, on top of the agent's environment. */
 export const TERMINAL_ENV = { TERM: 'xterm-256color', COLORTERM: 'truecolor' } as const
 
 export const UNSUPPORTED_SANDBOX = 'unsupported sandbox'
@@ -41,26 +38,15 @@ export function expandWorkingDirectory(workingDirectory: string, homeDirectory =
 	return isAbsolute(expanded) ? expanded : resolve(homeDirectory, expanded)
 }
 
-/**
- * The host's environment for a shell started in `cwd`: every string value except devflow's own
- * secrets, plus {@link TERMINAL_ENV}. PWD is the shell's own directory, not the daemon's. Phase 4
- * replaces this with the selected session's agent environment.
- */
-export function hostShellEnvironment(
-	inherited: Readonly<Record<string, string | undefined>>,
-	cwd: string,
-): Record<string, string> {
-	const env: Record<string, string> = {}
-	for (const [key, value] of Object.entries(inherited)) {
-		if (value !== undefined && key !== 'OLDPWD' && !DEVFLOW_SECRET_ENV.test(key)) env[key] = value
-	}
-	return { ...env, PWD: cwd, ...TERMINAL_ENV }
-}
-
 /** The user's login shell, falling back to bash. */
 export function loginShell(env: Readonly<Record<string, string | undefined>>): string {
 	const shell = env.SHELL
 	return shell && isAbsolute(shell) ? shell : '/bin/bash'
+}
+
+/** Whether a task's terminal can run where its agent does yet; only `none` (the host) so far. */
+export function terminalSupports(kind: TaskSandbox): boolean {
+	return kind === 'none'
 }
 
 /**
@@ -69,11 +55,8 @@ export function loginShell(env: Readonly<Record<string, string | undefined>>): s
  */
 export function resolveTerminalCommand(input: TerminalCommandInput): ResolvedTerminalCommand {
 	switch (input.kind) {
-		case 'none': {
-			const cwd = expandWorkingDirectory(input.workingDirectory, input.homeDirectory)
-			const env = hostShellEnvironment(input.inheritedEnv, cwd)
-			return { ok: true, argv: [loginShell(env), '-l'], cwd, env, target: 'host' }
-		}
+		case 'none':
+			return { ok: true, argv: [loginShell(input.env), '-l'], cwd: input.cwd, env: input.env, target: 'host' }
 		case 'docker':
 		case 'vm-shared':
 		case 'vm-task':
