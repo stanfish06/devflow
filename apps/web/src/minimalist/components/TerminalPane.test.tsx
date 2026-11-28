@@ -67,6 +67,7 @@ function relay(): TerminalSessionHandlers {
 	if (!handlers) throw new Error('no terminal session')
 	return {
 		onBytes: (bytes) => act(() => handlers.onBytes(bytes)),
+		onStarting: (detail) => act(() => handlers.onStarting?.(detail)),
 		onOpen: (control) => act(() => handlers.onOpen(control)),
 		onReconnecting: (attempt) => act(() => handlers.onReconnecting(attempt)),
 		onExited: (reason) => act(() => handlers.onExited(reason)),
@@ -111,6 +112,18 @@ describe('TerminalPane', () => {
 		expect(screen.getByText('host')).toHaveClass('term-kind')
 		relay().onBytes(new TextEncoder().encode('replayed'))
 		expect(terminals[0]?.write).toHaveBeenCalledOnce()
+	})
+
+	it('shows what is starting until the shell opens', async () => {
+		await openPane()
+		await vi.waitFor(() => expect(sessions).toHaveLength(1))
+		relay().onStarting?.('Starting VM devflow-task-0123456789ab…')
+		expect(screen.getByRole('status')).toHaveTextContent('Starting VM devflow-task-0123456789ab…')
+		expect(screen.getByRole('button', { name: 'Restart terminal' })).toBeDisabled()
+		relay().onOpen({ t: 'opened', kind: 'vm-task', cwd: '/work/tree', target: 'vm' })
+		expect(screen.queryByRole('status')).not.toBeInTheDocument()
+		expect(screen.getByText('vm-task')).toHaveClass('term-kind')
+		expect(screen.getByText('/work/tree')).toBeInTheDocument()
 	})
 
 	it('shows reconnecting, then why the shell ended with a way back', async () => {

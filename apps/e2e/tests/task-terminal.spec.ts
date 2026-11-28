@@ -1,6 +1,7 @@
+import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { expect, type Page, test } from '@playwright/test'
@@ -19,6 +20,46 @@ const screenText = (page: Page) =>
 		.locator('.task-term .term-view')
 		.evaluate((element) => (element as HTMLElement & { terminalText?: () => string }).terminalText?.() ?? '')
 
+/** A task with one session that waits for the user, on the stack's own online daemon host. */
+async function seedTask(input: { taskId: string; sessionId: string; sandbox: string; worktree: string }) {
+	const { client, config } = await connectToStack()
+	try {
+		const host = await client.query<{ host_id: string }>(
+			`SELECT host_id FROM online_hosts WHERE organization_id = $1 AND user_id = $2 AND status = 'online'
+			 ORDER BY last_seen DESC LIMIT 1`,
+			[config.organizationId, config.userId],
+		)
+		const hostId = host.rows[0]?.host_id
+		if (!hostId) throw new Error('No online daemon host: start the stack with `bun run devflow up`')
+		const now = Date.now()
+		await client.query('BEGIN')
+		await client.query(
+			`INSERT INTO tasks (id, organization_id, created_by, resource_owner_user_id, name, sandbox)
+			 VALUES ($1, $2, $3, $3, 'Terminal fixture', $4)`,
+			[input.taskId, config.organizationId, config.userId, input.sandbox],
+		)
+		await client.query(
+			`INSERT INTO sessions (id, organization_id, task_id, created_by, resource_owner_user_id,
+			 host_id, working_directory, coding_agent, status, title, created_at, updated_at, last_activity_at)
+			 VALUES ($1, $2, $3, $4, $4, $5, $6, 'claude', 'ready_for_input', 'Terminal fixture', $7, $7, $7)`,
+			[input.sessionId, config.organizationId, input.taskId, config.userId, hostId, input.worktree, now],
+		)
+		await client.query('COMMIT')
+	} finally {
+		await client.end()
+	}
+}
+
+async function removeTask(taskId: string) {
+	const { client } = await connectToStack()
+	try {
+		await client.query('DELETE FROM sessions WHERE task_id = $1', [taskId])
+		await client.query('DELETE FROM tasks WHERE id = $1', [taskId])
+	} finally {
+		await client.end()
+	}
+}
+
 test.describe('task terminal', () => {
 	test.skip(
 		process.env.DEVFLOW_E2E_TERMINAL !== '1',
@@ -28,42 +69,11 @@ test.describe('task terminal', () => {
 	// A `none` task whose one session waits for the user on the stack's own online host.
 	test.beforeAll(async () => {
 		await expectStackUp()
-		const { client, config } = await connectToStack()
-		try {
-			const host = await client.query<{ host_id: string }>(
-				`SELECT host_id FROM online_hosts WHERE organization_id = $1 AND user_id = $2 AND status = 'online'
-				 ORDER BY last_seen DESC LIMIT 1`,
-				[config.organizationId, config.userId],
-			)
-			const hostId = host.rows[0]?.host_id
-			if (!hostId) throw new Error('No online daemon host: start the stack with `bun run devflow up`')
-			const now = Date.now()
-			await client.query('BEGIN')
-			await client.query(
-				`INSERT INTO tasks (id, organization_id, created_by, resource_owner_user_id, name, sandbox)
-				 VALUES ($1, $2, $3, $3, 'Terminal fixture', 'none')`,
-				[taskId, config.organizationId, config.userId],
-			)
-			await client.query(
-				`INSERT INTO sessions (id, organization_id, task_id, created_by, resource_owner_user_id,
-				 host_id, working_directory, coding_agent, status, title, created_at, updated_at, last_activity_at)
-				 VALUES ($1, $2, $3, $4, $4, $5, $6, 'claude', 'ready_for_input', 'Terminal fixture', $7, $7, $7)`,
-				[sessionId, config.organizationId, taskId, config.userId, hostId, worktree, now],
-			)
-			await client.query('COMMIT')
-		} finally {
-			await client.end()
-		}
+		await seedTask({ taskId, sessionId, sandbox: 'none', worktree })
 	})
 
 	test.afterAll(async () => {
-		const { client } = await connectToStack()
-		try {
-			await client.query('DELETE FROM sessions WHERE task_id = $1', [taskId])
-			await client.query('DELETE FROM tasks WHERE id = $1', [taskId])
-		} finally {
-			await client.end()
-		}
+		await removeTask(taskId)
 		rmSync(worktree, { recursive: true, force: true })
 	})
 
@@ -147,5 +157,59 @@ test.describe('task terminal', () => {
 		await expect(pane.locator('.term-head .meta')).toHaveText(worktree, { timeout: 30_000 })
 		await expect.poll(() => screenText(page), { timeout: 30_000 }).not.toContain(marker)
 		await pane.getByRole('button', { name: 'Close terminal' }).click()
+	})
+})
+
+test.describe('task terminal in a VM', () => {
+	test.skip(
+		process.env.DEVFLOW_E2E_TERMINAL !== '1' || process.env.DEVFLOW_E2E_VM !== '1',
+		'Opens a shell in a Lima VM (minutes, several GB of disk): set DEVFLOW_E2E_TERMINAL=1 and DEVFLOW_E2E_VM=1',
+	)
+	test.skip(spawnSync('limactl', ['--version']).status !== 0, 'limactl is not on PATH (run inside nix develop)')
+	// A first VM provisions the base image.
+	test.describe.configure({ timeout: 45 * 60_000 })
+
+	const vmTaskId = randomUUID()
+	const vmSessionId = randomUUID()
+	const vmName = `devflow-task-${vmTaskId.replace(/-/g, '').slice(-12)}`
+	// Under the workspaces root, like a real task's worktree; the task VM mounts it at the same path.
+	const vmWorktree = join(
+		process.env.DEVFLOW_HOME ?? join(homedir(), '.devflow'),
+		'workspaces',
+		`e2e-terminal-${vmTaskId.slice(-12)}`,
+	)
+
+	test.beforeAll(async () => {
+		await expectStackUp()
+		mkdirSync(vmWorktree, { recursive: true })
+		await seedTask({ taskId: vmTaskId, sessionId: vmSessionId, sandbox: 'vm-task', worktree: vmWorktree })
+	})
+
+	test.afterAll(async () => {
+		await removeTask(vmTaskId)
+		spawnSync('limactl', ['--tty=false', 'delete', '--force', vmName], { timeout: 300_000 })
+		rmSync(vmWorktree, { recursive: true, force: true })
+	})
+
+	test("opens a shell in the task's VM, in the worktree", async ({ page }) => {
+		await page.goto(`/tasks/${vmTaskId}?session=${vmSessionId}`)
+		const pane = page.getByRole('region', { name: 'Terminal' })
+		await page.getByRole('button', { name: 'Terminal', exact: true }).click()
+		await expect(pane).toBeVisible()
+		// While the VM boots (or is first created) the pane says so; then the header shows where the shell is.
+		await expect(pane.locator('.term-head .meta')).toHaveText(vmWorktree, { timeout: 40 * 60_000 })
+		await expect(pane.locator('.term-head .term-kind')).toHaveText('vm-task')
+
+		await pane.getByRole('textbox', { name: 'Terminal input' }).focus()
+		await page.keyboard.type('pwd')
+		await page.keyboard.press('Enter')
+		await expect.poll(() => screenText(page), { timeout: 60_000 }).toContain(`\n${vmWorktree}`)
+		await page.keyboard.type('cat /etc/os-release')
+		await page.keyboard.press('Enter')
+		await expect.poll(() => screenText(page), { timeout: 60_000 }).toMatch(/NAME="Ubuntu"/)
+
+		// The shell holds the VM: closing it releases the lease (the idle stop is armed again).
+		await pane.getByRole('button', { name: 'Close terminal' }).click()
+		await expect(pane).toBeHidden()
 	})
 })

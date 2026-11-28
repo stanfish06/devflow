@@ -13,6 +13,8 @@ type Opened = Omit<Extract<ServerControl, { t: 'opened' | 'attach' }>, 't'>
 
 export type TerminalStatus =
 	| { readonly state: 'connecting' }
+	/** The shell's sandbox is still coming up (a VM booting); `detail` says what is happening. */
+	| { readonly state: 'starting'; readonly detail: string }
 	| { readonly state: 'open'; readonly opened: Opened }
 	| { readonly state: 'reconnecting'; readonly opened: Opened | null }
 	| { readonly state: 'exited'; readonly reason: string }
@@ -49,6 +51,7 @@ export function TerminalPane({
 	let meta = 'connecting…'
 	if (!sessionId) meta = 'start a session to open a terminal'
 	else if (status.state === 'exited') meta = status.reason
+	else if (status.state === 'starting') meta = status.detail
 	else if (opened) meta = opened.cwd
 	return (
 		<>
@@ -176,6 +179,8 @@ function TerminalView({
 			token: getAccessToken,
 			handlers: {
 				onBytes: (bytes) => terminal.write(bytes),
+				// Until `opened`: a VM can take minutes to boot, so say what is happening meanwhile.
+				onStarting: (detail) => onStatus({ state: 'starting', detail }),
 				onOpen: ({ t: _t, ...control }) => {
 					// A new shell, or a running one whose recent output is about to be replayed.
 					terminal.reset()
@@ -229,6 +234,11 @@ function TerminalView({
 		<div className="term-view" ref={view}>
 			{/* The terminal owns this element's children; React's stay beside it. */}
 			<div className="term-screen" ref={host} />
+			{status.state === 'starting' ? (
+				<div className="term-banner" role="status">
+					{status.detail}
+				</div>
+			) : null}
 			{status.state === 'reconnecting' ? (
 				<div className="term-banner" role="status">
 					Reconnecting…

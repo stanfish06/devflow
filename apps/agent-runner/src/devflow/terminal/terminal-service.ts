@@ -8,12 +8,18 @@ import {
 
 import logger from '@/logger'
 
-import { sessionSandbox, waitForTaskSandbox } from '../agent-sandbox'
+import { isVmSandbox, sessionSandbox, waitForTaskSandbox } from '../agent-sandbox'
+import { vmNameFor } from '../vm-sandbox'
 import type { Pty, PtySpawner } from './pty'
 import { RingBuffer } from './ring-buffer'
 import {
+	acquireTerminalVm,
+	daemonTerminalVmSources,
 	expandWorkingDirectory,
+	type ResolvedTerminalCommand,
 	resolveTerminalCommand,
+	type TerminalVmLease,
+	type TerminalVmSources,
 	terminalSupports,
 	UNSUPPORTED_SANDBOX,
 } from './terminal-command'
@@ -62,6 +68,8 @@ export interface TerminalServiceDeps {
 	readonly send: (frame: TerminalOutbound) => void
 	/** The session's GitHub credentials and commit attribution, for the agent's env. */
 	readonly environment: TerminalEnvSources
+	/** Where a VM task's shell gets its VM; defaults to the daemon's VM manager. */
+	readonly vms?: TerminalVmSources
 	/** The daemon's environment; defaults to `process.env`. */
 	readonly inheritedEnv?: Readonly<Record<string, string | undefined>>
 	/** The host's DEVFLOW_AGENT_SANDBOX, for a task without its own sandbox. */
@@ -109,6 +117,12 @@ interface TerminalEntry {
 	pty: Pty | null
 	/** The shell's env, and its hold on the session's GitHub credentials; released when the shell ends. */
 	environment: PreparedTerminalEnvironment | null
+	/** A VM task's hold on its VM, so it never idle-stops under the shell; released when the shell ends. */
+	lease: TerminalVmLease | null
+	/** Removes what starting the shell staged on the host (a VM's env file). */
+	cleanup: (() => void) | null
+	/** What the shell is waiting on before it can start (a VM booting), for channels that attach meanwhile. */
+	starting: string | null
 	opened: Opened | null
 	/** Replayed to each channel that attaches. */
 	readonly output: RingBuffer
@@ -140,15 +154,20 @@ const errorMessage = (error: unknown) => (error instanceof Error ? error.message
  * A shell ends when its user closes or restarts it, when it exits, when no channel has been attached
  * for the idle timeout, when its task is archived, or when the daemon stops. Each attached channel
  * is told why with `exited`.
+ *
+ * A VM task's shell holds a lease on its VM from before it starts until it ends, so the VM is woken
+ * for it (channels hear `starting` meanwhile) and is never idle-stopped under it.
  */
 export class TerminalService {
 	private readonly entries = new Map<string, TerminalEntry>()
 	private readonly channels = new Map<string, TerminalEntry>()
 	private readonly idleTimeoutMs: number
 	private readonly archiveWatch: { unsubscribe(): void }
+	private readonly vms: TerminalVmSources
 
 	constructor(private readonly deps: TerminalServiceDeps) {
 		this.idleTimeoutMs = deps.idleTimeoutMs ?? terminalIdleTimeoutMs()
+		this.vms = deps.vms ?? daemonTerminalVmSources(deps.homeDirectory)
 		this.archiveWatch = deps.collections.tasks.subscribeChanges(
 			(changes) => {
 				for (const { value } of changes) if (value.archived) this.endTask(value.id, TERMINAL_END.archived)
@@ -184,6 +203,9 @@ export class TerminalService {
 			sessionId: message.sessionId,
 			pty: null,
 			environment: null,
+			lease: null,
+			cleanup: null,
+			starting: null,
 			opened: null,
 			output: new RingBuffer(this.deps.replayBytes),
 			channels: new Set(),
@@ -236,7 +258,9 @@ export class TerminalService {
 		const pty = entry.pty
 		entry.pty = null
 		entry.opened = null
+		entry.starting = null
 		pty?.kill()
+		this.releaseSandbox(entry)
 		this.releaseEnvironment(entry)
 		logger.info({ taskId: entry.taskId }, 'Task terminal restarting')
 		void this.start(entry)
@@ -271,6 +295,7 @@ export class TerminalService {
 			case 'restart':
 				this.restart(control.id)
 				return
+			case 'starting':
 			case 'opened':
 			case 'attach':
 			case 'exited':
@@ -305,7 +330,10 @@ export class TerminalService {
 		entry.rows = rows
 		// Still starting: `opened` reaches this channel with everyone else's.
 		const { pty, opened } = entry
-		if (!pty || !opened) return
+		if (!pty || !opened) {
+			if (entry.starting) this.deps.send({ t: 'starting', id, detail: entry.starting })
+			return
+		}
 		this.deps.send({ t: 'attach', id, ...opened })
 		if (entry.output.length > 0) this.deps.send(encodeChannelFrame(id, entry.output.snapshot()))
 		// Two size changes, so the program gets SIGWINCH even at an unchanged size and redraws.
@@ -343,9 +371,27 @@ export class TerminalService {
 		entry.output.clear()
 		const pty = entry.pty
 		entry.pty = null
+		entry.starting = null
 		pty?.kill()
+		this.releaseSandbox(entry)
 		this.releaseEnvironment(entry)
 		logger.info({ taskId: entry.taskId, reason }, 'Task terminal ended')
+	}
+
+	/** Remove what the shell staged on the host, then let its VM idle-stop again (or be deleted). */
+	private releaseSandbox(entry: TerminalEntry): void {
+		const { cleanup, lease } = entry
+		entry.cleanup = null
+		entry.lease = null
+		try {
+			cleanup?.()
+		} catch (error) {
+			logger.warn({ error, taskId: entry.taskId }, 'Could not clean up after a task terminal')
+		}
+		if (lease) {
+			lease.release()
+			logger.info({ taskId: entry.taskId, vm: lease.name }, 'Task terminal released its VM')
+		}
 	}
 
 	/** Drop the shell's hold on its session's GitHub credentials. */
@@ -370,8 +416,9 @@ export class TerminalService {
 		}
 
 		let kind: TaskSandbox
+		let task: Awaited<ReturnType<typeof waitForTaskSandbox>>
 		try {
-			const task = await waitForTaskSandbox(
+			task = await waitForTaskSandbox(
 				(taskId) => this.deps.collections.tasks.get(taskId),
 				entry.taskId,
 				this.deps.taskSyncTimeoutMs,
@@ -414,11 +461,49 @@ export class TerminalService {
 		}
 		entry.environment = environment
 
-		const command = resolveTerminalCommand({ kind, cwd, env: environment.env })
+		// A VM task's shell runs in its VM: wake it and hold it for as long as the shell lives.
+		let lease: TerminalVmLease | undefined
+		if (isVmSandbox(kind)) {
+			const vm = vmNameFor({ scope: kind === 'vm-task' ? 'task' : 'shared', taskId: entry.taskId })
+			entry.starting = `Starting VM ${vm}…`
+			for (const id of entry.channels) this.deps.send({ t: 'starting', id, detail: entry.starting })
+			try {
+				lease = await acquireTerminalVm(this.vms, {
+					kind,
+					taskId: entry.taskId,
+					sessionId: session.id,
+					resources: task.vmResources,
+					cwd,
+					agent: environment.agent,
+					githubEnv: environment.githubEnv,
+				})
+			} catch (error) {
+				// VmBusyError says why (another session holds the VM with other mounts) and when to retry.
+				logger.warn({ error, taskId: entry.taskId, vm }, 'Could not start the VM for a task terminal')
+				if (current()) this.end(entry, errorMessage(error), null)
+				return
+			}
+			// Closed, ended or restarted while the VM started: this start's lease is nobody's.
+			if (!current()) {
+				lease.release()
+				return
+			}
+			entry.lease = lease
+		}
+
+		let command: ResolvedTerminalCommand
+		try {
+			command = resolveTerminalCommand({ kind, cwd, env: environment.env, lease })
+		} catch (error) {
+			logger.warn({ error, taskId: entry.taskId }, 'Could not prepare a task terminal command')
+			this.end(entry, `could not start the shell: ${errorMessage(error)}`, null)
+			return
+		}
 		if (!command.ok) {
 			this.end(entry, command.reason, null)
 			return
 		}
+		entry.cleanup = command.cleanup ?? null
 
 		let pty: Pty
 		try {
@@ -444,6 +529,7 @@ export class TerminalService {
 			return
 		}
 		entry.pty = pty
+		entry.starting = null
 		entry.output.clear()
 		entry.opened = { kind, cwd: command.cwd, target: command.target }
 		this.broadcast(entry, { t: 'opened', ...entry.opened })

@@ -141,9 +141,19 @@ export function createTerminalRelay(authorizer: TerminalAuthorizer, options: Ter
 				return
 			}
 			const control = parseHostControl(toText(data))
-			if (control?.t !== 'opened' && control?.t !== 'attach' && control?.t !== 'exited') return
+			if (
+				control?.t !== 'starting' &&
+				control?.t !== 'opened' &&
+				control?.t !== 'attach' &&
+				control?.t !== 'exited'
+			)
+				return
 			const channel = channels.get(control.id)
 			if (channel?.daemon !== daemon) return
+			if (control.t === 'starting') {
+				sendJson(channel.client, { t: 'starting', detail: control.detail })
+				return
+			}
 			if (control.t !== 'exited') {
 				const shell = { kind: control.kind, cwd: control.cwd, target: control.target }
 				sendJson(channel.client, control.t === 'opened' ? { t: 'opened', ...shell } : { t: 'attach', ...shell })

@@ -59,6 +59,10 @@ export interface TerminalEnvInput {
 
 export interface PreparedTerminalEnvironment {
 	readonly env: Record<string, string>
+	/** The session's agent, whose sandbox mounts the shell's sandbox mirrors. */
+	readonly agent: AgentKind
+	/** The session's GitHub credential directory pointers, null for the host's own login. */
+	readonly githubEnv: GithubEnv | null
 	/** Drop the shell's hold on the session's GitHub credentials. Safe to call more than once. */
 	release(): Promise<void>
 }
@@ -129,7 +133,7 @@ export async function prepareTerminalEnvironment(
 			commitAttributionEnv: commitEnv,
 			claudeOptions: { effortLevel: session.effort },
 		})
-		return { env: terminalEnvironment(agentEnv, cwd), release }
+		return { env: terminalEnvironment(agentEnv, cwd), agent, githubEnv, release }
 	} catch (error) {
 		await release()
 		throw error

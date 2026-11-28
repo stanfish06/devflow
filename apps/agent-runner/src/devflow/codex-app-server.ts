@@ -18,10 +18,8 @@
 import type { ChildProcess } from 'node:child_process'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readdirSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { isAbsolute, join, relative, sep } from 'node:path'
+import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import * as nodeUtil from 'node:util'
 import { stripVTControlCharacters } from 'node:util'
@@ -34,9 +32,14 @@ import { getWorkflowRoutingContext } from '@/agents/claudecode/hooks/workflow-ro
 import { handleInterruptOutcome, subscribeToSessionInterrupt } from '@/agents/claudecode/interrupts'
 import type { ForkMeta, SessionContext, SessionExecutor, SessionForExecution } from '@/agents/shared/run-session'
 import { agentEnvironment, codexHome, vmCodexEnvironment } from '@/devflow/agent-env'
-import { isVmSandbox, sessionSandbox, waitForTaskSandbox, whileLaunching } from '@/devflow/agent-sandbox'
+import {
+	isVmSandbox,
+	sessionSandbox,
+	vmLeaseInputFor,
+	waitForTaskSandbox,
+	whileLaunching,
+} from '@/devflow/agent-sandbox'
 import { CodexSessionClosedError, CodexSessionProcesses } from '@/devflow/codex-session-processes'
-import { githubCredentialMounts, gitCommonDir } from '@/devflow/docker-sandbox'
 import { vmManager, type VmLease, type VmResources } from '@/devflow/vm-sandbox'
 import { requestToolApproval } from '@/effects/services/claude-sessions/workflows/approvals'
 import type { GithubEnv } from '@/effects/services/github-credentials/credential-files'
@@ -271,32 +274,8 @@ export function startAppServer(cwd: string, env: NodeJS.ProcessEnv = process.env
 // The Codex env builders live with the other agents' in agent-env.ts.
 export { codexEnvironment, vmCodexEnvironment } from '@/devflow/agent-env'
 
-/**
- * What Codex in a VM needs of its task: the whole task workspace (every repository's worktree, not
- * only the default one it starts in) and each worktree's git directory. Claude Code gets the sibling
- * worktrees through the SDK's additional directories instead.
- */
-export function taskWorkspaceMounts(
-	cwd: string,
-	workspacesRoot = join(process.env.DEVFLOW_HOME ?? join(homedir(), '.devflow'), 'workspaces'),
-): string[] {
-	const fromRoot = relative(workspacesRoot, cwd)
-	if (fromRoot.startsWith('..') || isAbsolute(fromRoot) || fromRoot === '')
-		return [cwd, ...optional(gitCommonDir(cwd))]
-	const workspace = join(workspacesRoot, fromRoot.split(sep)[0] ?? '')
-	const worktrees = [
-		workspace,
-		...readdirSync(workspace, { withFileTypes: true })
-			.filter((entry) => entry.isDirectory())
-			.map((entry) => join(workspace, entry.name)),
-	]
-	return [
-		workspace,
-		...worktrees.flatMap((dir) => (existsSync(join(dir, '.git')) ? optional(gitCommonDir(dir)) : [])),
-	]
-}
-
-const optional = (path: string | undefined): string[] => (path ? [path] : [])
+// Codex's VM mounts are worked out with every other agent's VM lease input, in agent-sandbox.ts.
+export { taskWorkspaceMounts } from '@/devflow/agent-sandbox'
 
 /** Start `codex app-server` in the leased VM; killing the returned process also stops it in the guest. */
 export function startVmAppServer(
@@ -525,18 +504,18 @@ async function openCodexProcess(
 			// The dispatcher marks a launch as launching and a continuation as running.
 			const activeStatus = continuing ? 'running' : 'launching'
 			lease = await whileLaunching(
-				vmManager.acquire({
-					scope: sandbox === 'vm-task' ? 'task' : 'shared',
-					resources,
-					taskId: session.task_id,
-					paths: [
-						...taskWorkspaceMounts(cwd),
-						codexHome(),
-						...githubCredentialMounts(github.githubEnv),
-						workflow.artifacts?.storagePath,
-					],
-					workflowPluginPath: pluginPath,
-				}),
+				vmManager.acquire(
+					vmLeaseInputFor({
+						agent: 'codex',
+						sandbox,
+						resources,
+						taskId: session.task_id,
+						cwd,
+						githubEnv: github.githubEnv,
+						paths: [workflow.artifacts?.storagePath],
+						workflowPluginPath: pluginPath,
+					}),
+				),
 				// Only while still launching: a stop request must not be overwritten.
 				() =>
 					services.collections.sessions.get(session.id)?.status === activeStatus

@@ -61,6 +61,9 @@ describe('control frames', () => {
 			cwd: '/w',
 			target: 'host',
 		})
+		const starting = { t: 'starting', detail: 'Starting VM devflow-task-0123456789ab…' }
+		expect(parseServerControl(JSON.stringify(starting))).toEqual(starting)
+		expect(parseServerControl(JSON.stringify({ t: 'starting' }))).toBeNull()
 		expect(parseServerControl(JSON.stringify({ t: 'exited', code: null, reason: 'host offline' }))).toEqual({
 			t: 'exited',
 			code: null,
@@ -76,6 +79,8 @@ describe('control frames', () => {
 		expect(parseHostControl(JSON.stringify({ t: 'restart', id }))).toEqual({ t: 'restart', id })
 		const attach = { t: 'attach', id, kind: 'none', cwd: '/w', target: 'host' }
 		expect(parseHostControl(JSON.stringify(attach))).toEqual(attach)
+		const starting = { t: 'starting', id, detail: 'Starting VM devflow-shared…' }
+		expect(parseHostControl(JSON.stringify(starting))).toEqual(starting)
 		expect(parseHostControl(JSON.stringify({ t: 'exited', id, code: 0, reason: 'shell exited' }))).toEqual({
 			t: 'exited',
 			id,

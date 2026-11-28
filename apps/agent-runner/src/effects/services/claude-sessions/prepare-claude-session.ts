@@ -17,8 +17,13 @@ import { createWorkflowRoutingHook } from '@/agents/claudecode/hooks/workflow-ro
 import { createMcpServer } from '@/agents/claudecode/mcp/devflow-server'
 import { renderContextShardsPromptBlock } from '@/agents/shared/context-shards'
 import type { InterruptStateService } from '@/agents/shared/interrupt-state.service'
-import { githubCredentialScope, isVmSandbox, sessionSandbox, waitForTaskSandbox } from '@/devflow/agent-sandbox'
-import { sandboxMountPaths } from '@/devflow/docker-sandbox'
+import {
+	githubCredentialScope,
+	isVmSandbox,
+	sessionSandbox,
+	vmLeaseInputFor,
+	waitForTaskSandbox,
+} from '@/devflow/agent-sandbox'
 import { getArtifactSymlinkPath } from '@/lib/artifact-paths'
 import { createArtifactSyncLedger } from '@/lib/artifact-sync-ledger'
 import { orgTelemetryCache } from '@/lib/org-telemetry-settings'
@@ -377,18 +382,17 @@ export function prepareClaudeRun(input: ExecuteClaudeSessionInput, configuration
 			? {
 					kind: 'vm',
 					lease: yield* acquireVmLease(
-						{
-							scope: sandbox === 'vm-task' ? 'task' : 'shared',
+						vmLeaseInputFor({
+							agent: 'claude',
+							sandbox,
 							resources: sandboxTask?.vmResources,
 							taskId: session.task_id,
-							paths: sandboxMountPaths({
-								cwd,
-								mountPaths: additionalDirectories,
-								githubEnv,
-							}),
+							cwd,
+							githubEnv,
+							paths: additionalDirectories,
 							// The plugin is loaded by later sessions too, on the host as well.
 							workflowPluginPath: rpiPluginPath,
-						},
+						}),
 						// Only while still launching: a stop request must not be overwritten.
 						() =>
 							currentCollections.sessions.get(sessionId)?.status === 'launching'

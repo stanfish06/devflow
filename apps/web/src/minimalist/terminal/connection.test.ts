@@ -40,6 +40,7 @@ function setup() {
 	const events: string[] = []
 	const handlers: TerminalSessionHandlers = {
 		onBytes: (bytes) => events.push(`bytes:${new TextDecoder().decode(bytes)}`),
+		onStarting: (detail) => events.push(`starting:${detail}`),
 		onOpen: (control) => events.push(control.t),
 		onReconnecting: (attempt) => events.push(`reconnecting:${attempt}`),
 		onExited: (reason) => events.push(`exited:${reason}`),
@@ -91,6 +92,19 @@ describe('openTerminalSession', () => {
 		session.restart()
 		expect(events).toEqual(['opened', 'bytes:$ '])
 		expect(first.calls).toEqual(['send:ls\r', 'resize:100x30', 'restart'])
+	})
+
+	it('reports a starting sandbox, and reattaches only to it after a drop', async () => {
+		const { events, attempt } = setup()
+		const first = await attempt(0)
+		first.handlers.onControl({ t: 'starting', detail: 'Starting VM devflow-shared…' })
+		first.handlers.onClose({ code: 1006, reason: '' })
+		expect(events).toEqual(['starting:Starting VM devflow-shared…', 'reconnecting:1'])
+		await vi.advanceTimersByTimeAsync(1_000)
+		const second = await attempt(1)
+		expect(second.target.attachOnly).toBe(true)
+		second.handlers.onControl(opened)
+		expect(events.at(-1)).toBe('opened')
 	})
 
 	it('reconnects with backoff after a drop and reattaches only, at the current size', async () => {

@@ -57,6 +57,14 @@ export const ClientControlSchema = z.discriminatedUnion('t', [
 export type ClientControl = z.infer<typeof ClientControlSchema>
 
 // relay → client
+/**
+ * The shell is on its way but its sandbox isn't up yet (a VM booting); `detail` says what is
+ * happening, e.g. "Starting VM devflow-task-…". `opened` follows, or `exited` if it never comes up.
+ */
+export const StartingControlSchema = z.strictObject({
+	t: z.literal('starting'),
+	detail: z.string().max(500),
+})
 /** A fresh shell started on this channel. */
 export const OpenedControlSchema = z.strictObject({
 	t: z.literal('opened'),
@@ -72,6 +80,7 @@ export const ExitedControlSchema = z.strictObject({
 	reason: z.string(),
 })
 export const ServerControlSchema = z.discriminatedUnion('t', [
+	StartingControlSchema,
 	OpenedControlSchema,
 	AttachControlSchema,
 	ExitedControlSchema,
@@ -105,6 +114,7 @@ export const HostCloseSchema = z.strictObject({ t: z.literal('close'), id: Termi
 export const HostDetachSchema = z.strictObject({ t: z.literal('detach'), id: TerminalChannelIdSchema })
 /** End the channel's shell and start a fresh one on every channel attached to it. */
 export const HostRestartSchema = z.strictObject({ t: z.literal('restart'), id: TerminalChannelIdSchema })
+export const HostStartingSchema = StartingControlSchema.extend({ id: TerminalChannelIdSchema })
 export const HostOpenedSchema = OpenedControlSchema.extend({ id: TerminalChannelIdSchema })
 export const HostAttachSchema = AttachControlSchema.extend({ id: TerminalChannelIdSchema })
 export const HostExitedSchema = ExitedControlSchema.extend({ id: TerminalChannelIdSchema })
@@ -114,6 +124,7 @@ export const HostControlSchema = z.discriminatedUnion('t', [
 	HostCloseSchema,
 	HostDetachSchema,
 	HostRestartSchema,
+	HostStartingSchema,
 	HostOpenedSchema,
 	HostAttachSchema,
 	HostExitedSchema,

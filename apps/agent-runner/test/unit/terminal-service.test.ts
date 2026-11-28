@@ -3,7 +3,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { agentEnvironment } from '@/devflow/agent-env'
 import type { Pty, PtySpawner, PtySpawnOptions } from '@/devflow/terminal/pty'
-import { expandWorkingDirectory, resolveTerminalCommand } from '@/devflow/terminal/terminal-command'
+import {
+	expandWorkingDirectory,
+	resolveTerminalCommand,
+	type TerminalVmLease,
+	type TerminalVmSources,
+} from '@/devflow/terminal/terminal-command'
 import { type TerminalEnvSources, terminalEnvironment } from '@/devflow/terminal/terminal-env'
 import { terminalDaemonUrl } from '@/devflow/terminal/terminal-link'
 import {
@@ -12,6 +17,7 @@ import {
 	type TerminalSources,
 	terminalIdleTimeoutMs,
 } from '@/devflow/terminal/terminal-service'
+import { SHARED_VM, taskVmName, VmBusyError, type VmLeaseInput, vmNameFor } from '@/devflow/vm-sandbox'
 
 const HOST = 'host-1'
 const TASK = '0193a3d9-0000-7000-8000-000000000001'
@@ -92,6 +98,58 @@ function fakeEnvironment(options: { account?: boolean; fail?: Error; prepare?: P
 	return { sources, calls, held }
 }
 
+/** A VM manager that records each lease, what it ran, and what it cleaned up and released. */
+function fakeVms(options: { fail?: Error; acquire?: Promise<void> } = {}) {
+	const calls: string[] = []
+	const inputs: VmLeaseInput[] = []
+	const leases: Array<TerminalVmLease & { released: boolean; env?: Readonly<Record<string, string>> }> = []
+	const sources: TerminalVmSources = {
+		agentPaths: async ({ agent }) => {
+			calls.push(`paths:${agent}`)
+			return { paths: ['/plugins/rpi', '/artifacts'], workflowPluginPath: '/plugins/rpi' }
+		},
+		acquire: async (input) => {
+			inputs.push(input)
+			calls.push('acquire')
+			await options.acquire
+			if (options.fail) throw options.fail
+			const name = vmNameFor(input)
+			const lease: (typeof leases)[number] = {
+				name,
+				released: false,
+				terminalCommand: ({ cwd, env }) => {
+					lease.env = env
+					return {
+						argv: [
+							'limactl',
+							'shell',
+							`--workdir=${cwd}`,
+							name,
+							'--',
+							'devflow-exec',
+							'pid',
+							'env',
+							'bash',
+							'-l',
+						],
+						env: { PATH: '/lima/bin', TERM: env.TERM ?? '' },
+						cleanup: () => calls.push('cleanup'),
+					}
+				},
+				release: () => {
+					lease.released = true
+					calls.push('release')
+				},
+			}
+			leases.push(lease)
+			return lease
+		},
+	}
+	/** Leases acquired and not yet released. */
+	const held = () => leases.filter((lease) => !lease.released).length
+	return { sources, calls, inputs, leases, held }
+}
+
 type SessionRow = NonNullable<ReturnType<TerminalSources['sessions']['get']>>
 type TaskRow = NonNullable<ReturnType<TerminalSources['tasks']['get']>>
 type TaskChanges = Parameters<Parameters<TerminalSources['tasks']['subscribeChanges']>[0]>[0]
@@ -105,6 +163,7 @@ function setup(
 		idleTimeoutMs?: number
 		replayBytes?: number
 		environment?: ReturnType<typeof fakeEnvironment>
+		vms?: ReturnType<typeof fakeVms>
 	} = {},
 ) {
 	const sessions = options.sessions ?? [
@@ -114,6 +173,7 @@ function setup(
 	const sent: TerminalOutbound[] = []
 	const { spawner, spawned } = fakeSpawner(options.fail)
 	const environment = options.environment ?? fakeEnvironment()
+	const vms = options.vms ?? fakeVms()
 	const watchers = new Set<(changes: TaskChanges) => void>()
 	/** Archive a task the way sync would: the row changes, and subscribers hear about it. */
 	const archive = (taskId: string) => {
@@ -135,6 +195,7 @@ function setup(
 		spawner,
 		send: (frame) => sent.push(frame),
 		environment: environment.sources,
+		vms: vms.sources,
 		inheritedEnv: INHERITED_ENV,
 		hostDefaultSandbox: options.hostDefaultSandbox ?? 'none',
 		homeDirectory: '/home/u',
@@ -150,7 +211,7 @@ function setup(
 			.map((frame) => decodeChannelFrame(frame))
 			.filter((frame) => frame?.id === id)
 			.map((frame) => new TextDecoder().decode(frame?.bytes))
-	return { service, spawned, sent, controls, frames, output, archive, watchers, environment }
+	return { service, spawned, sent, controls, frames, output, archive, watchers, environment, vms }
 }
 
 const bytes = (text: string) => new TextEncoder().encode(text)
@@ -215,15 +276,12 @@ describe('TerminalService', () => {
 		expect(unknown.controls()[0]).toMatchObject({ t: 'exited', reason: 'session not found on this host' })
 	})
 
-	it.each(['docker', 'vm-shared', 'vm-task'] as const)(
-		'answers unsupported sandbox for a %s task',
-		async (sandbox) => {
-			const { service, spawned, controls } = setup({ tasks: { [TASK]: { sandbox } } })
-			await service.open(open())
-			expect(spawned).toHaveLength(0)
-			expect(controls()).toEqual([{ t: 'exited', id: CHANNEL, code: null, reason: 'unsupported sandbox' }])
-		},
-	)
+	it('answers unsupported sandbox for a docker task', async () => {
+		const { service, spawned, controls } = setup({ tasks: { [TASK]: { sandbox: 'docker' } } })
+		await service.open(open())
+		expect(spawned).toHaveLength(0)
+		expect(controls()).toEqual([{ t: 'exited', id: CHANNEL, code: null, reason: 'unsupported sandbox' }])
+	})
 
 	it('follows the host default for a task without its own sandbox', async () => {
 		const { service, controls } = setup({ tasks: { [TASK]: { sandbox: null } }, hostDefaultSandbox: 'docker' })
@@ -650,6 +708,199 @@ describe('TerminalService environment', () => {
 		const { service } = setup({ environment, tasks: { [TASK]: { sandbox: 'docker' } } })
 		await service.open(open())
 		expect(environment.calls).toEqual([])
+	})
+})
+
+describe('TerminalService in a VM', () => {
+	afterEach(() => {
+		vi.useRealTimers()
+	})
+
+	// A fresh row per test: archiving one changes it in place.
+	const vmTask = () => ({ [TASK]: { sandbox: 'vm-task' as const, vm_cpus: 8, vm_memory_gib: 16 } })
+
+	it("says the VM is starting, then runs bash -l in it under a lease with the agent's mounts and env", async () => {
+		const terminal = setup({ tasks: vmTask(), environment: fakeEnvironment({ account: true }) })
+		await terminal.service.open(open())
+		const vm = taskVmName(TASK)
+		expect(terminal.controls()).toEqual([
+			{ t: 'starting', id: CHANNEL, detail: `Starting VM ${vm}…` },
+			{ t: 'opened', id: CHANNEL, kind: 'vm-task', cwd: '/work/tree', target: 'vm' },
+		])
+		const [pty] = terminal.spawned
+		expect(pty?.argv).toEqual([
+			'limactl',
+			'shell',
+			'--workdir=/work/tree',
+			vm,
+			'--',
+			'devflow-exec',
+			'pid',
+			'env',
+			'bash',
+			'-l',
+		])
+		// limactl itself gets the lease's env; the agent's reaches the shell through the VM's env file.
+		expect(pty?.options.env).toEqual({ PATH: '/lima/bin', TERM: 'xterm-256color' })
+		expect(terminal.vms.leases[0]?.env).toMatchObject({
+			...GITHUB_ENV,
+			PWD: '/work/tree',
+			TERM: 'xterm-256color',
+			COLORTERM: 'truecolor',
+		})
+		// A VM guest keeps its own HOME, as the agent's does.
+		expect(terminal.vms.leases[0]?.env).not.toHaveProperty('HOME')
+		// The same VM, size and mounts the session's Claude run asks for.
+		const [input] = terminal.vms.inputs
+		expect(input).toMatchObject({
+			scope: 'task',
+			taskId: TASK,
+			resources: { cpus: 8, memoryGiB: 16 },
+			workflowPluginPath: '/plugins/rpi',
+		})
+		expect(input?.paths).toEqual(
+			expect.arrayContaining(['/work/tree', '/plugins/rpi', '/artifacts', GITHUB_ENV.GH_CONFIG_DIR]),
+		)
+		expect(terminal.vms.calls).toEqual(['paths:claude', 'acquire'])
+		expect(terminal.environment.calls[0]).toBe(`prepare:${SESSION}:sandbox`)
+	})
+
+	it('uses the shared VM for a task that follows a `vm` host default', async () => {
+		const terminal = setup({ tasks: { [TASK]: { sandbox: null } }, hostDefaultSandbox: 'vm' })
+		await terminal.service.open(open())
+		expect(terminal.vms.inputs[0]?.scope).toBe('shared')
+		expect(terminal.controls()[0]).toEqual({ t: 'starting', id: CHANNEL, detail: `Starting VM ${SHARED_VM}…` })
+		expect(terminal.controls()[1]).toMatchObject({ t: 'opened', kind: 'vm-shared', target: 'vm' })
+	})
+
+	it("asks for a Codex session's VM mounts", async () => {
+		const terminal = setup({
+			tasks: vmTask(),
+			sessions: [
+				{
+					id: SESSION,
+					task_id: TASK,
+					host_id: HOST,
+					working_directory: '/work/tree',
+					coding_agent: 'codelayer',
+				},
+			],
+		})
+		await terminal.service.open(open())
+		expect(terminal.vms.calls[0]).toBe('paths:codex')
+		expect(terminal.vms.inputs[0]?.paths).toEqual(expect.arrayContaining(['/plugins/rpi', '/artifacts']))
+	})
+
+	it.each([
+		['closed', (t: ReturnType<typeof setup>) => t.service.close(CHANNEL)],
+		['exits', (t: ReturnType<typeof setup>) => t.spawned[0]?.options.onExit(0)],
+		['is archived', (t: ReturnType<typeof setup>) => t.archive(TASK)],
+		['is shut down', (t: ReturnType<typeof setup>) => t.service.shutdown()],
+	])('cleans up and releases the VM lease when the shell is %s', async (_, end) => {
+		const terminal = setup({ tasks: vmTask(), environment: fakeEnvironment({ account: true }) })
+		await terminal.service.open(open())
+		expect(terminal.vms.held()).toBe(1)
+		end(terminal)
+		expect(terminal.vms.held()).toBe(0)
+		expect(terminal.vms.calls.slice(-2)).toEqual(['cleanup', 'release'])
+		expect(terminal.environment.held()).toBe(0)
+	})
+
+	it('releases the VM lease when the shell idles out, and only then', async () => {
+		vi.useFakeTimers()
+		const terminal = setup({ tasks: vmTask() })
+		await terminal.service.open(open())
+		terminal.service.detach(CHANNEL)
+		await vi.advanceTimersByTimeAsync(IDLE_MS - 1)
+		expect(terminal.vms.held()).toBe(1)
+		await vi.advanceTimersByTimeAsync(1)
+		expect(terminal.vms.held()).toBe(0)
+	})
+
+	it('holds one lease per shell: a reattach keeps it, a restart trades it for a new one', async () => {
+		const terminal = setup({ tasks: vmTask() })
+		await terminal.service.open(open())
+		terminal.service.detach(CHANNEL)
+		await terminal.service.open(open({ id: SECOND }))
+		expect(terminal.vms.leases).toHaveLength(1)
+
+		terminal.service.restart(SECOND)
+		expect(terminal.vms.leases[0]?.released).toBe(true)
+		await vi.waitFor(() => expect(terminal.spawned).toHaveLength(2))
+		expect(terminal.vms.leases).toHaveLength(2)
+		expect(terminal.vms.held()).toBe(1)
+		expect(terminal.controls().filter((control) => control.t === 'starting')).toHaveLength(2)
+	})
+
+	it("ends with VmBusyError's message, and holds nothing", async () => {
+		const busy = new VmBusyError(
+			`VM ${taskVmName(TASK)} does not mount /elsewhere and other sessions are using it; retry once they finish`,
+		)
+		const terminal = setup({
+			tasks: vmTask(),
+			vms: fakeVms({ fail: busy }),
+			environment: fakeEnvironment({ account: true }),
+		})
+		await terminal.service.open(open())
+		expect(terminal.spawned).toHaveLength(0)
+		expect(terminal.controls()).toEqual([
+			{ t: 'starting', id: CHANNEL, detail: `Starting VM ${taskVmName(TASK)}…` },
+			{ t: 'exited', id: CHANNEL, code: null, reason: busy.message },
+		])
+		expect(terminal.environment.held()).toBe(0)
+		expect(terminal.service.size).toBe(0)
+	})
+
+	it('releases the lease of a shell closed while its VM was starting', async () => {
+		let ready = () => {}
+		const vms = fakeVms({
+			acquire: new Promise<void>((resolve) => {
+				ready = resolve
+			}),
+		})
+		const terminal = setup({ tasks: vmTask(), vms })
+		const opening = terminal.service.open(open())
+		await vi.waitFor(() => expect(vms.inputs).toHaveLength(1))
+		terminal.service.close(CHANNEL)
+		ready()
+		await opening
+		expect(terminal.spawned).toHaveLength(0)
+		expect(vms.leases).toHaveLength(1)
+		expect(vms.held()).toBe(0)
+	})
+
+	it('tells a channel that attaches while the VM starts, then opens the shell for both', async () => {
+		let ready = () => {}
+		const vms = fakeVms({
+			acquire: new Promise<void>((resolve) => {
+				ready = resolve
+			}),
+		})
+		const terminal = setup({ tasks: vmTask(), vms })
+		const opening = terminal.service.open(open())
+		await vi.waitFor(() => expect(vms.inputs).toHaveLength(1))
+		await terminal.service.open(open({ id: SECOND }))
+		ready()
+		await opening
+		const detail = `Starting VM ${taskVmName(TASK)}…`
+		expect(terminal.controls()).toEqual([
+			{ t: 'starting', id: CHANNEL, detail },
+			{ t: 'starting', id: SECOND, detail },
+			{ t: 'opened', id: CHANNEL, kind: 'vm-task', cwd: '/work/tree', target: 'vm' },
+			{ t: 'opened', id: SECOND, kind: 'vm-task', cwd: '/work/tree', target: 'vm' },
+		])
+		expect(vms.leases).toHaveLength(1)
+	})
+
+	it('cleans up and releases the lease when the shell cannot start', async () => {
+		const terminal = setup({ tasks: vmTask(), fail: new Error('ENOENT: limactl') })
+		await terminal.service.open(open())
+		expect(terminal.controls().at(-1)).toMatchObject({
+			t: 'exited',
+			reason: 'could not start the shell: ENOENT: limactl',
+		})
+		expect(terminal.vms.calls.slice(-2)).toEqual(['cleanup', 'release'])
+		expect(terminal.vms.held()).toBe(0)
 	})
 })
 

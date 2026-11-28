@@ -108,6 +108,8 @@ type Opened = Extract<ServerControl, { t: 'opened' | 'attach' }>
 /** What a terminal session tells the pane. */
 export interface TerminalSessionHandlers {
 	onBytes(bytes: Uint8Array): void
+	/** The shell's sandbox is still coming up (a VM booting); `detail` says what is happening. */
+	onStarting?(detail: string): void
 	/**
 	 * A shell is on the line: a fresh one (`opened`) or a running one reattached (`attach`, whose
 	 * recent output follows as bytes). Either way the screen should start over.
@@ -203,6 +205,12 @@ export function openTerminalSession(options: TerminalSessionOptions): TerminalSe
 					},
 					onControl: (control) => {
 						if (!current()) return
+						// A shell is on its way: a drop now is worth reattaching to, like one to a running shell.
+						if (control.t === 'starting') {
+							live = true
+							handlers.onStarting?.(control.detail)
+							return
+						}
 						if (control.t !== 'exited') {
 							failures = 0
 							live = true

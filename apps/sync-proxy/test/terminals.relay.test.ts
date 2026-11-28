@@ -205,6 +205,23 @@ describe('terminal relay', () => {
 		expect(await serverMessage(clientInbox)).toEqual({ t: 'attach', kind: 'none', cwd: '/w', target: 'host' })
 	})
 
+	it('passes a starting sandbox through to the client before the shell opens', async () => {
+		const daemon = await connectDaemon()
+		const daemonInbox = record(daemon)
+		const client = await connectClient()
+		const clientInbox = record(client)
+		const { id } = await hostMessage(daemonInbox, 'open')
+		daemon.send(JSON.stringify({ t: 'starting', id, detail: 'Starting VM devflow-shared…' } satisfies HostControl))
+		expect(await serverMessage(clientInbox)).toEqual({ t: 'starting', detail: 'Starting VM devflow-shared…' })
+		daemon.send(
+			JSON.stringify({ t: 'opened', id, kind: 'vm-shared', cwd: '/w', target: 'vm' } satisfies HostControl),
+		)
+		const opened = await clientInbox.until(() =>
+			clientInbox.texts.map(parseServerControl).find((message) => message?.t === 'opened'),
+		)
+		expect(opened).toEqual({ t: 'opened', kind: 'vm-shared', cwd: '/w', target: 'vm' })
+	})
+
 	it('asks the daemon to reattach only, for a client reconnecting with attach=only', async () => {
 		const daemon = await connectDaemon()
 		const daemonInbox = record(daemon)
