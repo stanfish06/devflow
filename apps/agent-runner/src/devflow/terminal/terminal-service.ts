@@ -14,14 +14,17 @@ import type { Pty, PtySpawner } from './pty'
 import { RingBuffer } from './ring-buffer'
 import {
 	acquireTerminalVm,
+	AGENT_RUN_ENDED,
+	chooseTerminalContainer,
+	daemonTerminalDockerSources,
 	daemonTerminalVmSources,
 	expandWorkingDirectory,
 	type ResolvedTerminalCommand,
 	resolveTerminalCommand,
+	type TerminalContainer,
+	type TerminalDockerSources,
 	type TerminalVmLease,
 	type TerminalVmSources,
-	terminalSupports,
-	UNSUPPORTED_SANDBOX,
 } from './terminal-command'
 import { type PreparedTerminalEnvironment, prepareTerminalEnvironment, type TerminalEnvSources } from './terminal-env'
 
@@ -70,6 +73,8 @@ export interface TerminalServiceDeps {
 	readonly environment: TerminalEnvSources
 	/** Where a VM task's shell gets its VM; defaults to the daemon's VM manager. */
 	readonly vms?: TerminalVmSources
+	/** Where a Docker task's shell finds its container; defaults to the host's docker CLI. */
+	readonly docker?: TerminalDockerSources
 	/** The daemon's environment; defaults to `process.env`. */
 	readonly inheritedEnv?: Readonly<Record<string, string | undefined>>
 	/** The host's DEVFLOW_AGENT_SANDBOX, for a task without its own sandbox. */
@@ -90,6 +95,7 @@ export const TERMINAL_END = {
 	archived: 'task archived',
 	stopped: 'daemon stopped',
 	gone: 'terminal ended',
+	agentRunEnded: AGENT_RUN_ENDED,
 } as const
 
 const DEFAULT_IDLE_MINUTES = 30
@@ -119,7 +125,7 @@ interface TerminalEntry {
 	environment: PreparedTerminalEnvironment | null
 	/** A VM task's hold on its VM, so it never idle-stops under the shell; released when the shell ends. */
 	lease: TerminalVmLease | null
-	/** Removes what starting the shell staged on the host (a VM's env file). */
+	/** Removes what starting the shell staged on the host (a VM's env file, a fresh container). */
 	cleanup: (() => void) | null
 	/** What the shell is waiting on before it can start (a VM booting), for channels that attach meanwhile. */
 	starting: string | null
@@ -157,6 +163,10 @@ const errorMessage = (error: unknown) => (error instanceof Error ? error.message
  *
  * A VM task's shell holds a lease on its VM from before it starts until it ends, so the VM is woken
  * for it (channels hear `starting` meanwhile) and is never idle-stopped under it.
+ *
+ * A Docker task's shell joins the agent's running container with `docker exec`, or starts a fresh
+ * container from the agent's spec when no run is live (removed when the shell ends). A shell in the
+ * agent's container ends with `agent run ended` when that container goes away under it.
  */
 export class TerminalService {
 	private readonly entries = new Map<string, TerminalEntry>()
@@ -164,10 +174,12 @@ export class TerminalService {
 	private readonly idleTimeoutMs: number
 	private readonly archiveWatch: { unsubscribe(): void }
 	private readonly vms: TerminalVmSources
+	private readonly docker: TerminalDockerSources
 
 	constructor(private readonly deps: TerminalServiceDeps) {
 		this.idleTimeoutMs = deps.idleTimeoutMs ?? terminalIdleTimeoutMs()
 		this.vms = deps.vms ?? daemonTerminalVmSources(deps.homeDirectory)
+		this.docker = deps.docker ?? daemonTerminalDockerSources(deps.homeDirectory)
 		this.archiveWatch = deps.collections.tasks.subscribeChanges(
 			(changes) => {
 				for (const { value } of changes) if (value.archived) this.endTask(value.id, TERMINAL_END.archived)
@@ -435,11 +447,6 @@ export class TerminalService {
 			return
 		}
 
-		if (!terminalSupports(kind)) {
-			this.end(entry, UNSUPPORTED_SANDBOX, null)
-			return
-		}
-
 		const cwd = expandWorkingDirectory(session.working_directory, this.deps.homeDirectory)
 		let environment: PreparedTerminalEnvironment
 		try {
@@ -491,9 +498,35 @@ export class TerminalService {
 			entry.lease = lease
 		}
 
+		// A Docker task's (Claude) shell runs in the agent's container, or a fresh one from its spec.
+		let container: TerminalContainer | undefined
+		if (kind === 'docker' && environment.agent === 'claude') {
+			try {
+				container = await chooseTerminalContainer(this.docker, {
+					taskId: entry.taskId,
+					sessionId: session.id,
+					cwd,
+					githubEnv: environment.githubEnv,
+				})
+			} catch (error) {
+				logger.warn({ error, taskId: entry.taskId }, 'Could not choose a container for a task terminal')
+				if (current()) this.end(entry, errorMessage(error), null)
+				return
+			}
+			// Closed, ended or restarted while docker answered; a fresh container isn't started yet.
+			if (!current()) return
+		}
+
 		let command: ResolvedTerminalCommand
 		try {
-			command = resolveTerminalCommand({ kind, cwd, env: environment.env, lease })
+			command = resolveTerminalCommand({
+				kind,
+				cwd,
+				env: environment.env,
+				lease,
+				container,
+				agent: environment.agent,
+			})
 		} catch (error) {
 			logger.warn({ error, taskId: entry.taskId }, 'Could not prepare a task terminal command')
 			this.end(entry, `could not start the shell: ${errorMessage(error)}`, null)
@@ -520,7 +553,21 @@ export class TerminalService {
 				onExit: (code) => {
 					if (entry.pty !== pty) return
 					entry.pty = null
-					this.end(entry, code === null ? 'shell killed' : 'shell exited', code)
+					const reason = code === null ? 'shell killed' : 'shell exited'
+					if (container?.kind !== 'agent') {
+						this.end(entry, reason, code)
+						return
+					}
+					// `docker exec` also ends when the agent's container does: say so, so the user
+					// knows a reconnect lands in a fresh container (or the next run's).
+					void container.running().then(
+						(running) => {
+							if (current()) this.end(entry, running ? reason : TERMINAL_END.agentRunEnded, code)
+						},
+						() => {
+							if (current()) this.end(entry, reason, code)
+						},
+					)
 				},
 			})
 		} catch (error) {

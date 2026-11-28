@@ -19,6 +19,18 @@ export type TerminalStatus =
 	| { readonly state: 'reconnecting'; readonly opened: Opened | null }
 	| { readonly state: 'exited'; readonly reason: string }
 
+/**
+ * Where the shell runs, for the header: the host, the task's VM, or for a Docker task which
+ * container (the agent's running one, or a fresh one while the agent is idle).
+ */
+export function terminalWhere(opened: Opened): string {
+	if (opened.kind === 'docker') return opened.target
+	return opened.kind === 'none' ? opened.target : opened.kind
+}
+
+/** Said when a Docker task's agent container went away under its shell. */
+const AGENT_RUN_ENDED = 'agent run ended'
+
 /** What the header's buttons drive. */
 interface TerminalControls {
 	restart(): void
@@ -57,9 +69,7 @@ export function TerminalPane({
 		<>
 			<header className="term-head">
 				<span className="t">Terminal</span>
-				{opened ? (
-					<span className="term-kind">{opened.kind === 'none' ? opened.target : opened.kind}</span>
-				) : null}
+				{opened ? <span className="term-kind">{terminalWhere(opened)}</span> : null}
 				<span className="meta" title={meta}>
 					{meta}
 				</span>
@@ -247,7 +257,16 @@ function TerminalView({
 			{status.state === 'exited' ? (
 				<div className="term-banner" role="status">
 					<span className="t">{status.reason}</span>
-					<button type="button" className="btn sm" onClick={() => controls.current?.reconnect()}>
+					<button
+						type="button"
+						className="btn sm"
+						title={
+							status.reason === AGENT_RUN_ENDED
+								? "Open a new shell: in a fresh container, or in the agent's next run if one has started"
+								: 'Open a new shell'
+						}
+						onClick={() => controls.current?.reconnect()}
+					>
 						Reconnect
 					</button>
 				</div>

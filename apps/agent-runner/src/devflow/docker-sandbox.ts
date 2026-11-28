@@ -30,7 +30,13 @@ export function isDockerSandboxEnabled(): boolean {
 }
 
 const IMAGE = process.env.DEVFLOW_AGENT_IMAGE ?? 'devflow-agent:latest'
-const CONTAINER_LABEL = 'devflow.agent=1'
+/** Every agent container carries this label (plus its task's and session's, see {@link agentContainerLabels}). */
+export const AGENT_CONTAINER_LABEL = 'devflow.agent=1'
+/** A task terminal's own container, started when no agent run is live. */
+export const TERMINAL_CONTAINER_LABEL = 'devflow.terminal=1'
+/** Label keys naming the task and session an agent container runs for, so a terminal can find it. */
+export const TASK_LABEL = 'devflow.task'
+export const SESSION_LABEL = 'devflow.session'
 
 export function sandboxClaudeConfigDir(): string {
 	return join(process.env.DEVFLOW_HOME ?? join(homedir(), '.devflow'), 'sandbox', 'claude')
@@ -71,9 +77,87 @@ function gitCommonDir(cwd: string): string | undefined {
 	return dir.length > 0 ? dir : undefined
 }
 
+/** What a sandbox container is started with. The agent and the terminal's fallback share it. */
+export interface DockerRunSpec {
+	/** `devflow-agent-<12hex>` for an agent, `devflow-term-<task12>-<suffix>` for a terminal. */
+	readonly name: string
+	readonly labels: readonly string[]
+	/** An agent's stdio is the SDK's pipe (`-i`); a terminal's is a PTY (`-it`). */
+	readonly tty: boolean
+	readonly cwd: string
+	/** Host paths, mounted at the same path. */
+	readonly mounts: readonly string[]
+	/** Variable names only: the docker CLI copies each value from its own env. */
+	readonly envKeys: readonly string[]
+	readonly command: readonly string[]
+	/** `uid:gid`; defaults to the daemon's own ({@link dockerUser}). */
+	readonly user?: string
+	readonly image?: string
+}
+
+/** The daemon's uid and gid, which every sandbox container runs as so files stay the user's. */
+export function dockerUser(): string {
+	return `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`
+}
+
+/** The `docker run` arguments (without `docker`) for a sandbox container. */
+export function dockerRunArgs(spec: DockerRunSpec): string[] {
+	return [
+		'run',
+		'--rm',
+		spec.tty ? '-it' : '-i',
+		'--name',
+		spec.name,
+		...spec.labels.flatMap((label) => ['--label', label]),
+		'--user',
+		spec.user ?? dockerUser(),
+		'--workdir',
+		spec.cwd,
+		...spec.mounts.flatMap((path) => ['--volume', `${path}:${path}`]),
+		// `-e KEY` copies the value from the docker CLI's environment, keeping secrets off argv.
+		...spec.envKeys.flatMap((key) => ['--env', key]),
+		spec.image ?? IMAGE,
+		...spec.command,
+	]
+}
+
+/** The labels an agent container carries: devflow's, and its task's and session's when it has them. */
+export function agentContainerLabels(input: {
+	readonly taskId?: string | null
+	readonly sessionId?: string | null
+}): string[] {
+	const labels = [AGENT_CONTAINER_LABEL]
+	if (input.taskId) labels.push(`${TASK_LABEL}=${input.taskId}`)
+	if (input.sessionId) labels.push(`${SESSION_LABEL}=${input.sessionId}`)
+	return labels
+}
+
+/** The host paths that exist, minus any nested inside another: what a container actually mounts. */
+export function existingMounts(paths: readonly (string | undefined)[]): string[] {
+	return outermost(paths.filter((path): path is string => !!path && existsSync(path)))
+}
+
+/**
+ * The docker CLI's own env: `env` (the values `--env KEY` copies into the container), then the host's
+ * PATH, HOME (for its context config) and DOCKER_* settings.
+ */
+export function dockerCliEnvironment(
+	env: Readonly<Record<string, string>>,
+	host: Readonly<Record<string, string | undefined>> = process.env,
+): Record<string, string> {
+	const result: Record<string, string> = { ...env }
+	if (host.PATH !== undefined) result.PATH = host.PATH
+	if (host.HOME !== undefined) result.HOME = host.HOME
+	for (const [key, value] of Object.entries(host))
+		if (key.startsWith('DOCKER_') && value !== undefined) result[key] = value
+	return result
+}
+
 /**
  * Start `command` in a sandbox container with `mounts` at their host paths and only `env` passed
- * in. Returns the docker CLI child (stdio piped) and a function that stops the container.
+ * in. The container is labelled with the session's task and session, so the task's terminal can
+ * `docker exec` into it. Returns the docker CLI child (stdio piped) and a function that stops the
+ * container.
  */
 export function runInSandbox(input: {
 	readonly label: string
@@ -81,38 +165,23 @@ export function runInSandbox(input: {
 	readonly mounts: readonly (string | undefined)[]
 	readonly env: Record<string, string>
 	readonly command: readonly string[]
+	readonly taskId?: string | null
+	readonly sessionId?: string | null
 }): { readonly child: ChildProcess; readonly stop: () => void } {
-	const mounts = outermost(input.mounts.filter((path): path is string => !!path && existsSync(path)))
+	const mounts = existingMounts(input.mounts)
 	const name = `devflow-agent-${randomUUID().slice(0, 12)}`
-	const uid = process.getuid?.() ?? 1000
-	const gid = process.getgid?.() ?? 1000
-	const dockerArgs = [
-		'run',
-		'--rm',
-		'-i',
-		'--name',
+	const dockerArgs = dockerRunArgs({
 		name,
-		'--label',
-		CONTAINER_LABEL,
-		'--user',
-		`${uid}:${gid}`,
-		'--workdir',
-		input.cwd,
-		...mounts.flatMap((path) => ['--volume', `${path}:${path}`]),
-		// `-e KEY` copies the value from the docker CLI's environment, keeping secrets off argv.
-		...Object.keys(input.env).flatMap((key) => ['--env', key]),
-		IMAGE,
-		...input.command,
-	]
+		labels: agentContainerLabels(input),
+		tty: false,
+		cwd: input.cwd,
+		mounts,
+		envKeys: Object.keys(input.env),
+		command: input.command,
+	})
 	logger.info({ container: name, mounts, cwd: input.cwd }, `Starting ${input.label} in the devflow Docker sandbox`)
 	const child = spawn('docker', dockerArgs, {
-		// The docker CLI needs the host's PATH, HOME (for its context config) and DOCKER_* settings.
-		env: {
-			...input.env,
-			PATH: process.env.PATH,
-			HOME: process.env.HOME,
-			...Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith('DOCKER_'))),
-		},
+		env: dockerCliEnvironment(input.env),
 		stdio: ['pipe', 'pipe', 'pipe'],
 	})
 	// Killing the docker CLI does not stop the container; stop it by name.
@@ -222,6 +291,9 @@ export function createDockerSandboxSpawner(input: {
 	readonly mountPaths: readonly (string | undefined)[]
 	/** The session's GitHub credential directory, mounted and pointed at; null keeps the host login. */
 	readonly githubEnv?: GithubEnv | null
+	/** The session's task and the session, labelled on the container for the task's terminal. */
+	readonly taskId?: string | null
+	readonly sessionId?: string | null
 }): (options: SpawnOptions) => SpawnedProcess {
 	return (options) => {
 		const { cwd, mounts, env } = sandboxLaunch(options, input)
@@ -232,6 +304,8 @@ export function createDockerSandboxSpawner(input: {
 			mounts,
 			env,
 			command: ['claude', ...options.args],
+			taskId: input.taskId,
+			sessionId: input.sessionId,
 		})
 		child.stderr?.on('data', (chunk: Buffer) => process.stderr.write(`[sandbox] ${chunk.toString()}`))
 		options.signal?.addEventListener('abort', stop, { once: true })
@@ -247,15 +321,122 @@ export function createDockerSandboxSpawner(input: {
 /** Git directory shared by all worktrees of the repository at `cwd` (mounted so commits work). */
 export { gitCommonDir }
 
+/** What one docker CLI call printed, and how it ended (null: it didn't start, or timed out). */
+export interface DockerResult {
+	readonly status: number | null
+	readonly stdout: string
+	readonly stderr: string
+}
+
+/** Runs one docker CLI command; injected so tests can answer for docker. */
+export type DockerRunner = (args: readonly string[]) => Promise<DockerResult>
+
+const DOCKER_QUERY_TIMEOUT_MS = 15_000
+
+/** The host's docker CLI, without blocking the daemon's event loop. */
+export const dockerCli: DockerRunner = (args) =>
+	new Promise((resolve) => {
+		let stdout = ''
+		let stderr = ''
+		let settled = false
+		const settle = (result: DockerResult) => {
+			if (settled) return
+			settled = true
+			clearTimeout(timer)
+			resolve(result)
+		}
+		const child = spawn('docker', [...args], { env: dockerCliEnvironment({}), stdio: ['ignore', 'pipe', 'pipe'] })
+		const timer = setTimeout(() => {
+			child.kill('SIGKILL')
+			settle({ status: null, stdout, stderr: `docker ${args[0] ?? ''} timed out` })
+		}, DOCKER_QUERY_TIMEOUT_MS)
+		timer.unref?.()
+		child.stdout.on('data', (chunk: Buffer) => {
+			stdout += chunk.toString()
+		})
+		child.stderr.on('data', (chunk: Buffer) => {
+			stderr += chunk.toString()
+		})
+		child.on('error', (error) => settle({ status: null, stdout, stderr: error.message }))
+		child.on('close', (code) => settle({ status: code, stdout, stderr }))
+	})
+
+/** A running agent container, as `docker ps` lists it. */
+export interface AgentContainer {
+	readonly id: string
+	/** Its session label; empty for a container started before agent containers were labelled. */
+	readonly sessionId: string
+}
+
 /**
- * Remove agent containers left by a daemon that died without cleaning up (run at startup). Any
- * project can pick the Docker sandbox, so this runs whenever a docker CLI answers.
+ * Which of a task's running agent containers its terminal joins: the selected session's, else the
+ * most recently started one. `containers` is in `docker ps` order, newest first.
  */
-export function removeStaleSandboxContainers(): void {
-	const listed = spawnSync('docker', ['ps', '-aq', '--filter', `label=${CONTAINER_LABEL}`], { encoding: 'utf8' })
-	if (listed.status !== 0 || typeof listed.stdout !== 'string') return
-	const ids = listed.stdout.split('\n').filter(Boolean)
-	if (ids.length === 0) return
-	spawnSync('docker', ['rm', '-f', ...ids], { stdio: 'ignore' })
-	logger.info({ count: ids.length }, 'Removed stale devflow sandbox containers')
+export function pickAgentContainer(containers: readonly AgentContainer[], sessionId: string): AgentContainer | null {
+	return containers.find((container) => container.sessionId === sessionId) ?? containers[0] ?? null
+}
+
+/**
+ * The running agent container a task's terminal should `docker exec` into, or null when no agent
+ * run of the task is live. Fails when docker itself can't be asked.
+ */
+export async function findAgentContainer(
+	input: { readonly taskId: string; readonly sessionId: string },
+	run: DockerRunner = dockerCli,
+): Promise<string | null> {
+	const listed = await run([
+		'ps',
+		'--filter',
+		`label=${AGENT_CONTAINER_LABEL}`,
+		'--filter',
+		`label=${TASK_LABEL}=${input.taskId}`,
+		'--format',
+		`{{.ID}}\t{{.Label "${SESSION_LABEL}"}}`,
+	])
+	if (listed.status !== 0) {
+		throw new Error(
+			`Could not list the task's agent containers: ${listed.stderr.trim() || 'docker is not available'}`,
+		)
+	}
+	const containers = listed.stdout
+		.split('\n')
+		.map((line) => line.trim())
+		.filter(Boolean)
+		.map((line) => {
+			const [id = '', sessionId = ''] = line.split('\t')
+			return { id, sessionId }
+		})
+		.filter((container) => container.id.length > 0)
+	return pickAgentContainer(containers, input.sessionId)?.id ?? null
+}
+
+/** Whether `container` still runs; false once it has exited or been removed (`--rm`). */
+export async function containerRunning(container: string, run: DockerRunner = dockerCli): Promise<boolean> {
+	const inspected = await run(['inspect', '--format', '{{.State.Running}}', container])
+	return inspected.status === 0 && inspected.stdout.trim() === 'true'
+}
+
+/** Runs one docker CLI command synchronously (daemon start-up only). */
+export type SyncDockerRunner = (args: readonly string[]) => { readonly status: number | null; readonly stdout: string }
+
+const syncDockerCli: SyncDockerRunner = (args) => {
+	const result = spawnSync('docker', [...args], { encoding: 'utf8' })
+	return { status: result.status, stdout: typeof result.stdout === 'string' ? result.stdout : '' }
+}
+
+/**
+ * Remove sandbox containers left by a daemon that died without cleaning up (run at startup): agent
+ * containers, and task terminals' own containers. Any project can pick the Docker sandbox, so this
+ * runs whenever a docker CLI answers.
+ */
+export function removeStaleSandboxContainers(run: SyncDockerRunner = syncDockerCli): void {
+	const ids = new Set<string>()
+	for (const label of [AGENT_CONTAINER_LABEL, TERMINAL_CONTAINER_LABEL]) {
+		const listed = run(['ps', '-aq', '--filter', `label=${label}`])
+		if (listed.status !== 0) return
+		for (const id of listed.stdout.split('\n')) if (id.trim()) ids.add(id.trim())
+	}
+	if (ids.size === 0) return
+	run(['rm', '-f', ...ids])
+	logger.info({ count: ids.size }, 'Removed stale devflow sandbox containers')
 }

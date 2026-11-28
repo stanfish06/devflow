@@ -139,6 +139,21 @@ describe('TerminalPane', () => {
 		expect(sessions[0]?.reconnect).toHaveBeenCalledOnce()
 	})
 
+	it("shows which container a Docker task's shell is in, and reconnects after the agent run ended", async () => {
+		await openPane()
+		await vi.waitFor(() => expect(sessions).toHaveLength(1))
+		relay().onOpen({ t: 'opened', kind: 'docker', cwd: '/work/tree', target: 'agent container' })
+		expect(screen.getByText('agent container')).toHaveClass('term-kind')
+		relay().onExited('agent run ended')
+		expect(screen.getByRole('status')).toHaveTextContent('agent run ended')
+		const reconnect = screen.getByRole('button', { name: 'Reconnect' })
+		expect(reconnect).toHaveAttribute('title', expect.stringContaining('fresh container'))
+		fireEvent.click(reconnect)
+		expect(sessions[0]?.reconnect).toHaveBeenCalledOnce()
+		relay().onOpen({ t: 'opened', kind: 'docker', cwd: '/work/tree', target: 'fresh container (agent idle)' })
+		expect(screen.getByText('fresh container (agent idle)')).toHaveClass('term-kind')
+	})
+
 	it('restarts the shell from the header', async () => {
 		await openPane()
 		await vi.waitFor(() => expect(sessions).toHaveLength(1))

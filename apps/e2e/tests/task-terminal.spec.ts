@@ -213,3 +213,69 @@ test.describe('task terminal in a VM', () => {
 		await expect(pane).toBeHidden()
 	})
 })
+
+test.describe('task terminal in Docker', () => {
+	test.skip(
+		process.env.DEVFLOW_E2E_TERMINAL !== '1',
+		'Opens a real shell on the local daemon host: set DEVFLOW_E2E_TERMINAL=1',
+	)
+	test.skip(
+		spawnSync('docker', ['image', 'inspect', process.env.DEVFLOW_AGENT_IMAGE ?? 'devflow-agent:latest']).status !==
+			0,
+		'The devflow-agent image is not built (docker build -t devflow-agent:latest docker/devflow-agent)',
+	)
+
+	const dockerTaskId = randomUUID()
+	const dockerSessionId = randomUUID()
+	// Under the workspaces root, like a real task's worktree, so Docker (or Colima) can mount it.
+	const dockerWorktree = join(
+		process.env.DEVFLOW_HOME ?? join(homedir(), '.devflow'),
+		'workspaces',
+		`e2e-terminal-${dockerTaskId.slice(-12)}`,
+	)
+
+	test.beforeAll(async () => {
+		await expectStackUp()
+		mkdirSync(dockerWorktree, { recursive: true })
+		await seedTask({
+			taskId: dockerTaskId,
+			sessionId: dockerSessionId,
+			sandbox: 'docker',
+			worktree: dockerWorktree,
+		})
+	})
+
+	test.afterAll(async () => {
+		await removeTask(dockerTaskId)
+		// The terminal removes its container when the shell ends; this catches one a failed test left.
+		const leftover = spawnSync(
+			'docker',
+			['ps', '-aq', '--filter', `name=devflow-term-${dockerTaskId.replace(/-/g, '').slice(-12)}-`],
+			{ encoding: 'utf8' },
+		)
+		const ids = leftover.stdout?.split('\n').filter(Boolean) ?? []
+		if (ids.length > 0) spawnSync('docker', ['rm', '-f', ...ids])
+		rmSync(dockerWorktree, { recursive: true, force: true })
+	})
+
+	test("opens a shell in a fresh container from the agent's spec while the agent is idle", async ({ page }) => {
+		await page.goto(`/tasks/${dockerTaskId}?session=${dockerSessionId}`)
+		const pane = page.getByRole('region', { name: 'Terminal' })
+		await page.getByRole('button', { name: 'Terminal', exact: true }).click()
+		await expect(pane).toBeVisible()
+		await expect(pane.locator('.term-head .meta')).toHaveText(dockerWorktree, { timeout: 60_000 })
+		await expect(pane.locator('.term-head .term-kind')).toHaveText('fresh container (agent idle)')
+
+		await pane.getByRole('textbox', { name: 'Terminal input' }).focus()
+		await page.keyboard.type('pwd')
+		await page.keyboard.press('Enter')
+		await expect.poll(() => screenText(page), { timeout: 60_000 }).toContain(`\n${dockerWorktree}`)
+		// Inside a container, not on the host.
+		await page.keyboard.type('test -f /.dockerenv && echo in-$((20 + 3))-docker')
+		await page.keyboard.press('Enter')
+		await expect.poll(() => screenText(page), { timeout: 30_000 }).toContain('\nin-23-docker')
+
+		await pane.getByRole('button', { name: 'Close terminal' }).click()
+		await expect(pane).toBeHidden()
+	})
+})

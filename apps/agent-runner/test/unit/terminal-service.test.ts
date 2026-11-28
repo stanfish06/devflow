@@ -2,10 +2,21 @@ import { decodeChannelFrame, type HostControl, type HostOpen } from '@devflow/sc
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { agentEnvironment } from '@/devflow/agent-env'
+import {
+	AGENT_CONTAINER_LABEL,
+	agentContainerLabels,
+	type DockerResult,
+	type DockerRunner,
+	dockerRunArgs,
+	dockerUser,
+	TERMINAL_CONTAINER_LABEL,
+} from '@/devflow/docker-sandbox'
 import type { Pty, PtySpawner, PtySpawnOptions } from '@/devflow/terminal/pty'
 import {
 	expandWorkingDirectory,
 	resolveTerminalCommand,
+	type TerminalDockerSources,
+	terminalContainerName,
 	type TerminalVmLease,
 	type TerminalVmSources,
 } from '@/devflow/terminal/terminal-command'
@@ -150,6 +161,48 @@ function fakeVms(options: { fail?: Error; acquire?: Promise<void> } = {}) {
 	return { sources, calls, inputs, leases, held }
 }
 
+/**
+ * A docker CLI that answers `ps` with the task's running agent containers (newest first, as docker
+ * lists them), `inspect` with whether a container still runs, and records every call.
+ */
+function fakeDocker(
+	options: {
+		containers?: Array<{ id: string; sessionId: string }>
+		running?: boolean
+		psFailure?: string
+	} = {},
+) {
+	const calls: string[][] = []
+	const run: DockerRunner = async (args): Promise<DockerResult> => {
+		calls.push([...args])
+		switch (args[0]) {
+			case 'ps':
+				if (options.psFailure) return { status: 1, stdout: '', stderr: options.psFailure }
+				return {
+					status: 0,
+					stdout: (options.containers ?? []).map(({ id, sessionId }) => `${id}\t${sessionId}\n`).join(''),
+					stderr: '',
+				}
+			case 'inspect':
+				return options.running
+					? { status: 0, stdout: 'true\n', stderr: '' }
+					: { status: 1, stdout: '', stderr: 'Error: No such object' }
+			default:
+				return { status: 0, stdout: '', stderr: '' }
+		}
+	}
+	const mounts = ['/work/tree', '/sandbox/claude', '/plugins/rpi', '/repo/.git']
+	const mountInputs: unknown[] = []
+	const sources: TerminalDockerSources = {
+		run,
+		agentMounts: async (input) => {
+			mountInputs.push(input)
+			return mounts
+		},
+	}
+	return { sources, calls, mounts, mountInputs }
+}
+
 type SessionRow = NonNullable<ReturnType<TerminalSources['sessions']['get']>>
 type TaskRow = NonNullable<ReturnType<TerminalSources['tasks']['get']>>
 type TaskChanges = Parameters<Parameters<TerminalSources['tasks']['subscribeChanges']>[0]>[0]
@@ -164,6 +217,7 @@ function setup(
 		replayBytes?: number
 		environment?: ReturnType<typeof fakeEnvironment>
 		vms?: ReturnType<typeof fakeVms>
+		docker?: ReturnType<typeof fakeDocker>
 	} = {},
 ) {
 	const sessions = options.sessions ?? [
@@ -174,6 +228,7 @@ function setup(
 	const { spawner, spawned } = fakeSpawner(options.fail)
 	const environment = options.environment ?? fakeEnvironment()
 	const vms = options.vms ?? fakeVms()
+	const docker = options.docker ?? fakeDocker()
 	const watchers = new Set<(changes: TaskChanges) => void>()
 	/** Archive a task the way sync would: the row changes, and subscribers hear about it. */
 	const archive = (taskId: string) => {
@@ -196,6 +251,7 @@ function setup(
 		send: (frame) => sent.push(frame),
 		environment: environment.sources,
 		vms: vms.sources,
+		docker: docker.sources,
 		inheritedEnv: INHERITED_ENV,
 		hostDefaultSandbox: options.hostDefaultSandbox ?? 'none',
 		homeDirectory: '/home/u',
@@ -211,7 +267,7 @@ function setup(
 			.map((frame) => decodeChannelFrame(frame))
 			.filter((frame) => frame?.id === id)
 			.map((frame) => new TextDecoder().decode(frame?.bytes))
-	return { service, spawned, sent, controls, frames, output, archive, watchers, environment, vms }
+	return { service, spawned, sent, controls, frames, output, archive, watchers, environment, vms, docker }
 }
 
 const bytes = (text: string) => new TextEncoder().encode(text)
@@ -276,17 +332,10 @@ describe('TerminalService', () => {
 		expect(unknown.controls()[0]).toMatchObject({ t: 'exited', reason: 'session not found on this host' })
 	})
 
-	it('answers unsupported sandbox for a docker task', async () => {
-		const { service, spawned, controls } = setup({ tasks: { [TASK]: { sandbox: 'docker' } } })
-		await service.open(open())
-		expect(spawned).toHaveLength(0)
-		expect(controls()).toEqual([{ t: 'exited', id: CHANNEL, code: null, reason: 'unsupported sandbox' }])
-	})
-
 	it('follows the host default for a task without its own sandbox', async () => {
 		const { service, controls } = setup({ tasks: { [TASK]: { sandbox: null } }, hostDefaultSandbox: 'docker' })
 		await service.open(open())
-		expect(controls()[0]).toMatchObject({ t: 'exited', reason: 'unsupported sandbox' })
+		expect(controls()[0]).toMatchObject({ t: 'opened', kind: 'docker', target: 'fresh container (agent idle)' })
 	})
 
 	it('refuses a task that has not synced to this host', async () => {
@@ -702,13 +751,6 @@ describe('TerminalService environment', () => {
 		expect(spawned).toHaveLength(0)
 		expect(environment.held()).toBe(0)
 	})
-
-	it('prepares nothing for a sandbox the terminal does not support yet', async () => {
-		const environment = fakeEnvironment({ account: true })
-		const { service } = setup({ environment, tasks: { [TASK]: { sandbox: 'docker' } } })
-		await service.open(open())
-		expect(environment.calls).toEqual([])
-	})
 })
 
 describe('TerminalService in a VM', () => {
@@ -901,6 +943,236 @@ describe('TerminalService in a VM', () => {
 		})
 		expect(terminal.vms.calls.slice(-2)).toEqual(['cleanup', 'release'])
 		expect(terminal.vms.held()).toBe(0)
+	})
+})
+
+describe('TerminalService in Docker', () => {
+	const dockerTask = () => ({ [TASK]: { sandbox: 'docker' as const } })
+	const claudeSession = (overrides: Partial<SessionRow> = {}): SessionRow[] => [
+		{
+			id: SESSION,
+			task_id: TASK,
+			host_id: HOST,
+			working_directory: '/work/tree',
+			coding_agent: 'claude',
+			...overrides,
+		},
+	]
+	const execArgv = (container: string) => [
+		'docker',
+		'exec',
+		'-it',
+		'-e',
+		'TERM',
+		'-e',
+		'COLORTERM',
+		'--user',
+		dockerUser(),
+		'--workdir',
+		'/work/tree',
+		container,
+		'bash',
+		'-l',
+	]
+
+	it("joins the selected session's running agent container, even when another is newer", async () => {
+		const docker = fakeDocker({
+			containers: [
+				{ id: 'newer-run', sessionId: '0193a3d9-0000-7000-8000-00000000000a' },
+				{ id: 'this-session', sessionId: SESSION },
+			],
+		})
+		const terminal = setup({ tasks: dockerTask(), sessions: claudeSession(), docker })
+		await terminal.service.open(open())
+		expect(terminal.spawned[0]?.argv).toEqual(execArgv('this-session'))
+		// `docker exec` inherits the container's env; the CLI only carries the terminal variables.
+		expect(terminal.spawned[0]?.options.env).toMatchObject({ TERM: 'xterm-256color', COLORTERM: 'truecolor' })
+		expect(terminal.spawned[0]?.options.env).not.toHaveProperty('ANTHROPIC_API_KEY')
+		expect(terminal.controls()).toEqual([
+			{ t: 'opened', id: CHANNEL, kind: 'docker', cwd: '/work/tree', target: 'agent container' },
+		])
+		// Only the task's running agent containers are asked about, and the agent's mounts aren't needed.
+		expect(docker.calls[0]).toEqual([
+			'ps',
+			'--filter',
+			`label=${AGENT_CONTAINER_LABEL}`,
+			'--filter',
+			`label=devflow.task=${TASK}`,
+			'--format',
+			'{{.ID}}\t{{.Label "devflow.session"}}',
+		])
+		expect(docker.mountInputs).toHaveLength(0)
+	})
+
+	it("otherwise joins the task's most recently started agent container", async () => {
+		const docker = fakeDocker({
+			containers: [
+				{ id: 'newest', sessionId: '0193a3d9-0000-7000-8000-00000000000a' },
+				{ id: 'older', sessionId: '0193a3d9-0000-7000-8000-00000000000b' },
+			],
+		})
+		const terminal = setup({ tasks: dockerTask(), sessions: claudeSession(), docker })
+		await terminal.service.open(open())
+		expect(terminal.spawned[0]?.argv).toEqual(execArgv('newest'))
+	})
+
+	it("starts a fresh container from the agent's spec when no run is live", async () => {
+		const environment = fakeEnvironment({ account: true })
+		const docker = fakeDocker()
+		const terminal = setup({ tasks: dockerTask(), sessions: claudeSession({ effort: 'max' }), environment, docker })
+		await terminal.service.open(open())
+		const [pty] = terminal.spawned
+		const argv = pty?.argv ?? []
+		const name = argv[argv.indexOf('--name') + 1] ?? ''
+		expect(name).toMatch(new RegExp(`^devflow-term-${TASK.replace(/-/g, '').slice(-12)}-[0-9a-f]{8}$`))
+		expect(terminal.controls()).toEqual([
+			{ t: 'opened', id: CHANNEL, kind: 'docker', cwd: '/work/tree', target: 'fresh container (agent idle)' },
+		])
+		expect(docker.mountInputs).toEqual([
+			{ taskId: TASK, sessionId: SESSION, cwd: '/work/tree', githubEnv: GITHUB_ENV },
+		])
+
+		// The agent's env (Docker allowlist, its config HOME, the session's GitHub account) plus the terminal's.
+		const agentEnv = agentEnvironment({
+			agent: 'claude',
+			kind: 'docker',
+			inheritedEnv: INHERITED_ENV,
+			githubEnv: GITHUB_ENV,
+			commitAttributionEnv: COMMIT_ENV,
+			claudeOptions: { effortLevel: 'max' },
+		})
+		const envKeys = [...Object.keys(agentEnv), 'PWD', 'TERM', 'COLORTERM']
+		// What the agent's own run of the session would be started with, running `bash -l`.
+		const agentArgv = [
+			'docker',
+			...dockerRunArgs({
+				name: 'devflow-agent-0123456789ab',
+				labels: agentContainerLabels({ taskId: TASK, sessionId: SESSION }),
+				tty: false,
+				cwd: '/work/tree',
+				mounts: docker.mounts,
+				envKeys,
+				command: ['bash', '-l'],
+			}),
+		]
+		/** The argv without the name and labels, with a TTY or not. */
+		const spec = (args: readonly string[], tty: string) => {
+			const out: string[] = []
+			for (let i = 0; i < args.length; i++) {
+				if (args[i] === '--name' || args[i] === '--label') i++
+				else out.push(args[i] === tty ? '<tty>' : (args[i] ?? ''))
+			}
+			return out
+		}
+		expect(spec(argv, '-it')).toEqual(spec(agentArgv, '-i'))
+		expect(argv.join(' ')).toContain(`--label ${TERMINAL_CONTAINER_LABEL}`)
+		expect(argv).not.toContain(AGENT_CONTAINER_LABEL)
+		expect(argv.slice(1, 3)).toEqual(['run', '--rm'])
+		expect(argv).toContain('-it')
+		expect(argv).toEqual(expect.arrayContaining(docker.mounts.map((mount) => `${mount}:${mount}`)))
+
+		// Values reach the container through the CLI's env, never its argv.
+		expect(pty?.options.env).toMatchObject({
+			...GITHUB_ENV,
+			TERM: 'xterm-256color',
+			CLAUDE_CODE_EFFORT_LEVEL: 'max',
+		})
+		expect(argv.filter((arg) => arg.includes('='))).toEqual([TERMINAL_CONTAINER_LABEL])
+		expect(pty?.options.env).not.toHaveProperty('DEVFLOW_DAEMON_TOKEN_PRIVATE_KEY')
+		expect(environment.calls[0]).toBe(`prepare:${SESSION}:sandbox`)
+	})
+
+	it.each([
+		['closed', (t: ReturnType<typeof setup>) => t.service.close(CHANNEL)],
+		['exits', (t: ReturnType<typeof setup>) => t.spawned[0]?.options.onExit(0)],
+		['is shut down', (t: ReturnType<typeof setup>) => t.service.shutdown()],
+	])('removes the fresh container when the shell is %s', async (_, end) => {
+		const terminal = setup({ tasks: dockerTask(), sessions: claudeSession() })
+		await terminal.service.open(open())
+		const argv = terminal.spawned[0]?.argv ?? []
+		const name = argv[argv.indexOf('--name') + 1]
+		end(terminal)
+		expect(terminal.docker.calls.at(-1)).toEqual(['rm', '-f', name])
+	})
+
+	it('says `agent run ended` when the shell exits because the agent container went away', async () => {
+		const docker = fakeDocker({ containers: [{ id: 'agent-run', sessionId: SESSION }], running: false })
+		const terminal = setup({ tasks: dockerTask(), sessions: claudeSession(), docker })
+		await terminal.service.open(open())
+		terminal.spawned[0]?.options.onExit(137)
+		await vi.waitFor(() =>
+			expect(terminal.controls().at(-1)).toEqual({
+				t: 'exited',
+				id: CHANNEL,
+				code: 137,
+				reason: 'agent run ended',
+			}),
+		)
+		expect(docker.calls.at(-1)).toEqual(['inspect', '--format', '{{.State.Running}}', 'agent-run'])
+		expect(terminal.service.size).toBe(0)
+	})
+
+	it('says the shell exited when the agent container still runs', async () => {
+		const docker = fakeDocker({ containers: [{ id: 'agent-run', sessionId: SESSION }], running: true })
+		const terminal = setup({ tasks: dockerTask(), sessions: claudeSession(), docker })
+		await terminal.service.open(open())
+		terminal.spawned[0]?.options.onExit(0)
+		await vi.waitFor(() =>
+			expect(terminal.controls().at(-1)).toEqual({ t: 'exited', id: CHANNEL, code: 0, reason: 'shell exited' }),
+		)
+	})
+
+	it('keeps a restarted shell when the old one exits while its container is checked', async () => {
+		const docker = fakeDocker({ containers: [{ id: 'agent-run', sessionId: SESSION }], running: false })
+		const terminal = setup({ tasks: dockerTask(), sessions: claudeSession(), docker })
+		await terminal.service.open(open())
+		terminal.spawned[0]?.options.onExit(137)
+		terminal.service.restart(CHANNEL)
+		await vi.waitFor(() => expect(terminal.spawned).toHaveLength(2))
+		expect(terminal.controls().filter((control) => control.t === 'exited')).toHaveLength(0)
+		expect(terminal.service.size).toBe(1)
+	})
+
+	it('ends with why docker could not be asked, and holds nothing', async () => {
+		const environment = fakeEnvironment({ account: true })
+		const docker = fakeDocker({ psFailure: 'Cannot connect to the Docker daemon' })
+		const terminal = setup({ tasks: dockerTask(), sessions: claudeSession(), docker, environment })
+		await terminal.service.open(open())
+		expect(terminal.spawned).toHaveLength(0)
+		expect(terminal.controls()).toEqual([
+			{
+				t: 'exited',
+				id: CHANNEL,
+				code: null,
+				reason: "Could not list the task's agent containers: Cannot connect to the Docker daemon",
+			},
+		])
+		expect(environment.held()).toBe(0)
+	})
+
+	it("runs a Codex session's shell on the host, where its agent runs", async () => {
+		const docker = fakeDocker()
+		const terminal = setup({
+			tasks: dockerTask(),
+			sessions: [
+				{
+					id: SESSION,
+					task_id: TASK,
+					host_id: HOST,
+					working_directory: '/work/tree',
+					coding_agent: 'codelayer',
+				},
+			],
+			docker,
+		})
+		await terminal.service.open(open())
+		expect(terminal.spawned[0]?.argv).toEqual(['/bin/zsh', '-l'])
+		expect(terminal.controls()[0]).toMatchObject({ t: 'opened', kind: 'docker', target: 'host' })
+		expect(docker.calls).toEqual([])
+	})
+
+	it('names terminal containers after the task', () => {
+		expect(terminalContainerName(TASK, 'abcd1234')).toBe('devflow-term-000000000001-abcd1234')
 	})
 })
 

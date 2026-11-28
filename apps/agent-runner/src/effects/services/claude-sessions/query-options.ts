@@ -78,7 +78,8 @@ function sandboxSpawner(input: BuildClaudeQueryOptionsInput): Options['spawnClau
 	}
 	switch (input.sandbox.kind) {
 		case 'docker':
-			return createDockerSandboxSpawner(launch)
+			// Labelled with the task and session, so the task's terminal can join the agent's container.
+			return createDockerSandboxSpawner({ ...launch, taskId: input.session.task_id, sessionId: input.session.id })
 		case 'vm':
 			return createVmSandboxSpawner(input.sandbox.lease, launch)
 		case 'none':
