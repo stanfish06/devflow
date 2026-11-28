@@ -8,6 +8,8 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import type { ReactNode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { setTaskTerminalStatus } from '@/minimalist/lib/task-terminal'
+
 import { WiredTaskNavigation } from './WiredTaskNavigation'
 
 type NavigationSession = Pick<Session, 'id' | 'task_id' | 'title' | 'summary' | 'archived' | 'status' | 'labels'> &
@@ -353,6 +355,23 @@ describe('task terminal', () => {
 		expect(closeTaskSidebarOnNarrow).toHaveBeenCalled()
 		rerender(<WiredTaskNavigation taskId="task" terminal={{ open: true, available: true, toggle }} />)
 		expect(screen.getByRole('button', { name: 'Terminal' })).toHaveClass('sel')
+	})
+
+	it('says whether the shell is running or has exited', () => {
+		data.sessions = []
+		emptySessions()
+		render(<WiredTaskNavigation taskId="task" terminal={{ open: true, available: true, toggle: vi.fn() }} />)
+		const row = () =>
+			within(screen.getByRole('region', { name: 'Task views' })).getByRole('button', { name: /^Terminal/ })
+		expect(row().querySelector('.meta')).toBeNull()
+		act(() => setTaskTerminalStatus('task', 'running'))
+		expect(row().querySelector('.meta')).toHaveTextContent('running')
+		act(() => setTaskTerminalStatus('task', 'exited'))
+		expect(row().querySelector('.meta')).toHaveTextContent('exited')
+		act(() => setTaskTerminalStatus('other-task', 'running'))
+		expect(row().querySelector('.meta')).toHaveTextContent('exited')
+		act(() => setTaskTerminalStatus('task', null))
+		expect(row().querySelector('.meta')).toBeNull()
 	})
 
 	it('leaves the row out where there is no terminal to drive', () => {

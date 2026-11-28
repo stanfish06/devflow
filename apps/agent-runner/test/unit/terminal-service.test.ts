@@ -1,5 +1,5 @@
 import { decodeChannelFrame, type HostControl, type HostOpen } from '@devflow/schemas/zod/terminal/protocol'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { Pty, PtySpawner, PtySpawnOptions } from '@/devflow/terminal/pty'
 import {
@@ -8,13 +8,21 @@ import {
 	resolveTerminalCommand,
 } from '@/devflow/terminal/terminal-command'
 import { terminalDaemonUrl } from '@/devflow/terminal/terminal-link'
-import { type TerminalOutbound, TerminalService, type TerminalSources } from '@/devflow/terminal/terminal-service'
+import {
+	type TerminalOutbound,
+	TerminalService,
+	type TerminalSources,
+	terminalIdleTimeoutMs,
+} from '@/devflow/terminal/terminal-service'
 
 const HOST = 'host-1'
 const TASK = '0193a3d9-0000-7000-8000-000000000001'
 const OTHER_TASK = '0193a3d9-0000-7000-8000-000000000009'
 const SESSION = '0193a3d9-0000-7000-8000-000000000002'
 const CHANNEL = '0123456789abcdef0123456789abcdef'
+const SECOND = 'fedcba9876543210fedcba9876543210'
+const THIRD = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+const IDLE_MS = 60_000
 
 type FakePty = Pty & {
 	readonly argv: readonly string[]
@@ -50,6 +58,7 @@ function fakeSpawner(fail?: Error) {
 
 type SessionRow = NonNullable<ReturnType<TerminalSources['sessions']['get']>>
 type TaskRow = NonNullable<ReturnType<TerminalSources['tasks']['get']>>
+type TaskChanges = Parameters<Parameters<TerminalSources['tasks']['subscribeChanges']>[0]>[0]
 
 function setup(
 	options: {
@@ -57,6 +66,8 @@ function setup(
 		tasks?: Record<string, TaskRow>
 		fail?: Error
 		hostDefaultSandbox?: string
+		idleTimeoutMs?: number
+		replayBytes?: number
 	} = {},
 ) {
 	const sessions = options.sessions ?? [
@@ -65,10 +76,22 @@ function setup(
 	const tasks = options.tasks ?? { [TASK]: { sandbox: 'none' } }
 	const sent: TerminalOutbound[] = []
 	const { spawner, spawned } = fakeSpawner(options.fail)
+	const watchers = new Set<(changes: TaskChanges) => void>()
+	/** Archive a task the way sync would: the row changes, and subscribers hear about it. */
+	const archive = (taskId: string) => {
+		tasks[taskId] = { ...tasks[taskId], archived: true }
+		for (const watcher of watchers) watcher([{ value: { id: taskId, archived: true } }])
+	}
 	const service = new TerminalService({
 		collections: {
 			sessions: { get: (id) => sessions.find((session) => session.id === id) },
-			tasks: { get: (id) => tasks[id] },
+			tasks: {
+				get: (id) => tasks[id],
+				subscribeChanges: (callback) => {
+					watchers.add(callback)
+					return { unsubscribe: () => watchers.delete(callback) }
+				},
+			},
 		},
 		hostId: HOST,
 		spawner,
@@ -82,11 +105,21 @@ function setup(
 		hostDefaultSandbox: options.hostDefaultSandbox ?? 'none',
 		homeDirectory: '/home/u',
 		taskSyncTimeoutMs: 50,
+		idleTimeoutMs: options.idleTimeoutMs ?? IDLE_MS,
+		replayBytes: options.replayBytes,
 	})
 	const controls = () => sent.filter((frame): frame is HostControl => !(frame instanceof Uint8Array))
 	const frames = () => sent.filter((frame): frame is Uint8Array => frame instanceof Uint8Array)
-	return { service, spawned, sent, controls, frames }
+	/** The payloads framed for one channel, as text. */
+	const output = (id: string) =>
+		frames()
+			.map((frame) => decodeChannelFrame(frame))
+			.filter((frame) => frame?.id === id)
+			.map((frame) => new TextDecoder().decode(frame?.bytes))
+	return { service, spawned, sent, controls, frames, output, archive, watchers }
 }
+
+const bytes = (text: string) => new TextEncoder().encode(text)
 
 const open = (overrides: Partial<HostOpen> = {}): HostOpen => ({
 	t: 'open',
@@ -211,13 +244,16 @@ describe('TerminalService', () => {
 		expect(service.size).toBe(0)
 	})
 
-	it('kills the PTY on close without telling the relay, which already forgot the channel', async () => {
+	it('ends the shell on close and tells the client why', async () => {
 		const { service, spawned, controls } = setup()
 		await service.open(open())
 		service.handle({ t: 'close', id: CHANNEL })
 		expect(spawned[0]?.killed).toBe(true)
+		expect(service.size).toBe(0)
 		spawned[0]?.options.onExit(null)
-		expect(controls().filter((control) => control.t === 'exited')).toHaveLength(0)
+		expect(controls().filter((control) => control.t === 'exited')).toEqual([
+			{ t: 'exited', id: CHANNEL, code: null, reason: 'closed' },
+		])
 	})
 
 	it('ignores a second open for the same channel', async () => {
@@ -228,17 +264,221 @@ describe('TerminalService', () => {
 	})
 
 	it('kills every PTY on shutdown and says why', async () => {
-		const { service, spawned, controls } = setup({
-			sessions: [{ id: SESSION, task_id: TASK, host_id: HOST, working_directory: '/work/tree' }],
-		})
+		const { service, spawned, controls, watchers } = setup()
 		await service.open(open())
-		await service.open(open({ id: 'fedcba9876543210fedcba9876543210' }))
+		await service.open(open({ id: SECOND, userId: 'user-2' }))
+		expect(spawned).toHaveLength(2)
 		service.shutdown()
 		expect(spawned.every((pty) => pty.killed)).toBe(true)
+		expect(service.size).toBe(0)
+		expect(watchers.size).toBe(0)
 		expect(controls().filter((control) => control.t === 'exited')).toEqual([
 			{ t: 'exited', id: CHANNEL, code: null, reason: 'daemon stopped' },
-			{ t: 'exited', id: 'fedcba9876543210fedcba9876543210', code: null, reason: 'daemon stopped' },
+			{ t: 'exited', id: SECOND, code: null, reason: 'daemon stopped' },
 		])
+	})
+})
+
+describe('TerminalService lifetime', () => {
+	afterEach(() => {
+		vi.useRealTimers()
+	})
+
+	it('reattaches a new channel to the running shell, replays its output and resizes twice', async () => {
+		const { service, spawned, controls, output } = setup()
+		await service.open(open())
+		const pty = spawned[0]
+		pty?.options.onData(bytes('$ echo marker\r\n'))
+		pty?.options.onData(bytes('marker\r\n$ '))
+		service.detach(CHANNEL)
+		expect(pty?.killed).toBe(false)
+
+		await service.open(open({ id: SECOND, cols: 120, rows: 40 }))
+		expect(spawned).toHaveLength(1)
+		expect(controls().at(-1)).toEqual({ t: 'attach', id: SECOND, kind: 'none', cwd: '/work/tree', target: 'host' })
+		expect(output(SECOND)).toEqual(['$ echo marker\r\nmarker\r\n$ '])
+		expect(pty?.sizes).toEqual([
+			[120, 39],
+			[120, 40],
+		])
+
+		// Live output follows the replay; the detached channel gets nothing.
+		pty?.options.onData(bytes('ls\r\n'))
+		expect(output(SECOND).at(-1)).toBe('ls\r\n')
+		expect(output(CHANNEL)).toEqual(['$ echo marker\r\n', 'marker\r\n$ '])
+	})
+
+	it('sends live output to every attached channel', async () => {
+		const { service, spawned, output } = setup()
+		await service.open(open())
+		await service.open(open({ id: SECOND }))
+		spawned[0]?.options.onData(bytes('both'))
+		expect(output(CHANNEL)).toEqual(['both'])
+		expect(output(SECOND)).toEqual(['both'])
+	})
+
+	it('gives each user their own shell on a task', async () => {
+		const { service, spawned } = setup()
+		await service.open(open())
+		await service.open(open({ id: SECOND, userId: 'user-2' }))
+		expect(spawned).toHaveLength(2)
+	})
+
+	it('arms the idle timer only after the last channel detaches', async () => {
+		vi.useFakeTimers()
+		const { service, spawned, controls } = setup()
+		await service.open(open())
+		await service.open(open({ id: SECOND }))
+
+		service.detach(CHANNEL)
+		await vi.advanceTimersByTimeAsync(IDLE_MS * 2)
+		expect(spawned[0]?.killed).toBe(false)
+
+		service.detach(SECOND)
+		await vi.advanceTimersByTimeAsync(IDLE_MS - 1)
+		expect(spawned[0]?.killed).toBe(false)
+		await vi.advanceTimersByTimeAsync(1)
+		expect(spawned[0]?.killed).toBe(true)
+		expect(service.size).toBe(0)
+		// Nobody was attached to hear it.
+		expect(controls().filter((control) => control.t === 'exited')).toHaveLength(0)
+	})
+
+	it('disarms the idle timer when a channel reattaches', async () => {
+		vi.useFakeTimers()
+		const { service, spawned } = setup()
+		await service.open(open())
+		service.detach(CHANNEL)
+		await vi.advanceTimersByTimeAsync(IDLE_MS / 2)
+		await service.open(open({ id: SECOND }))
+		await vi.advanceTimersByTimeAsync(IDLE_MS * 2)
+		expect(spawned[0]?.killed).toBe(false)
+		expect(service.size).toBe(1)
+	})
+
+	it('keeps a detached shell forever when the idle timeout is 0', async () => {
+		vi.useFakeTimers()
+		const { service, spawned } = setup({ idleTimeoutMs: 0 })
+		await service.open(open())
+		service.detach(CHANNEL)
+		await vi.advanceTimersByTimeAsync(24 * 60 * 60_000)
+		expect(spawned[0]?.killed).toBe(false)
+	})
+
+	it('keeps shells when the relay link drops, and lets clients reattach', async () => {
+		vi.useFakeTimers()
+		const { service, spawned, controls } = setup()
+		await service.open(open())
+		await service.open(open({ id: SECOND, userId: 'user-2' }))
+		service.detachAll()
+		expect(service.attached).toBe(0)
+		expect(spawned.some((pty) => pty.killed)).toBe(false)
+
+		await service.open(open({ id: THIRD, attachOnly: true }))
+		expect(controls().at(-1)).toMatchObject({ t: 'attach', id: THIRD })
+		await vi.advanceTimersByTimeAsync(IDLE_MS)
+		// Only the shell nobody came back to idles out.
+		expect(spawned.map((pty) => pty.killed)).toEqual([false, true])
+	})
+
+	it('refuses an attach-only open when the shell has ended, rather than starting a new one', async () => {
+		const { service, spawned, controls } = setup()
+		await service.open(open({ attachOnly: true }))
+		expect(spawned).toHaveLength(0)
+		expect(controls()).toEqual([{ t: 'exited', id: CHANNEL, code: null, reason: 'terminal ended' }])
+	})
+
+	it("ends a task's shells when the task is archived", async () => {
+		const { service, spawned, controls, archive } = setup({
+			tasks: { [TASK]: { sandbox: 'none' }, [OTHER_TASK]: { sandbox: 'none' } },
+			sessions: [
+				{ id: SESSION, task_id: TASK, host_id: HOST, working_directory: '/work/tree' },
+				{
+					id: '0193a3d9-0000-7000-8000-000000000003',
+					task_id: OTHER_TASK,
+					host_id: HOST,
+					working_directory: '/work/other',
+				},
+			],
+		})
+		await service.open(open())
+		await service.open(open({ id: SECOND, taskId: OTHER_TASK, sessionId: '0193a3d9-0000-7000-8000-000000000003' }))
+		service.detach(SECOND)
+		archive(TASK)
+		expect(spawned.map((pty) => pty.killed)).toEqual([true, false])
+		expect(controls().at(-1)).toEqual({ t: 'exited', id: CHANNEL, code: null, reason: 'task archived' })
+		expect(service.size).toBe(1)
+
+		// An archived task gets no new shell.
+		await service.open(open({ id: THIRD }))
+		expect(spawned).toHaveLength(2)
+		expect(controls().at(-1)).toEqual({ t: 'exited', id: THIRD, code: null, reason: 'task archived' })
+	})
+
+	it('restarts the shell for every attached channel and starts replay afresh', async () => {
+		const { service, spawned, controls, output } = setup()
+		await service.open(open())
+		await service.open(open({ id: SECOND }))
+		const first = spawned[0]
+		first?.options.onData(bytes('old output'))
+		service.handle({ t: 'restart', id: SECOND })
+		await vi.waitFor(() => expect(spawned).toHaveLength(2))
+		expect(first?.killed).toBe(true)
+		// The old shell's exit is not the terminal's.
+		first?.options.onExit(null)
+		expect(controls().filter((control) => control.t === 'exited')).toHaveLength(0)
+		const opened = controls().filter((control) => control.t === 'opened')
+		expect(opened.slice(-2).map((control) => control.id)).toEqual([CHANNEL, SECOND])
+
+		spawned[1]?.options.onData(bytes('new output'))
+		service.detach(CHANNEL)
+		await service.open(open({ id: THIRD }))
+		expect(output(THIRD)).toEqual(['new output'])
+	})
+
+	it('opens a starting shell once for channels that arrive before it is up', async () => {
+		const tasks: Record<string, TaskRow> = {}
+		const { service, spawned, controls } = setup({ tasks })
+		const first = service.open(open())
+		const second = service.open(open({ id: SECOND }))
+		tasks[TASK] = { sandbox: 'none' }
+		await Promise.all([first, second])
+		expect(spawned).toHaveLength(1)
+		expect(controls().map((control) => [control.t, control.id])).toEqual([
+			['opened', CHANNEL],
+			['opened', SECOND],
+		])
+	})
+
+	it('drops a starting shell that was closed while it waited', async () => {
+		const tasks: Record<string, TaskRow> = {}
+		const { service, spawned } = setup({ tasks })
+		const opening = service.open(open())
+		service.close(CHANNEL)
+		tasks[TASK] = { sandbox: 'none' }
+		await opening
+		expect(spawned).toHaveLength(0)
+		expect(service.size).toBe(0)
+	})
+
+	it('replays only the most recent output', async () => {
+		const { service, spawned, output } = setup({ replayBytes: 8 })
+		await service.open(open())
+		spawned[0]?.options.onData(bytes('0123456789'))
+		spawned[0]?.options.onData(bytes('abc'))
+		service.detach(CHANNEL)
+		await service.open(open({ id: SECOND }))
+		expect(output(SECOND)).toEqual(['56789abc'])
+	})
+})
+
+describe('terminal idle timeout', () => {
+	it('reads DEVFLOW_TERMINAL_IDLE_MINUTES, defaulting to 30 minutes', () => {
+		expect(terminalIdleTimeoutMs({})).toBe(30 * 60_000)
+		expect(terminalIdleTimeoutMs({ DEVFLOW_TERMINAL_IDLE_MINUTES: '5' })).toBe(5 * 60_000)
+		expect(terminalIdleTimeoutMs({ DEVFLOW_TERMINAL_IDLE_MINUTES: '0' })).toBe(0)
+		expect(terminalIdleTimeoutMs({ DEVFLOW_TERMINAL_IDLE_MINUTES: 'soon' })).toBe(30 * 60_000)
+		expect(terminalIdleTimeoutMs({ DEVFLOW_TERMINAL_IDLE_MINUTES: '-1' })).toBe(30 * 60_000)
 	})
 })
 

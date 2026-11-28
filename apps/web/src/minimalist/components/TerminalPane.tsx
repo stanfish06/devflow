@@ -1,27 +1,51 @@
 import type { ServerControl } from '@devflow/schemas/zod/terminal/protocol'
-import { useEffect, useRef, useState } from 'react'
+import { RotateCcw, X } from 'lucide-react'
+import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import { VITE_PUBLIC_SYNC_ORIGIN } from '@/collections/config'
 import { useMountEffect } from '@/hooks/useMountEffect'
 import { useAuth } from '@/integrations/devflow/local-authkit'
-import { connectTerminal } from '@/minimalist/terminal/connection'
+import { setTaskTerminalStatus } from '@/minimalist/lib/task-terminal'
+import { openTerminalSession, type TerminalSession } from '@/minimalist/terminal/connection'
 import { Terminal } from '@/minimalist/terminal/terminal'
 
-type Opened = Extract<ServerControl, { t: 'opened' }>
+type Opened = Omit<Extract<ServerControl, { t: 'opened' | 'attach' }>, 't'>
 
-type TerminalStatus =
+export type TerminalStatus =
 	| { readonly state: 'connecting' }
-	| { readonly state: 'open'; readonly opened: Opened | null }
+	| { readonly state: 'open'; readonly opened: Opened }
+	| { readonly state: 'reconnecting'; readonly opened: Opened | null }
 	| { readonly state: 'exited'; readonly reason: string }
+
+/** What the header's buttons drive. */
+interface TerminalControls {
+	restart(): void
+	end(): void
+	reconnect(): void
+}
 
 /**
  * The task's shell, docked under the centre column. It connects the first time the pane opens and
- * stays connected while the task page is mounted, so hiding the pane or opening an artifact doesn't
- * end the shell. A different session means a different shell.
+ * stays connected while the task page is mounted, so hiding the pane, opening an artifact or
+ * switching sessions doesn't touch the shell. The shell itself lives on the daemon, one per task and
+ * user: leaving the page only detaches, and coming back reattaches and replays its recent output.
+ *
+ * Restart starts a fresh shell; close ends the shell and hides the pane.
  */
-export function TerminalPane({ taskId, sessionId, active }: { taskId: string; sessionId?: string; active: boolean }) {
+export function TerminalPane({
+	taskId,
+	sessionId,
+	active,
+	onClose,
+}: {
+	taskId: string
+	sessionId?: string
+	active: boolean
+	onClose?: () => void
+}) {
 	const [status, setStatus] = useState<TerminalStatus>({ state: 'connecting' })
-	const opened = status.state === 'open' ? status.opened : null
+	const controls = useRef<TerminalControls | null>(null)
+	const opened = status.state === 'open' || status.state === 'reconnecting' ? status.opened : null
 	let meta = 'connecting…'
 	if (!sessionId) meta = 'start a session to open a terminal'
 	else if (status.state === 'exited') meta = status.reason
@@ -37,14 +61,39 @@ export function TerminalPane({ taskId, sessionId, active }: { taskId: string; se
 					{meta}
 				</span>
 				<span className="sp" />
+				{sessionId ? (
+					<button
+						type="button"
+						className="iconbtn"
+						aria-label="Restart terminal"
+						title="Restart: end this shell and start a new one"
+						disabled={status.state !== 'open'}
+						onClick={() => controls.current?.restart()}
+					>
+						<RotateCcw className="i sm" />
+					</button>
+				) : null}
+				<button
+					type="button"
+					className="iconbtn"
+					aria-label="Close terminal"
+					title="Close: end this shell and hide the terminal"
+					onClick={() => {
+						controls.current?.end()
+						onClose?.()
+					}}
+				>
+					<X className="i sm" />
+				</button>
 			</header>
 			{sessionId ? (
 				<TerminalView
-					key={sessionId}
 					taskId={taskId}
 					sessionId={sessionId}
 					active={active}
+					status={status}
 					onStatus={setStatus}
+					controls={controls}
 				/>
 			) : (
 				<div className="term-view term-empty">
@@ -59,18 +108,30 @@ function TerminalView({
 	taskId,
 	sessionId,
 	active,
+	status,
 	onStatus,
+	controls,
 }: {
 	taskId: string
 	sessionId: string
 	active: boolean
+	status: TerminalStatus
 	onStatus: (status: TerminalStatus) => void
+	controls: RefObject<TerminalControls | null>
 }) {
+	const view = useRef<HTMLDivElement>(null)
 	const host = useRef<HTMLDivElement>(null)
 	const [terminal, setTerminal] = useState<Terminal | null>(null)
 	const [started, setStarted] = useState(active)
 	if (active && !started) setStarted(true)
 	const { getAccessToken } = useAuth()
+	// The shell is per task, not per session: a session switch keeps the connection, and the next
+	// connection (a reconnect, a restart) asks from the session selected then.
+	const latestSession = useRef(sessionId)
+	useLayoutEffect(() => {
+		latestSession.current = sessionId
+	}, [sessionId])
+	const session = useRef<TerminalSession | null>(null)
 
 	useMountEffect(() => {
 		let disposed = false
@@ -82,12 +143,13 @@ function TerminalView({
 					return
 				}
 				created = instance
-				const element = host.current
-				if (element) {
-					instance.open(element)
-					// e2e reads the screen through the element, since the canvas holds no text.
-					Object.defineProperty(element, 'terminalText', { value: () => instance.text(), configurable: true })
-				}
+				if (host.current) instance.open(host.current)
+				// e2e reads the screen through the view, since the canvas holds no text.
+				if (view.current)
+					Object.defineProperty(view.current, 'terminalText', {
+						value: () => instance.text(),
+						configurable: true,
+					})
 				setTerminal(instance)
 			},
 			(error: unknown) =>
@@ -101,57 +163,85 @@ function TerminalView({
 
 	useEffect(() => {
 		if (!terminal || !started) return
-		let cancelled = false
-		let exited = false
-		let connection: ReturnType<typeof connectTerminal> | null = null
-		const cleanups: Array<() => void> = []
+		let opened: Opened | null = null
 		onStatus({ state: 'connecting' })
-		void getAccessToken().then(
-			(token) => {
-				if (cancelled) return
-				connection = connectTerminal(
-					{
-						syncOrigin: VITE_PUBLIC_SYNC_ORIGIN,
-						taskId,
-						sessionId,
-						cols: terminal.cols,
-						rows: terminal.rows,
-					},
-					token,
-					{
-						onBytes: (bytes) => terminal.write(bytes),
-						onControl: (control) => {
-							if (control.t === 'opened') {
-								onStatus({ state: 'open', opened: control })
-								return
-							}
-							exited = true
-							onStatus({ state: 'exited', reason: control.reason })
-						},
-						onClose: ({ reason }) => {
-							if (!cancelled && !exited) onStatus({ state: 'exited', reason: reason || 'disconnected' })
-						},
-					},
-				)
-				const live = connection
-				cleanups.push(
-					terminal.onData((bytes) => live.send(bytes)),
-					terminal.onResize(({ cols, rows }) => live.resize(cols, rows)),
-				)
+		const live = openTerminalSession({
+			target: () => ({
+				syncOrigin: VITE_PUBLIC_SYNC_ORIGIN,
+				taskId,
+				sessionId: latestSession.current,
+				cols: terminal.cols,
+				rows: terminal.rows,
+			}),
+			token: getAccessToken,
+			handlers: {
+				onBytes: (bytes) => terminal.write(bytes),
+				onOpen: ({ t: _t, ...control }) => {
+					// A new shell, or a running one whose recent output is about to be replayed.
+					terminal.reset()
+					opened = control
+					onStatus({ state: 'open', opened: control })
+					setTaskTerminalStatus(taskId, 'running')
+				},
+				onReconnecting: () => onStatus({ state: 'reconnecting', opened }),
+				onExited: (reason) => {
+					onStatus({ state: 'exited', reason })
+					setTaskTerminalStatus(taskId, 'exited')
+				},
 			},
-			(error: unknown) =>
-				onStatus({ state: 'exited', reason: error instanceof Error ? error.message : String(error) }),
-		)
-		return () => {
-			cancelled = true
-			for (const cleanup of cleanups) cleanup()
-			connection?.close()
+		})
+		session.current = live
+		controls.current = {
+			restart: () => live.restart(),
+			end: () => live.end(),
+			reconnect: () => {
+				onStatus({ state: 'connecting' })
+				live.reconnect()
+			},
 		}
-	}, [terminal, started, taskId, sessionId, getAccessToken, onStatus])
+		const cleanups = [
+			terminal.onData((bytes) => live.send(bytes)),
+			terminal.onResize(({ cols, rows }) => live.resize(cols, rows)),
+		]
+		return () => {
+			for (const cleanup of cleanups) cleanup()
+			// Leaving only detaches: the shell keeps running on the daemon for the next visit.
+			live.dispose()
+			if (session.current === live) session.current = null
+			controls.current = null
+			setTaskTerminalStatus(taskId, null)
+		}
+	}, [terminal, started, taskId, getAccessToken, onStatus, controls])
+
+	// Reopening the pane after its shell ended starts a new one.
+	const wasActive = useRef(active)
+	useEffect(() => {
+		const reopened = active && !wasActive.current
+		wasActive.current = active
+		if (reopened && status.state === 'exited') controls.current?.reconnect()
+	}, [active, status.state, controls])
 
 	useEffect(() => {
 		if (active && terminal) terminal.focus()
 	}, [active, terminal])
 
-	return <div className="term-view" ref={host} />
+	return (
+		<div className="term-view" ref={view}>
+			{/* The terminal owns this element's children; React's stay beside it. */}
+			<div className="term-screen" ref={host} />
+			{status.state === 'reconnecting' ? (
+				<div className="term-banner" role="status">
+					Reconnecting…
+				</div>
+			) : null}
+			{status.state === 'exited' ? (
+				<div className="term-banner" role="status">
+					<span className="t">{status.reason}</span>
+					<button type="button" className="btn sm" onClick={() => controls.current?.reconnect()}>
+						Reconnect
+					</button>
+				</div>
+			) : null}
+		</div>
+	)
 }

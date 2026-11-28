@@ -89,12 +89,15 @@ vi.mock('./ArtifactPanel', () => ({
 }))
 vi.mock('./PullRequestPanel', () => ({ PullRequestPanel: () => <div>PR details</div> }))
 vi.mock('./TerminalPane', () => ({
-	TerminalPane: ({ sessionId, active }: { sessionId?: string; active: boolean }) => {
+	TerminalPane: ({ sessionId, active, onClose }: { sessionId?: string; active: boolean; onClose?: () => void }) => {
 		useState(() => terminalMounts(sessionId))
 		return (
 			<>
 				<output data-testid="terminal" data-active={String(active)} data-session={sessionId ?? ''} />
 				<textarea className="term-input" aria-label="Terminal input" />
+				<button type="button" onClick={onClose}>
+					Close terminal (stub)
+				</button>
 			</>
 		)
 	},
@@ -274,8 +277,8 @@ describe('task destinations', () => {
 		expect(pane).not.toBeVisible()
 		expect(screen.getByRole('button', { name: 'Terminal' })).toHaveAttribute('aria-pressed', 'false')
 	})
-	it('keeps the same terminal mounted while artifacts, changes and pull requests take the centre', () => {
-		const view = openPage('first')
+	it('keeps the same terminal mounted while artifacts, changes, pull requests and sessions take the centre', () => {
+		const view = openPage()
 		view.click('Terminal')
 		view.click('prd.md')
 		expect(screen.getByRole('main', { name: 'Artifact' })).toBeVisible()
@@ -284,7 +287,46 @@ describe('task destinations', () => {
 		view.click('Pull requests')
 		view.click('Changes')
 		expect(screen.getByRole('region', { name: 'Terminal' })).toBeVisible()
+		fireEvent.click(screen.getByRole('button', { name: /^second session/ }))
+		view.update()
+		expect(route.search.session).toBe('second')
+		expect(screen.getByRole('region', { name: 'Terminal' })).toBeVisible()
+		expect(screen.getByTestId('terminal')).toHaveAttribute('data-session', 'second')
 		expect(terminalMounts).toHaveBeenCalledOnce()
+	})
+	it('keeps the terminal open across a remount of the page, per task', () => {
+		const view = openPage('first')
+		view.click('Terminal')
+		expect(localStorage.getItem('hl-min-task-term:task')).toBe('open')
+		view.unmount()
+		const again = openPage('first')
+		expect(screen.getByRole('region', { name: 'Terminal' })).toBeVisible()
+		expect(screen.getByTestId('terminal')).toHaveAttribute('data-active', 'true')
+		again.unmount()
+		data.task = { id: 'other-task', name: 'Another task', workspace_id: 'workspace' }
+		render(
+			<UiProvider>
+				<MinimalistTaskPage taskId="other-task" sessionId="first" />
+			</UiProvider>,
+		)
+		expect(screen.getByTestId('terminal')).toHaveAttribute('data-active', 'false')
+	})
+	it('hides the pane when the terminal is closed from its header', () => {
+		const view = openPage('first')
+		view.click('Terminal')
+		fireEvent.click(screen.getByRole('button', { name: 'Close terminal (stub)' }))
+		view.update()
+		expect(view.container.querySelector('section.task-term')).not.toBeVisible()
+		expect(localStorage.getItem('hl-min-task-term:task')).toBeNull()
+	})
+	it('gives the terminal a top edge that resizes its height', () => {
+		const view = openPage('first')
+		view.click('Terminal')
+		const handle = within(screen.getByRole('region', { name: 'Terminal' })).getByRole('separator', {
+			name: 'Resize terminal',
+		})
+		expect(handle).toHaveClass('top')
+		expect(handle).toHaveAttribute('aria-orientation', 'horizontal')
 	})
 	it('opens the terminal with ⌃`, then moves focus between it and the composer', () => {
 		const view = openPage('first')

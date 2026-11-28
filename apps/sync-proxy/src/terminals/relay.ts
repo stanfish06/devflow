@@ -7,6 +7,7 @@ import {
 	decodeChannelFrame,
 	encodeChannelFrame,
 	type HostControl,
+	type HostOpen,
 	parseClientControl,
 	parseHostControl,
 	type ServerControl,
@@ -28,9 +29,13 @@ import { offeredProtocols } from './tokens'
  * - `/terminals/daemon`: each daemon dials out and holds one socket for its host. It authenticates
  *   with its usual `x-daemon-authorization` header. A newer socket for the same host replaces the
  *   older one.
- * - `/terminals/connect?taskId&sessionId&cols&rows`: one client socket per terminal, authorized at
- *   upgrade time (see authorize.ts). The relay mints a channel id for it and asks the host's daemon
- *   to open a PTY under that id.
+ * - `/terminals/connect?taskId&sessionId&cols&rows[&attach=only]`: one client socket per terminal,
+ *   authorized at upgrade time (see authorize.ts). The relay mints a channel id for it and asks the
+ *   host's daemon to open (or reattach to) the shell under that id. `attach=only` reattaches or
+ *   fails, never starting a new shell; a client reconnecting after a drop asks for it.
+ *
+ * A client socket that closes detaches its channel and the daemon keeps the shell; only an explicit
+ * `{t:'close'}` ends it. When a daemon socket drops, its clients are closed with `host offline`.
  *
  * Bytes and controls pass through; the relay keeps no terminal state beyond the channel map.
  */
@@ -136,11 +141,12 @@ export function createTerminalRelay(authorizer: TerminalAuthorizer, options: Ter
 				return
 			}
 			const control = parseHostControl(toText(data))
-			if (control?.t !== 'opened' && control?.t !== 'exited') return
+			if (control?.t !== 'opened' && control?.t !== 'attach' && control?.t !== 'exited') return
 			const channel = channels.get(control.id)
 			if (channel?.daemon !== daemon) return
-			if (control.t === 'opened') {
-				sendJson(channel.client, { t: 'opened', kind: control.kind, cwd: control.cwd, target: control.target })
+			if (control.t !== 'exited') {
+				const shell = { kind: control.kind, cwd: control.cwd, target: control.target }
+				sendJson(channel.client, control.t === 'opened' ? { t: 'opened', ...shell } : { t: 'attach', ...shell })
 				return
 			}
 			channels.delete(channel.id)
@@ -157,7 +163,15 @@ export function createTerminalRelay(authorizer: TerminalAuthorizer, options: Ter
 
 	const onClient = (
 		client: WebSocket,
-		open: { taskId: string; sessionId: string; userId: string; hostId: string; cols: number; rows: number },
+		open: {
+			taskId: string
+			sessionId: string
+			userId: string
+			hostId: string
+			cols: number
+			rows: number
+			attachOnly: boolean
+		},
 	) => {
 		watch(client)
 		const daemon = daemons.get(open.hostId)
@@ -168,7 +182,7 @@ export function createTerminalRelay(authorizer: TerminalAuthorizer, options: Ter
 		}
 		const id = newChannelId()
 		channels.set(id, { id, client, daemon })
-		sendJson(daemon, {
+		const opening: HostOpen = {
 			t: 'open',
 			id,
 			taskId: open.taskId,
@@ -176,7 +190,9 @@ export function createTerminalRelay(authorizer: TerminalAuthorizer, options: Ter
 			userId: open.userId,
 			cols: open.cols,
 			rows: open.rows,
-		})
+		}
+		if (open.attachOnly) opening.attachOnly = true
+		sendJson(daemon, opening)
 
 		client.on('message', (data, isBinary) => {
 			const channel = channels.get(id)
@@ -188,13 +204,22 @@ export function createTerminalRelay(authorizer: TerminalAuthorizer, options: Ter
 			const control: ClientControl | null = parseClientControl(toText(data))
 			if (control?.t === 'resize')
 				sendJson(channel.daemon, { t: 'resize', id, cols: control.cols, rows: control.rows })
-			if (control?.t === 'close') client.close(1000, 'closed')
+			if (control?.t === 'restart') sendJson(channel.daemon, { t: 'restart', id })
+			// The daemon ends the shell (telling any other client attached to it); this one is done now.
+			if (control?.t === 'close') {
+				channels.delete(id)
+				sendJson(channel.daemon, { t: 'close', id })
+				sendJson(client, { t: 'exited', code: null, reason: 'closed' })
+				client.close(1000, 'closed')
+			}
 		})
+		// A socket that goes away without asking to close only detaches: the shell keeps running for
+		// the next socket (a reload, a task switch, a dropped network) to reattach to.
 		client.on('close', () => {
 			const channel = channels.get(id)
 			if (channel?.client !== client) return
 			channels.delete(id)
-			sendJson(channel.daemon, { t: 'close', id })
+			sendJson(channel.daemon, { t: 'detach', id })
 		})
 	}
 
@@ -219,6 +244,7 @@ export function createTerminalRelay(authorizer: TerminalAuthorizer, options: Ter
 			hostId: authorization.hostId,
 			cols: dimension(url.searchParams.get('cols'), 80),
 			rows: dimension(url.searchParams.get('rows'), 24),
+			attachOnly: url.searchParams.get('attach') === 'only',
 		}
 		wss.handleUpgrade(request, socket, head, (client) => onClient(client, open))
 	}

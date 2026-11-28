@@ -45,11 +45,18 @@ describe('control frames', () => {
 	it('parses client controls', () => {
 		expect(parseClientControl('{"t":"resize","cols":120,"rows":40}')).toEqual({ t: 'resize', cols: 120, rows: 40 })
 		expect(parseClientControl('{"t":"close"}')).toEqual({ t: 'close' })
+		expect(parseClientControl('{"t":"restart"}')).toEqual({ t: 'restart' })
 	})
 
 	it('parses server controls', () => {
 		expect(parseServerControl(JSON.stringify({ t: 'opened', kind: 'none', cwd: '/w', target: 'host' }))).toEqual({
 			t: 'opened',
+			kind: 'none',
+			cwd: '/w',
+			target: 'host',
+		})
+		expect(parseServerControl(JSON.stringify({ t: 'attach', kind: 'none', cwd: '/w', target: 'host' }))).toEqual({
+			t: 'attach',
 			kind: 'none',
 			cwd: '/w',
 			target: 'host',
@@ -64,7 +71,11 @@ describe('control frames', () => {
 	it('parses host controls in both directions', () => {
 		const open = { t: 'open', id, taskId, sessionId, userId: 'user', cols: 80, rows: 24 }
 		expect(parseHostControl(JSON.stringify(open))).toEqual(open)
+		expect(parseHostControl(JSON.stringify({ ...open, attachOnly: true }))).toEqual({ ...open, attachOnly: true })
 		expect(parseHostControl(JSON.stringify({ t: 'detach', id }))).toEqual({ t: 'detach', id })
+		expect(parseHostControl(JSON.stringify({ t: 'restart', id }))).toEqual({ t: 'restart', id })
+		const attach = { t: 'attach', id, kind: 'none', cwd: '/w', target: 'host' }
+		expect(parseHostControl(JSON.stringify(attach))).toEqual(attach)
 		expect(parseHostControl(JSON.stringify({ t: 'exited', id, code: 0, reason: 'shell exited' }))).toEqual({
 			t: 'exited',
 			id,
@@ -74,7 +85,8 @@ describe('control frames', () => {
 	})
 
 	it('rejects unknown frames, unknown fields, bad sizes and non-JSON', () => {
-		expect(parseClientControl('{"t":"restart"}')).toBeNull()
+		expect(parseClientControl('{"t":"attach"}')).toBeNull()
+		expect(parseClientControl('{"t":"restart","id":"x"}')).toBeNull()
 		expect(parseClientControl('{"t":"close","extra":1}')).toBeNull()
 		expect(parseClientControl('{"t":"resize","cols":0,"rows":24}')).toBeNull()
 		expect(parseClientControl('{"t":"resize","cols":80.5,"rows":24}')).toBeNull()

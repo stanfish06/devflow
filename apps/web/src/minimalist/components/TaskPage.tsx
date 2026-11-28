@@ -14,6 +14,7 @@ import {
 	rememberSession,
 	useTaskNavigation,
 } from '@/minimalist/lib/task-navigation'
+import { useTaskTerminal } from '@/minimalist/lib/task-terminal'
 import { toggleTerminalFocus, useTerminalRequests } from '@/minimalist/lib/terminal-requests'
 import { linkRequest } from '@/minimalist/lib/thread-panel'
 import { useUi } from '@/minimalist/lib/ui-state'
@@ -37,11 +38,13 @@ export function MinimalistTaskPage({ taskId, sessionId }: { taskId: string; sess
 	const { search, relink } = navigation
 	const { taskSidebarOpen, toggleTaskSidebar, panelOpen, togglePanel } = useUi()
 	const [compact, setCompact] = useState(() => matchMedia('(max-width: 1200px)').matches)
-	const [terminalOpen, setTerminalOpen] = useState(false)
+	// Open or closed per task, kept across reloads and task switches.
+	const terminal = useTaskTerminal(taskId)
+	const terminalOpen = terminal.open
 	// ⌃`: open the terminal (the pane focuses it), or move focus between it and the composer.
 	useTerminalRequests(() => {
 		if (terminalOpen) toggleTerminalFocus()
-		else setTerminalOpen(true)
+		else terminal.setOpen(true)
 	}, Boolean(session))
 	useMountEffect(() => {
 		const query = matchMedia('(max-width: 1200px)')
@@ -198,7 +201,13 @@ export function MinimalistTaskPage({ taskId, sessionId }: { taskId: string; sess
 			) : null}
 			{/* Fixed slot under the centre column: never remounts when the centre column swaps. */}
 			<section className="term task-term" hidden={!terminalOpen} aria-label="Terminal">
-				<TerminalPane taskId={taskId} sessionId={session?.id} active={terminalOpen} />
+				<ResizeHandle pane="task-term" edge="top" />
+				<TerminalPane
+					taskId={taskId}
+					sessionId={session?.id}
+					active={terminalOpen}
+					onClose={() => terminal.setOpen(false)}
+				/>
 			</section>
 			{hasArtifact && session && !pr ? (
 				<button
@@ -229,7 +238,7 @@ export function MinimalistTaskPage({ taskId, sessionId }: { taskId: string; sess
 				terminal={{
 					open: terminalOpen,
 					available: Boolean(session),
-					toggle: () => setTerminalOpen((open) => !open),
+					toggle: terminal.toggle,
 				}}
 			/>
 			{taskSidebarOpen ? (

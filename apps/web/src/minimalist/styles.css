@@ -4650,9 +4650,46 @@
 		color: var(--terminal-fg, var(--fg));
 		cursor: text;
 	}
+	/* The terminal's own box: it fits its grid to this, and keeps its input on the cursor inside it. */
+	.term-screen {
+		position: relative;
+		width: 100%;
+		height: 100%;
+		overflow: hidden;
+	}
 	.term-canvas {
 		display: block;
 		font-family: var(--mono);
+	}
+	/* Reconnecting, or why the shell ended, over the last screen it showed. */
+	.term-banner {
+		position: absolute;
+		right: 14px;
+		bottom: 10px;
+		z-index: 2;
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		max-width: calc(100% - 28px);
+		padding: 4px 4px 4px 10px;
+		border: 1px solid var(--line-2);
+		border-radius: var(--r-sm);
+		background: var(--surface);
+		box-shadow: var(--shadow);
+		color: var(--fg-2);
+		font-size: 12px;
+		cursor: default;
+	}
+	.term-banner:not(:has(button)) {
+		padding-right: 10px;
+	}
+	.term-banner .t {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.term-banner .btn {
+		flex: none;
 	}
 	/* Holds focus and receives keys, paste and IME composition; the canvas shows the screen. */
 	.term-input {
@@ -4767,6 +4804,24 @@
 	}
 	.resize-handle:focus-visible {
 		outline: none;
+	}
+	/* Along the terminal's top edge: drag up for a taller terminal. */
+	.resize-handle.top {
+		top: -3px;
+		bottom: auto;
+		left: 0;
+		right: 0;
+		width: auto;
+		height: 6px;
+		cursor: row-resize;
+	}
+	.resize-handle.top::after {
+		top: 2px;
+		bottom: auto;
+		left: 0;
+		right: 0;
+		width: auto;
+		height: 2px;
 	}
 	/* Between the sessions and artifacts lists: drag down for more sessions. */
 	.resize-handle.bottom {

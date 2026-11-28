@@ -12,6 +12,8 @@ export interface TerminalLinkInput {
 	readonly hostId: string
 	readonly collections: TerminalSources
 	readonly spawner?: PtySpawner
+	/** Overrides DEVFLOW_TERMINAL_IDLE_MINUTES. */
+	readonly idleTimeoutMs?: number
 }
 
 export interface TerminalLink {
@@ -35,7 +37,8 @@ function toBytes(data: RawData): Uint8Array {
 /**
  * The daemon's one socket to the terminal relay. The daemon still has no listener: it dials out to
  * the sync origin (through `ssh -R` on a remote host) and reconnects with backoff when the socket
- * drops. Terminals don't outlive their socket yet, so a drop ends every PTY.
+ * drops. A drop detaches every channel but keeps the shells: clients reattach once the link is back,
+ * and the idle timer ends any shell nobody comes back to.
  */
 export function startTerminalLink(input: TerminalLinkInput): TerminalLink {
 	const url = terminalDaemonUrl(input.syncOrigin)
@@ -54,6 +57,7 @@ export function startTerminalLink(input: TerminalLinkInput): TerminalLink {
 		hostId: input.hostId,
 		spawner: input.spawner ?? bunPtySpawner,
 		send,
+		idleTimeoutMs: input.idleTimeoutMs,
 	})
 
 	const connect = () => {
@@ -77,8 +81,8 @@ export function startTerminalLink(input: TerminalLinkInput): TerminalLink {
 		ws.on('close', () => {
 			if (socket !== ws) return
 			socket = null
-			// The relay ended these channels when the socket dropped.
-			service.shutdown()
+			// The relay ended these channels when the socket dropped; their shells keep running.
+			service.detachAll()
 			if (stopped) return
 			const delay = Math.min(RETRY_MAX_MS, RETRY_MIN_MS * 2 ** failures) * (0.75 + Math.random() / 2)
 			failures++

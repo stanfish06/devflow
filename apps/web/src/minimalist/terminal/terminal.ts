@@ -25,6 +25,9 @@ export function loadGhostty(): Promise<Ghostty> {
 
 type Listener<A> = (value: A) => void
 
+/** ESC c: reset to initial state. */
+const FULL_RESET = new Uint8Array([0x1b, 0x63])
+
 /** Scrollback kept per terminal; libghostty keeps it in pages of about 400 KB. */
 const SCROLLBACK_BYTES = 4 * 1024 * 1024
 
@@ -218,6 +221,15 @@ export class Terminal {
 	write(bytes: Uint8Array): void {
 		this.vt.write(bytes)
 		this.scheduleRender()
+	}
+
+	/**
+	 * Start over with a blank screen, no scrollback and default modes (a full reset, RIS), as for a
+	 * new shell, or before a reattached shell's recent output is replayed.
+	 */
+	reset(): void {
+		this.vt.clearSelection()
+		this.write(FULL_RESET)
 	}
 
 	private scheduleRender(): void {

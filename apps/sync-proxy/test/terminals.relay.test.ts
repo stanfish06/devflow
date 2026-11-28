@@ -164,14 +164,57 @@ describe('terminal relay', () => {
 		expect((await clientClosed).code).toBe(1000)
 	})
 
-	it('tells the daemon when the client goes away', async () => {
+	it('detaches, not closes, when the client goes away', async () => {
 		const daemon = await connectDaemon()
 		const daemonInbox = record(daemon)
 		const client = await connectClient()
 		const opening = await hostMessage(daemonInbox, 'open')
+		expect(opening).not.toHaveProperty('attachOnly')
 		client.close()
-		const close = await hostMessage(daemonInbox, 'close')
-		expect(close).toEqual({ t: 'close', id: opening.id })
+		const detach = await hostMessage(daemonInbox, 'detach')
+		expect(detach).toEqual({ t: 'detach', id: opening.id })
+		expect(daemonInbox.texts.map(parseHostControl).some((message) => message?.t === 'close')).toBe(false)
+	})
+
+	it('closes the shell when the client asks, and tells the client', async () => {
+		const daemon = await connectDaemon()
+		const daemonInbox = record(daemon)
+		const client = await connectClient()
+		const clientInbox = record(client)
+		const opening = await hostMessage(daemonInbox, 'open')
+		const clientClosed = closed(client)
+		client.send(JSON.stringify({ t: 'close' }))
+		expect(await hostMessage(daemonInbox, 'close')).toEqual({ t: 'close', id: opening.id })
+		expect(await serverMessage(clientInbox)).toEqual({ t: 'exited', code: null, reason: 'closed' })
+		expect((await clientClosed).code).toBe(1000)
+		// The socket's own close doesn't detach a channel that is already gone.
+		await new Promise((resolve) => setTimeout(resolve, 20))
+		expect(daemonInbox.texts.map(parseHostControl).some((message) => message?.t === 'detach')).toBe(false)
+	})
+
+	it('forwards restart to the daemon and a reattach to the client', async () => {
+		const daemon = await connectDaemon()
+		const daemonInbox = record(daemon)
+		const client = await connectClient()
+		const clientInbox = record(client)
+		const { id } = await hostMessage(daemonInbox, 'open')
+		client.send(JSON.stringify({ t: 'restart' }))
+		expect(await hostMessage(daemonInbox, 'restart')).toEqual({ t: 'restart', id })
+
+		daemon.send(JSON.stringify({ t: 'attach', id, kind: 'none', cwd: '/w', target: 'host' } satisfies HostControl))
+		expect(await serverMessage(clientInbox)).toEqual({ t: 'attach', kind: 'none', cwd: '/w', target: 'host' })
+	})
+
+	it('asks the daemon to reattach only, for a client reconnecting with attach=only', async () => {
+		const daemon = await connectDaemon()
+		const daemonInbox = record(daemon)
+		await open(
+			new WebSocket(`${origin}${clientUrl}&attach=only`, [
+				TERMINAL_SUBPROTOCOL,
+				`${TERMINAL_BEARER_PREFIX}${USER_TOKEN}`,
+			]),
+		)
+		expect(await hostMessage(daemonInbox, 'open')).toMatchObject({ t: 'open', attachOnly: true })
 	})
 
 	it('drops frames for a channel another daemon owns', async () => {
@@ -225,9 +268,11 @@ describe('terminal relay', () => {
 		const client = await connectClient()
 		const inbox = record(client)
 		await hostMessage(daemonInbox, 'open')
+		const clientClosed = closed(client)
 		daemon.close()
 		const exited = await serverMessage(inbox)
 		expect(exited).toEqual({ t: 'exited', code: null, reason: 'host offline' })
+		expect((await clientClosed).reason).toBe('host offline')
 	})
 
 	it('destroys upgrades for any other path', async () => {

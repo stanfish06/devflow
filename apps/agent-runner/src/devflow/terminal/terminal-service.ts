@@ -1,10 +1,16 @@
 import type { TaskSandbox } from '@devflow/schemas/zod/host/agent-sandbox'
-import { encodeChannelFrame, type HostControl, type HostOpen } from '@devflow/schemas/zod/terminal/protocol'
+import {
+	encodeChannelFrame,
+	type HostControl,
+	type HostOpen,
+	type ServerControl,
+} from '@devflow/schemas/zod/terminal/protocol'
 
 import logger from '@/logger'
 
 import { sessionSandbox, waitForTaskSandbox } from '../agent-sandbox'
 import type { Pty, PtySpawner } from './pty'
+import { RingBuffer } from './ring-buffer'
 import { resolveTerminalCommand } from './terminal-command'
 
 /** The rows the service reads from the daemon's host-scoped collections. */
@@ -25,8 +31,15 @@ export interface TerminalSources {
 					readonly sandbox?: TaskSandbox | null
 					readonly vm_cpus?: number | null
 					readonly vm_memory_gib?: number | null
+					readonly archived?: boolean
 			  }
 			| undefined
+		subscribeChanges(
+			callback: (
+				changes: ReadonlyArray<{ readonly value: { readonly id: string; readonly archived: boolean } }>,
+			) => void,
+			options: { includeInitialState: boolean },
+		): { unsubscribe(): void }
 	}
 }
 
@@ -45,113 +58,173 @@ export interface TerminalServiceDeps {
 	readonly homeDirectory?: string
 	/** How long to wait for a task row that hasn't synced yet. */
 	readonly taskSyncTimeoutMs?: number
+	/** How long a shell with no client attached lives on; 0 keeps it until something else ends it. */
+	readonly idleTimeoutMs?: number
+	/** How much recent output is replayed to a client that attaches; defaults to 1 MiB. */
+	readonly replayBytes?: number
 }
 
-interface TerminalEntry {
-	readonly pty: Pty
+/** Why a terminal ended, as each attached client is told. */
+export const TERMINAL_END = {
+	closed: 'closed',
+	idle: 'idle',
+	archived: 'task archived',
+	stopped: 'daemon stopped',
+	gone: 'terminal ended',
+} as const
+
+const DEFAULT_IDLE_MINUTES = 30
+
+/** DEVFLOW_TERMINAL_IDLE_MINUTES (default 30; 0 disables) as milliseconds. */
+export function terminalIdleTimeoutMs(env: Readonly<Record<string, string | undefined>> = process.env): number {
+	const raw = env.DEVFLOW_TERMINAL_IDLE_MINUTES?.trim()
+	const minutes = raw ? Number(raw) : DEFAULT_IDLE_MINUTES
+	return Number.isFinite(minutes) && minutes >= 0 ? minutes * 60_000 : DEFAULT_IDLE_MINUTES * 60_000
 }
+
+type Opened = Omit<Extract<ServerControl, { t: 'opened' }>, 't'>
 
 /**
- * The daemon's terminals: one PTY per channel id the relay minted. Before it spawns anything it
- * repeats a cheaper version of the relay's check: the session must be in this host's own sessions
- * collection and belong to the requested task.
+ * One shell for one user on one task. Any number of channels (client sockets, through the relay)
+ * attach to it; it outlives them all until the idle timer ends it.
+ */
+interface TerminalEntry {
+	readonly key: string
+	readonly taskId: string
+	readonly userId: string
+	/** The session the shell is started for: the one the latest client asked from. */
+	sessionId: string
+	/** Null while the shell is starting (or restarting). */
+	pty: Pty | null
+	opened: Opened | null
+	/** Replayed to each channel that attaches. */
+	readonly output: RingBuffer
+	/** Attached channel ids. */
+	readonly channels: Set<string>
+	cols: number
+	rows: number
+	/** Armed while no channel is attached. */
+	idleTimer?: ReturnType<typeof setTimeout>
+	/** Bumped by every start, so a start that a restart or an end overtook drops its result. */
+	generation: number
+	ended: boolean
+}
+
+const entryKey = (taskId: string, userId: string) => `${taskId}:${userId}`
+const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error))
+
+/**
+ * The daemon's terminals: one PTY per (task, user), which the relay's channels attach to and detach
+ * from. Before it starts a shell it repeats a cheaper version of the relay's check: the session must
+ * be in this host's own sessions collection and belong to the requested task.
+ *
+ * A shell ends when its user closes or restarts it, when it exits, when no channel has been attached
+ * for the idle timeout, when its task is archived, or when the daemon stops. Each attached channel
+ * is told why with `exited`.
  */
 export class TerminalService {
 	private readonly entries = new Map<string, TerminalEntry>()
-	/** Channels whose open is still waiting (for the task row); closing one cancels its open. */
-	private readonly opening = new Set<string>()
+	private readonly channels = new Map<string, TerminalEntry>()
+	private readonly idleTimeoutMs: number
+	private readonly archiveWatch: { unsubscribe(): void }
 
-	constructor(private readonly deps: TerminalServiceDeps) {}
+	constructor(private readonly deps: TerminalServiceDeps) {
+		this.idleTimeoutMs = deps.idleTimeoutMs ?? terminalIdleTimeoutMs()
+		this.archiveWatch = deps.collections.tasks.subscribeChanges(
+			(changes) => {
+				for (const { value } of changes) if (value.archived) this.endTask(value.id, TERMINAL_END.archived)
+			},
+			{ includeInitialState: false },
+		)
+	}
 
 	async open(message: HostOpen): Promise<void> {
 		const { id } = message
-		if (this.entries.has(id) || this.opening.has(id)) return
-		const refuse = (reason: string) => this.deps.send({ t: 'exited', id, code: null, reason })
-
+		if (this.channels.has(id)) return
 		const session = this.deps.collections.sessions.get(message.sessionId)
 		if (!session || session.host_id !== this.deps.hostId || session.task_id !== message.taskId) {
-			refuse('session not found on this host')
+			this.refuse(id, 'session not found on this host')
 			return
 		}
 
-		this.opening.add(id)
-		let kind: TaskSandbox
-		try {
-			const task = await waitForTaskSandbox(
-				(taskId) => this.deps.collections.tasks.get(taskId),
-				message.taskId,
-				this.deps.taskSyncTimeoutMs,
-			)
-			kind = sessionSandbox(task, this.deps.hostDefaultSandbox ?? process.env.DEVFLOW_AGENT_SANDBOX)
-		} catch (error) {
-			if (this.opening.delete(id)) refuse(error instanceof Error ? error.message : String(error))
+		const existing = this.entries.get(entryKey(message.taskId, message.userId))
+		if (existing) {
+			existing.sessionId = message.sessionId
+			this.attach(existing, id, message.cols, message.rows)
 			return
 		}
-		// Closed while waiting.
-		if (!this.opening.delete(id)) return
-
-		const command = resolveTerminalCommand({
-			kind,
-			workingDirectory: session.working_directory,
-			inheritedEnv: this.deps.inheritedEnv ?? process.env,
-			homeDirectory: this.deps.homeDirectory,
-		})
-		if (!command.ok) {
-			refuse(command.reason)
+		if (message.attachOnly) {
+			this.refuse(id, TERMINAL_END.gone)
 			return
 		}
 
-		let pty: Pty
-		try {
-			pty = this.deps.spawner.spawn(command.argv, {
-				cwd: command.cwd,
-				env: command.env,
-				cols: message.cols,
-				rows: message.rows,
-				onData: (bytes) => {
-					if (this.entries.get(id)?.pty === pty) this.deps.send(encodeChannelFrame(id, bytes))
-				},
-				onExit: (code) => {
-					if (this.entries.get(id)?.pty !== pty) return
-					this.entries.delete(id)
-					this.deps.send({ t: 'exited', id, code, reason: code === null ? 'shell killed' : 'shell exited' })
-				},
-			})
-		} catch (error) {
-			logger.warn({ error, taskId: message.taskId, cwd: command.cwd }, 'Could not start a task terminal')
-			refuse(`could not start the shell: ${error instanceof Error ? error.message : String(error)}`)
-			return
+		const entry: TerminalEntry = {
+			key: entryKey(message.taskId, message.userId),
+			taskId: message.taskId,
+			userId: message.userId,
+			sessionId: message.sessionId,
+			pty: null,
+			opened: null,
+			output: new RingBuffer(this.deps.replayBytes),
+			channels: new Set(),
+			cols: message.cols,
+			rows: message.rows,
+			generation: 0,
+			ended: false,
 		}
-		this.entries.set(id, { pty })
-		this.deps.send({ t: 'opened', id, kind, cwd: command.cwd, target: command.target })
-		logger.info({ taskId: message.taskId, sessionId: message.sessionId, kind }, 'Task terminal opened')
+		this.entries.set(entry.key, entry)
+		this.attach(entry, id, message.cols, message.rows)
+		await this.start(entry)
 	}
 
 	write(id: string, bytes: Uint8Array): void {
-		this.entries.get(id)?.pty.write(bytes)
+		this.channels.get(id)?.pty?.write(bytes)
 	}
 
 	resize(id: string, cols: number, rows: number): void {
-		this.entries.get(id)?.pty.resize(cols, rows)
-	}
-
-	/** End a channel's PTY. The relay already forgot the channel, so no `exited` is sent. */
-	close(id: string): void {
-		this.opening.delete(id)
-		const entry = this.entries.get(id)
+		const entry = this.channels.get(id)
 		if (!entry) return
-		this.entries.delete(id)
-		entry.pty.kill()
+		entry.cols = cols
+		entry.rows = rows
+		entry.pty?.resize(cols, rows)
 	}
 
-	/** Kill every PTY, telling each client why. Called when the daemon stops. */
+	/** The channel's socket went away: keep its shell, and arm the idle timer if nobody is left. */
+	detach(id: string): void {
+		const entry = this.channels.get(id)
+		if (!entry) return
+		this.channels.delete(id)
+		entry.channels.delete(id)
+		if (entry.channels.size === 0) this.armIdle(entry)
+	}
+
+	/** Every channel went away at once (the relay socket dropped); the shells keep running. */
+	detachAll(): void {
+		for (const id of [...this.channels.keys()]) this.detach(id)
+	}
+
+	/** End the channel's shell for every client attached to it. */
+	close(id: string): void {
+		const entry = this.channels.get(id)
+		if (entry) this.end(entry, TERMINAL_END.closed, null)
+	}
+
+	/** End the channel's shell and start a fresh one, keeping every attached channel. */
+	restart(id: string): void {
+		const entry = this.channels.get(id)
+		if (!entry) return
+		const pty = entry.pty
+		entry.pty = null
+		entry.opened = null
+		pty?.kill()
+		logger.info({ taskId: entry.taskId }, 'Task terminal restarting')
+		void this.start(entry)
+	}
+
+	/** End every shell, telling each client why. Called when the daemon stops. */
 	shutdown(): void {
-		this.opening.clear()
-		for (const [id, entry] of [...this.entries]) {
-			this.entries.delete(id)
-			this.deps.send({ t: 'exited', id, code: null, reason: 'daemon stopped' })
-			entry.pty.kill()
-		}
+		this.archiveWatch.unsubscribe()
+		for (const entry of [...this.entries.values()]) this.end(entry, TERMINAL_END.stopped, null)
 	}
 
 	/** Run one control frame from the relay. */
@@ -160,25 +233,166 @@ export class TerminalService {
 			case 'open':
 				void this.open(control).catch((error: unknown) => {
 					logger.error({ error }, 'Task terminal open failed')
-					this.deps.send({ t: 'exited', id: control.id, code: null, reason: 'could not open the terminal' })
+					const entry = this.channels.get(control.id)
+					if (entry) this.end(entry, 'could not open the terminal', null)
+					else this.refuse(control.id, 'could not open the terminal')
 				})
 				return
 			case 'resize':
 				this.resize(control.id, control.cols, control.rows)
 				return
-			// Until PTYs outlive their sockets, a detached channel is a closed one.
-			case 'close':
 			case 'detach':
+				this.detach(control.id)
+				return
+			case 'close':
 				this.close(control.id)
 				return
+			case 'restart':
+				this.restart(control.id)
+				return
 			case 'opened':
+			case 'attach':
 			case 'exited':
 				return
 		}
 	}
 
-	/** How many PTYs are running. */
+	/** How many shells are running or starting. */
 	get size(): number {
 		return this.entries.size
+	}
+
+	/** How many channels are attached, across every shell. */
+	get attached(): number {
+		return this.channels.size
+	}
+
+	private refuse(id: string, reason: string): void {
+		this.deps.send({ t: 'exited', id, code: null, reason })
+	}
+
+	private broadcast(entry: TerminalEntry, control: Opened & { t: 'opened' | 'attach' }): void {
+		for (const id of entry.channels) this.deps.send({ ...control, id })
+	}
+
+	private attach(entry: TerminalEntry, id: string, cols: number, rows: number): void {
+		if (entry.idleTimer) clearTimeout(entry.idleTimer)
+		entry.idleTimer = undefined
+		entry.channels.add(id)
+		this.channels.set(id, entry)
+		entry.cols = cols
+		entry.rows = rows
+		// Still starting: `opened` reaches this channel with everyone else's.
+		const { pty, opened } = entry
+		if (!pty || !opened) return
+		this.deps.send({ t: 'attach', id, ...opened })
+		if (entry.output.length > 0) this.deps.send(encodeChannelFrame(id, entry.output.snapshot()))
+		// Two size changes, so the program gets SIGWINCH even at an unchanged size and redraws.
+		pty.resize(cols, rows > 1 ? rows - 1 : rows + 1)
+		pty.resize(cols, rows)
+		logger.info({ taskId: entry.taskId, channels: entry.channels.size }, 'Task terminal reattached')
+	}
+
+	private armIdle(entry: TerminalEntry): void {
+		if (entry.idleTimer || this.idleTimeoutMs <= 0 || entry.ended) return
+		entry.idleTimer = setTimeout(() => {
+			entry.idleTimer = undefined
+			if (entry.channels.size === 0) this.end(entry, TERMINAL_END.idle, null)
+		}, this.idleTimeoutMs)
+		entry.idleTimer.unref?.()
+	}
+
+	private endTask(taskId: string, reason: string): void {
+		for (const entry of [...this.entries.values()]) if (entry.taskId === taskId) this.end(entry, reason, null)
+	}
+
+	/** Forget the shell, tell every attached channel why it ended, and kill its process. */
+	private end(entry: TerminalEntry, reason: string, code: number | null): void {
+		if (entry.ended) return
+		entry.ended = true
+		entry.generation++
+		if (entry.idleTimer) clearTimeout(entry.idleTimer)
+		entry.idleTimer = undefined
+		if (this.entries.get(entry.key) === entry) this.entries.delete(entry.key)
+		for (const id of entry.channels) {
+			this.channels.delete(id)
+			this.deps.send({ t: 'exited', id, code, reason })
+		}
+		entry.channels.clear()
+		entry.output.clear()
+		const pty = entry.pty
+		entry.pty = null
+		pty?.kill()
+		logger.info({ taskId: entry.taskId, reason }, 'Task terminal ended')
+	}
+
+	/** Start (or restart) the entry's shell, then tell every attached channel it opened. */
+	private async start(entry: TerminalEntry): Promise<void> {
+		const generation = ++entry.generation
+		const current = () => !entry.ended && entry.generation === generation
+		const session = this.deps.collections.sessions.get(entry.sessionId)
+		if (!session || session.host_id !== this.deps.hostId || session.task_id !== entry.taskId) {
+			this.end(entry, 'session not found on this host', null)
+			return
+		}
+
+		let kind: TaskSandbox
+		try {
+			const task = await waitForTaskSandbox(
+				(taskId) => this.deps.collections.tasks.get(taskId),
+				entry.taskId,
+				this.deps.taskSyncTimeoutMs,
+			)
+			kind = sessionSandbox(task, this.deps.hostDefaultSandbox ?? process.env.DEVFLOW_AGENT_SANDBOX)
+		} catch (error) {
+			if (current()) this.end(entry, errorMessage(error), null)
+			return
+		}
+		// Closed, ended or restarted while waiting.
+		if (!current()) return
+		if (this.deps.collections.tasks.get(entry.taskId)?.archived) {
+			this.end(entry, TERMINAL_END.archived, null)
+			return
+		}
+
+		const command = resolveTerminalCommand({
+			kind,
+			workingDirectory: session.working_directory,
+			inheritedEnv: this.deps.inheritedEnv ?? process.env,
+			homeDirectory: this.deps.homeDirectory,
+		})
+		if (!command.ok) {
+			this.end(entry, command.reason, null)
+			return
+		}
+
+		let pty: Pty
+		try {
+			pty = this.deps.spawner.spawn(command.argv, {
+				cwd: command.cwd,
+				env: command.env,
+				cols: entry.cols,
+				rows: entry.rows,
+				onData: (bytes) => {
+					if (entry.pty !== pty) return
+					entry.output.push(bytes)
+					for (const id of entry.channels) this.deps.send(encodeChannelFrame(id, bytes))
+				},
+				onExit: (code) => {
+					if (entry.pty !== pty) return
+					entry.pty = null
+					this.end(entry, code === null ? 'shell killed' : 'shell exited', code)
+				},
+			})
+		} catch (error) {
+			logger.warn({ error, taskId: entry.taskId, cwd: command.cwd }, 'Could not start a task terminal')
+			this.end(entry, `could not start the shell: ${errorMessage(error)}`, null)
+			return
+		}
+		entry.pty = pty
+		entry.output.clear()
+		entry.opened = { kind, cwd: command.cwd, target: command.target }
+		this.broadcast(entry, { t: 'opened', ...entry.opened })
+		logger.info({ taskId: entry.taskId, sessionId: entry.sessionId, kind }, 'Task terminal opened')
 	}
 }

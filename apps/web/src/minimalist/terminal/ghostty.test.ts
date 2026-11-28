@@ -217,6 +217,19 @@ describe('Terminal', () => {
 		terminal.dispose()
 	})
 
+	it('resets to a blank screen with no scrollback and default modes', async () => {
+		const terminal = await Terminal.create(ghostty)
+		terminal.write(bytes(`${'line\r\n'.repeat(60)}\u001b[?1049h\u001b[?2004halt`))
+		terminal.reset()
+		expect(terminal.text().trim()).toBe('')
+		const sent: string[] = []
+		terminal.onData((data) => sent.push(new TextDecoder().decode(data)))
+		terminal.write(bytes('replayed\u001b[6n'))
+		expect(terminal.text().split('\n')[0]).toBe('replayed')
+		expect(sent).toEqual(['\u001b[1;9R'])
+		terminal.dispose()
+	})
+
 	it('keeps replies apart for two terminals on one module', async () => {
 		const first = await Terminal.create(ghostty)
 		const second = await Terminal.create(ghostty)

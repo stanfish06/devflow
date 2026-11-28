@@ -30,6 +30,7 @@ import { pullRequestBadge, useTaskPullRequest } from '@/minimalist/lib/pull-requ
 import { sessionName } from '@/minimalist/lib/session-name'
 import { isBusy, statusAnnouncement } from '@/minimalist/lib/status'
 import { useTaskNavigation } from '@/minimalist/lib/task-navigation'
+import { useTaskTerminalStatus } from '@/minimalist/lib/task-terminal'
 import { useUi } from '@/minimalist/lib/ui-state'
 import { useCopy } from '@/minimalist/lib/use-copy'
 import { useApi } from '@/orpc/client'
@@ -58,6 +59,7 @@ export function WiredTaskNavigation({
 }) {
 	const { task, sessions } = useTask(taskId)
 	const artifacts = useTaskArtifacts(taskId)
+	const terminalStatus = useTaskTerminalStatus(taskId)
 	const { workflowPhases } = useTaskWorkflowInfo(task ?? undefined)
 	const workflowSessions = useMemo(() => toWorkflowSessions(sessions, workflowPhases), [sessions, workflowPhases])
 	const navigation = useTaskNavigation(taskId, sessionId)
@@ -209,7 +211,13 @@ export function WiredTaskNavigation({
 							>
 								<SquareTerminal className="i" strokeWidth={1.6} />
 								<span className="t">Terminal</span>
-								{terminal.available ? null : <span className="meta">no session</span>}
+								{terminal.available ? (
+									terminalStatus ? (
+										<span className="meta">{terminalStatus}</span>
+									) : null
+								) : (
+									<span className="meta">no session</span>
+								)}
 							</button>
 						) : null}
 					</section>

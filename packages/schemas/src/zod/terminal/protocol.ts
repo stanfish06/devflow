@@ -45,23 +45,37 @@ export const ClientResizeSchema = z.strictObject({
 	cols: DimensionSchema,
 	rows: DimensionSchema,
 })
+/** End the shell for good (a detached socket keeps it running). */
 export const ClientCloseSchema = z.strictObject({ t: z.literal('close') })
-export const ClientControlSchema = z.discriminatedUnion('t', [ClientResizeSchema, ClientCloseSchema])
+/** End the shell and start a fresh one on the same channels. */
+export const ClientRestartSchema = z.strictObject({ t: z.literal('restart') })
+export const ClientControlSchema = z.discriminatedUnion('t', [
+	ClientResizeSchema,
+	ClientCloseSchema,
+	ClientRestartSchema,
+])
 export type ClientControl = z.infer<typeof ClientControlSchema>
 
 // relay → client
+/** A fresh shell started on this channel. */
 export const OpenedControlSchema = z.strictObject({
 	t: z.literal('opened'),
 	kind: TaskSandboxSchema,
 	cwd: z.string(),
 	target: TerminalTargetSchema,
 })
+/** The reply variant of `opened` for a shell that was already running: its recent output follows. */
+export const AttachControlSchema = OpenedControlSchema.extend({ t: z.literal('attach') })
 export const ExitedControlSchema = z.strictObject({
 	t: z.literal('exited'),
 	code: z.number().int().nullable(),
 	reason: z.string(),
 })
-export const ServerControlSchema = z.discriminatedUnion('t', [OpenedControlSchema, ExitedControlSchema])
+export const ServerControlSchema = z.discriminatedUnion('t', [
+	OpenedControlSchema,
+	AttachControlSchema,
+	ExitedControlSchema,
+])
 export type ServerControl = z.infer<typeof ServerControlSchema>
 
 // relay ⇄ daemon
@@ -73,6 +87,11 @@ export const HostOpenSchema = z.strictObject({
 	userId: z.string().min(1),
 	cols: DimensionSchema,
 	rows: DimensionSchema,
+	/**
+	 * Reattach to the running shell or fail; never start one. A client that lost its socket asks for
+	 * this, so a shell that ended meanwhile shows as ended instead of being silently replaced.
+	 */
+	attachOnly: z.boolean().optional(),
 })
 export const HostResizeSchema = z.strictObject({
 	t: z.literal('resize'),
@@ -80,16 +99,23 @@ export const HostResizeSchema = z.strictObject({
 	cols: DimensionSchema,
 	rows: DimensionSchema,
 })
+/** End the channel's shell. */
 export const HostCloseSchema = z.strictObject({ t: z.literal('close'), id: TerminalChannelIdSchema })
+/** The channel's socket went away; its shell keeps running. */
 export const HostDetachSchema = z.strictObject({ t: z.literal('detach'), id: TerminalChannelIdSchema })
+/** End the channel's shell and start a fresh one on every channel attached to it. */
+export const HostRestartSchema = z.strictObject({ t: z.literal('restart'), id: TerminalChannelIdSchema })
 export const HostOpenedSchema = OpenedControlSchema.extend({ id: TerminalChannelIdSchema })
+export const HostAttachSchema = AttachControlSchema.extend({ id: TerminalChannelIdSchema })
 export const HostExitedSchema = ExitedControlSchema.extend({ id: TerminalChannelIdSchema })
 export const HostControlSchema = z.discriminatedUnion('t', [
 	HostOpenSchema,
 	HostResizeSchema,
 	HostCloseSchema,
 	HostDetachSchema,
+	HostRestartSchema,
 	HostOpenedSchema,
+	HostAttachSchema,
 	HostExitedSchema,
 ])
 export type HostControl = z.infer<typeof HostControlSchema>

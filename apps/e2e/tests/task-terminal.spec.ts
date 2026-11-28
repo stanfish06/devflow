@@ -112,4 +112,40 @@ test.describe('task terminal', () => {
 		await page.keyboard.press('Control+Backquote')
 		await expect(pane.getByRole('textbox', { name: 'Terminal input' })).toBeFocused()
 	})
+
+	test('a reload reattaches to the same shell and replays its output; close ends it', async ({ page }) => {
+		await page.goto(`/tasks/${taskId}?session=${sessionId}`)
+		const pane = page.getByRole('region', { name: 'Terminal' })
+		// The row's name gains the shell's status once connected.
+		await page.getByRole('button', { name: /^Terminal/ }).click()
+		await expect(pane.locator('.term-head .meta')).toHaveText(worktree, { timeout: 30_000 })
+
+		await pane.getByRole('textbox', { name: 'Terminal input' }).focus()
+		await page.keyboard.type('echo marker-$RANDOM')
+		await page.keyboard.press('Enter')
+		let marker = ''
+		await expect
+			.poll(
+				async () => {
+					marker = /\n(marker-\d+)/.exec(await screenText(page))?.[1] ?? ''
+					return marker
+				},
+				{ timeout: 30_000 },
+			)
+			.not.toBe('')
+
+		// The pane's open state is kept per task, and the daemon kept the shell for the new socket.
+		await page.reload()
+		await expect(pane).toBeVisible()
+		await expect(pane.locator('.term-head .meta')).toHaveText(worktree, { timeout: 30_000 })
+		await expect.poll(() => screenText(page), { timeout: 30_000 }).toContain(`\n${marker}`)
+
+		// Close ends the shell and hides the pane; reopening starts a fresh one without the marker.
+		await pane.getByRole('button', { name: 'Close terminal' }).click()
+		await expect(pane).toBeHidden()
+		await page.getByRole('button', { name: /^Terminal/ }).click()
+		await expect(pane.locator('.term-head .meta')).toHaveText(worktree, { timeout: 30_000 })
+		await expect.poll(() => screenText(page), { timeout: 30_000 }).not.toContain(marker)
+		await pane.getByRole('button', { name: 'Close terminal' }).click()
+	})
 })
