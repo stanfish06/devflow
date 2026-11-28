@@ -6,6 +6,7 @@ import { defaultShutdownCoordinator } from './agents/claudecode/shutdown'
 import type { DaemonServices } from './agents/claudecode/types'
 import { executeCodelayerSlot, failUnsupportedAgent } from './devflow/codex-app-server'
 import { removeStaleSandboxContainers } from './devflow/docker-sandbox'
+import { startTerminalLink } from './devflow/terminal/terminal-link'
 import { watchTaskVms } from './devflow/vm-sandbox'
 import { createDaemonRuntime } from './effects/runtime'
 import { createClaudeSessionExecutor } from './effects/services/claude-sessions/claude-session-executor'
@@ -156,6 +157,13 @@ async function startDaemonInitialized(
 		logger.debug('Collections initialized')
 		// Adopt VMs left by an earlier daemon; delete task VMs once their task is seen archived.
 		const stopTaskVms = watchTaskVms(collections)
+		// Task terminals: one outbound socket to the relay; PTYs for this host's sessions.
+		const terminalLink = startTerminalLink({
+			syncOrigin,
+			token: identity.token,
+			hostId: identity.hostId,
+			collections,
+		})
 		daemonRuntime.runFork(
 			Effect.gen(function* () {
 				const workspaceSetup = yield* WorkspaceSetup
@@ -275,6 +283,7 @@ async function startDaemonInitialized(
 			stopSelfUpdate: () => Effect.runPromise(Scope.close(selfUpdateScope, Exit.void)),
 			stopCaptureSources: async () => {
 				stopTaskVms()
+				terminalLink.stop()
 				commitWatcher?.stop()
 				repositoryObserver?.stop()
 				await daemonRuntime.runPromise(

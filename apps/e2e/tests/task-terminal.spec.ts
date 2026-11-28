@@ -1,0 +1,84 @@
+import { randomUUID } from 'node:crypto'
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+import { expect, type Page, test } from '@playwright/test'
+
+import { expectStackUp } from './helpers'
+import { connectToStack } from './stack-database'
+
+const taskId = randomUUID()
+const sessionId = randomUUID()
+// The daemon runs on this machine with the stack, so the worktree can be any local directory.
+const worktree = realpathSync(mkdtempSync(join(tmpdir(), 'devflow-terminal-')))
+
+/** What the terminal shows; the canvas holds no text, so TerminalPane exposes it on its element. */
+const screenText = (page: Page) =>
+	page
+		.locator('.task-term .term-view')
+		.evaluate((element) => (element as HTMLElement & { terminalText?: () => string }).terminalText?.() ?? '')
+
+test.describe('task terminal', () => {
+	test.skip(
+		process.env.DEVFLOW_E2E_TERMINAL !== '1',
+		'Opens a real shell on the local daemon host: set DEVFLOW_E2E_TERMINAL=1',
+	)
+
+	// A `none` task whose one session waits for the user on the stack's own online host.
+	test.beforeAll(async () => {
+		await expectStackUp()
+		const { client, config } = await connectToStack()
+		try {
+			const host = await client.query<{ host_id: string }>(
+				`SELECT host_id FROM online_hosts WHERE organization_id = $1 AND user_id = $2 AND status = 'online'
+				 ORDER BY last_seen DESC LIMIT 1`,
+				[config.organizationId, config.userId],
+			)
+			const hostId = host.rows[0]?.host_id
+			if (!hostId) throw new Error('No online daemon host: start the stack with `bun run devflow up`')
+			const now = Date.now()
+			await client.query('BEGIN')
+			await client.query(
+				`INSERT INTO tasks (id, organization_id, created_by, resource_owner_user_id, name, sandbox)
+				 VALUES ($1, $2, $3, $3, 'Terminal fixture', 'none')`,
+				[taskId, config.organizationId, config.userId],
+			)
+			await client.query(
+				`INSERT INTO sessions (id, organization_id, task_id, created_by, resource_owner_user_id,
+				 host_id, working_directory, coding_agent, status, title, created_at, updated_at, last_activity_at)
+				 VALUES ($1, $2, $3, $4, $4, $5, $6, 'claude', 'ready_for_input', 'Terminal fixture', $7, $7, $7)`,
+				[sessionId, config.organizationId, taskId, config.userId, hostId, worktree, now],
+			)
+			await client.query('COMMIT')
+		} finally {
+			await client.end()
+		}
+	})
+
+	test.afterAll(async () => {
+		const { client } = await connectToStack()
+		try {
+			await client.query('DELETE FROM sessions WHERE task_id = $1', [taskId])
+			await client.query('DELETE FROM tasks WHERE id = $1', [taskId])
+		} finally {
+			await client.end()
+		}
+		rmSync(worktree, { recursive: true, force: true })
+	})
+
+	test('opens a shell in the worktree from the Terminal row', async ({ page }) => {
+		await page.goto(`/tasks/${taskId}?session=${sessionId}`)
+		const pane = page.getByRole('region', { name: 'Terminal' })
+		await expect(pane).toBeHidden()
+		await page.getByRole('button', { name: 'Terminal', exact: true }).click()
+		await expect(pane).toBeVisible()
+		// The header shows the working directory once the daemon has opened the PTY.
+		await expect(pane.locator('.term-head .meta')).toHaveText(worktree, { timeout: 30_000 })
+
+		await pane.getByRole('textbox', { name: 'Terminal input' }).focus()
+		await page.keyboard.type('pwd')
+		await page.keyboard.press('Enter')
+		await expect.poll(() => screenText(page), { timeout: 30_000 }).toContain(`\n${worktree}`)
+	})
+})

@@ -32,6 +32,7 @@
     "ohash": "^2.0.11",
     "postgres": "^3.4.8",
     "undici": "8.3.0",
+    "ws": "^8.21.3",
     "zod": "catalog:"
   },
   "devDependencies": {
@@ -42,6 +43,7 @@
     "@tanstack/electric-db-collection": "catalog:",
     "@types/bun": "latest",
     "@types/node": "catalog:",
+    "@types/ws": "^8.18.1",
     "@durable-streams/client": "catalog:",
     "yjs": "catalog:",
     "y-protocols": "catalog:",

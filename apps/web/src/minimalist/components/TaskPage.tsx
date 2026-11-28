@@ -21,6 +21,7 @@ import { ArtifactView } from './ArtifactPanel'
 import { PullRequestPanel } from './PullRequestPanel'
 import { ResizeHandle } from './ResizeHandle'
 import { ReviewPanel } from './ReviewPanel'
+import { TerminalPane } from './TerminalPane'
 import { ThreadView } from './ThreadView'
 import { WiredTaskNavigation } from './WiredTaskNavigation'
 import { WorkspaceSetup } from './WorkspaceSetup'
@@ -35,6 +36,7 @@ export function MinimalistTaskPage({ taskId, sessionId }: { taskId: string; sess
 	const { search, relink } = navigation
 	const { taskSidebarOpen, toggleTaskSidebar, panelOpen, togglePanel } = useUi()
 	const [compact, setCompact] = useState(() => matchMedia('(max-width: 1200px)').matches)
+	const [terminalOpen, setTerminalOpen] = useState(false)
 	useMountEffect(() => {
 		const query = matchMedia('(max-width: 1200px)')
 		const update = () => setCompact(query.matches)
@@ -188,6 +190,10 @@ export function MinimalistTaskPage({ taskId, sessionId }: { taskId: string; sess
 					<ResizeHandle pane="task-right" edge="left" />
 				</aside>
 			) : null}
+			{/* Fixed slot under the centre column: never remounts when the centre column swaps. */}
+			<section className="term task-term" hidden={!terminalOpen} aria-label="Terminal">
+				<TerminalPane taskId={taskId} sessionId={session?.id} active={terminalOpen} />
+			</section>
 			{hasArtifact && session && !pr ? (
 				<button
 					className="task-right-close iconbtn"
@@ -211,7 +217,15 @@ export function MinimalistTaskPage({ taskId, sessionId }: { taskId: string; sess
 	// The navigation sits inside the diff scope too, so its Changes row can count lines.
 	const layout = (body: ReactNode) => (
 		<div className="task-layout">
-			<WiredTaskNavigation taskId={taskId} sessionId={session?.id} />
+			<WiredTaskNavigation
+				taskId={taskId}
+				sessionId={session?.id}
+				terminal={{
+					open: terminalOpen,
+					available: Boolean(session),
+					toggle: () => setTerminalOpen((open) => !open),
+				}}
+			/>
 			{taskSidebarOpen ? (
 				<button
 					className="task-nav-scrim"

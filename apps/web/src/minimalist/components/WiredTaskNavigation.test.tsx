@@ -312,3 +312,53 @@ describe('task navigation list layout', () => {
 		expect(localStorage.getItem('hl-min-width-task-sessions')).toBeNull()
 	})
 })
+
+describe('task terminal', () => {
+	const emptySessions = () =>
+		useSync.mockReturnValue({
+			sessionsCollection: syncedSession({
+				id: 'none',
+				task_id: 'task',
+				title: null,
+				summary: null,
+				archived: false,
+				status: 'ready_for_input',
+				labels: [],
+			}).collection,
+		})
+
+	it('docks the terminal under the centre column while the right column spans both rows', () => {
+		expect(cssRule('.task-content')).toContain('display: grid;')
+		expect(cssRule('.task-content')).toContain('grid-template-columns: minmax(0, 1fr) auto;')
+		expect(cssRule('.task-content')).toContain('grid-template-rows: minmax(0, 1fr) auto;')
+		expect(cssRule('.task-primary')).toContain('grid-column: 1;')
+		expect(cssRule('.task-primary')).toContain('grid-row: 1;')
+		expect(cssRule('.task-term')).toContain('grid-column: 1;')
+		expect(cssRule('.task-term')).toContain('grid-row: 2;')
+		expect(cssRule('.task-right')).toContain('grid-column: 2;')
+		expect(cssRule('.task-right')).toContain('grid-row: 1 / -1;')
+	})
+
+	it('toggles the terminal from its row, even for a task without reviewable changes', () => {
+		data.sessions = []
+		emptySessions()
+		const toggle = vi.fn()
+		const { rerender } = render(
+			<WiredTaskNavigation taskId="task" terminal={{ open: false, available: true, toggle }} />,
+		)
+		const row = within(screen.getByRole('region', { name: 'Task views' })).getByRole('button', { name: 'Terminal' })
+		expect(row).toHaveAttribute('aria-pressed', 'false')
+		fireEvent.click(row)
+		expect(toggle).toHaveBeenCalledOnce()
+		expect(closeTaskSidebarOnNarrow).toHaveBeenCalled()
+		rerender(<WiredTaskNavigation taskId="task" terminal={{ open: true, available: true, toggle }} />)
+		expect(screen.getByRole('button', { name: 'Terminal' })).toHaveClass('sel')
+	})
+
+	it('leaves the row out where there is no terminal to drive', () => {
+		data.sessions = []
+		emptySessions()
+		render(<WiredTaskNavigation taskId="task" />)
+		expect(screen.queryByRole('button', { name: /Terminal/ })).toBeNull()
+	})
+})

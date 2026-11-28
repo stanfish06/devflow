@@ -4552,8 +4552,17 @@
 	.task-nav .row.archived .t {
 		color: var(--fg-3);
 	}
+	/* The Terminal row of a task without a session. */
+	.task-nav .row:disabled {
+		color: var(--fg-3);
+		background: none;
+		cursor: default;
+	}
+	/* Two rows: the centre column over the task terminal, with the right column spanning both. */
 	.task-content {
-		display: flex;
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) auto;
+		grid-template-rows: minmax(0, 1fr) auto;
 		flex: 1;
 		min-width: 0;
 		min-height: 0;
@@ -4570,7 +4579,8 @@
 		display: none !important;
 	}
 	.task-primary {
-		flex: 1;
+		grid-column: 1;
+		grid-row: 1;
 		min-width: 0;
 		min-height: 0;
 		display: flex;
@@ -4580,29 +4590,18 @@
 		flex: 1;
 		min-height: 0;
 	}
-	/* The task's shell, docked under the session. */
-	.term {
+	/* The task's shell, docked under the centre column at its full width. */
+	.task-term {
+		grid-column: 1;
+		grid-row: 2;
 		position: relative;
-		flex: none;
-		max-height: 70%;
+		height: var(--task-term-h, 280px);
+		max-height: 60vh;
+		min-width: 0;
 		display: flex;
 		flex-direction: column;
 		border-top: 1px solid var(--line);
 		background: var(--sidebar);
-	}
-	.term-resize {
-		position: absolute;
-		top: -3px;
-		left: 0;
-		right: 0;
-		height: 6px;
-		cursor: row-resize;
-		z-index: 2;
-	}
-	.term-resize:hover,
-	.term-resize:focus-visible {
-		background: var(--line-2);
-		outline: none;
 	}
 	.term-head {
 		display: flex;
@@ -4632,15 +4631,47 @@
 		width: 24px;
 		height: 24px;
 	}
+	.term-kind {
+		flex: none;
+		padding: 0 6px;
+		border: 1px solid var(--line-2);
+		border-radius: 6px;
+		color: var(--fg-2);
+		font-family: var(--mono);
+		font-size: 11px;
+	}
 	.term-view {
+		position: relative;
 		flex: 1;
 		min-height: 0;
-		padding: 2px 0 6px 14px;
-	}
-	.term-xterm {
-		width: 100%;
-		height: 100%;
 		overflow: hidden;
+		padding: 2px 14px 6px;
+		background: var(--terminal-bg, var(--bg));
+		color: var(--terminal-fg, var(--fg));
+		cursor: text;
+	}
+	.term-canvas {
+		display: block;
+		font-family: var(--mono);
+	}
+	/* Holds focus and receives keys, paste and IME composition; the canvas shows the screen. */
+	.term-input {
+		position: absolute;
+		top: 0;
+		left: 0;
+		width: 1px;
+		height: 1px;
+		padding: 0;
+		border: 0;
+		opacity: 0;
+		resize: none;
+		overflow: hidden;
+		pointer-events: none;
+	}
+	.term-empty {
+		color: var(--fg-3);
+		font-size: 12px;
+		cursor: default;
 	}
 	.task-thread.task-primary {
 		order: 1;
@@ -4653,6 +4684,8 @@
 		overflow: hidden;
 	}
 	.task-right {
+		grid-column: 2;
+		grid-row: 1 / -1;
 		position: relative;
 		order: 2;
 		width: var(--task-right-w, 340px);
@@ -4785,6 +4818,8 @@
 		}
 		.task-right {
 			display: none;
+			/* Out of the grid: the drawer covers the whole content box, bar included. */
+			grid-area: auto;
 			position: absolute;
 			z-index: 8;
 			inset: 0 0 0 auto;

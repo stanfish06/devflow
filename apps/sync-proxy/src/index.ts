@@ -3,6 +3,7 @@ import { Server } from 'node:http'
 
 import { serve } from '@hono/node-server'
 import { validateDaemonToken } from './auth/daemon-tokens'
+import { createJWTValidator } from './auth/jwt-validator'
 import { db } from './lib/db'
 import { makeProxyRuntimeConfig } from './lib/effect/proxy-runtime-config.service'
 import { createAppRuntime, makeProductionAppLayer } from './lib/effect/runtime'
@@ -10,6 +11,8 @@ import { logger } from './lib/logger'
 import { resolveProxyRuntimeEnvironment } from './runtime-environment'
 import { createApp } from './server'
 import { resolveElectricProxyPort } from './server-port'
+import { createTerminalAuthorizer } from './terminals/authorize'
+import { attachTerminalRelay } from './terminals/relay'
 
 const {
 	electricShapeUrl: ELECTRIC_SHAPE_URL,
@@ -56,6 +59,12 @@ if (!(server instanceof Server)) {
 }
 server.keepAliveTimeout = 0
 
+// Task terminals: WebSocket upgrades on the same server, outside the Hono app.
+const terminalRelay = attachTerminalRelay(
+	server,
+	createTerminalAuthorizer({ db, validateJWT: createJWTValidator(appRuntime), validateDaemonToken }),
+)
+
 // Defense-in-depth backstop. The undici-proxy-fetch handler covers the known upstream-body-abort
 // path; this catches any OTHER stray async socket error so it can't take down the task. Benign
 // upstream socket teardown must not kill the task; anything else is a real bug and exits.
@@ -80,6 +89,7 @@ process.on('uncaughtException', (error) => {
 })
 
 const shutdown = () => {
+	terminalRelay.close()
 	server.close((err) => {
 		if (err) {
 			console.error(err)

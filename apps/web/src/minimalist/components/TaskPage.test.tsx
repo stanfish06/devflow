@@ -7,11 +7,12 @@ import { UiProvider } from '@/minimalist/lib/ui-state'
 
 import { MinimalistTaskPage } from './TaskPage'
 
-const { data, route, navigate, mounts } = vi.hoisted(() => ({
+const { data, route, navigate, mounts, terminalMounts } = vi.hoisted(() => ({
 	data: { task: null as unknown, sessions: [] as Session[], artifacts: [] as unknown[], canSend: true },
 	route: { search: {} as Record<string, unknown> },
 	navigate: vi.fn(),
 	mounts: vi.fn(),
+	terminalMounts: vi.fn(),
 }))
 vi.mock('./TaskDetails', () => ({ WiredTaskDetails: () => null }))
 vi.mock('@/minimalist/lib/auto-advance', () => ({
@@ -84,6 +85,12 @@ vi.mock('./ArtifactPanel', () => ({
 	},
 }))
 vi.mock('./PullRequestPanel', () => ({ PullRequestPanel: () => <div>PR details</div> }))
+vi.mock('./TerminalPane', () => ({
+	TerminalPane: ({ sessionId, active }: { sessionId?: string; active: boolean }) => {
+		useState(() => terminalMounts(sessionId))
+		return <output data-testid="terminal" data-active={String(active)} data-session={sessionId ?? ''} />
+	},
+}))
 vi.mock('./ReviewPanel', () => ({ ReviewPanel: () => <div>Files and diffs</div>, useDiffTotals: () => null }))
 vi.mock('./WorkspaceSetup', () => ({ WorkspaceSetup: () => <div>Workspace recovery</div> }))
 
@@ -240,6 +247,43 @@ describe('task destinations', () => {
 		expect(screen.getByRole('main', { name: 'Artifact' })).toBeVisible()
 		expect(screen.getByTestId('target-prd')).toHaveTextContent('No recipient')
 		expect(screen.queryByTestId('thread')).toBeNull()
+	})
+	it('opens the terminal under the centre column from the Terminal row and closes it again', () => {
+		const view = openPage('first')
+		// A hidden region has no accessible name, so find the slot by its class.
+		const pane = view.container.querySelector<HTMLElement>('section.task-term')
+		if (!pane) throw new Error('no terminal slot')
+		expect(pane).toHaveAttribute('aria-label', 'Terminal')
+		expect(pane).not.toBeVisible()
+		expect(screen.getByTestId('terminal')).toHaveAttribute('data-active', 'false')
+		view.click('Terminal')
+		expect(pane).toBeVisible()
+		expect(screen.getByRole('region', { name: 'Terminal' })).toBe(pane)
+		expect(screen.getByRole('button', { name: 'Terminal' })).toHaveAttribute('aria-pressed', 'true')
+		expect(screen.getByTestId('terminal')).toHaveAttribute('data-active', 'true')
+		expect(screen.getByTestId('terminal')).toHaveAttribute('data-session', 'first')
+		view.click('Terminal')
+		expect(pane).not.toBeVisible()
+		expect(screen.getByRole('button', { name: 'Terminal' })).toHaveAttribute('aria-pressed', 'false')
+	})
+	it('keeps the same terminal mounted while artifacts, changes and pull requests take the centre', () => {
+		const view = openPage('first')
+		view.click('Terminal')
+		view.click('prd.md')
+		expect(screen.getByRole('main', { name: 'Artifact' })).toBeVisible()
+		expect(screen.getByRole('region', { name: 'Terminal' })).toBeVisible()
+		view.click('research.md')
+		view.click('Pull requests')
+		view.click('Changes')
+		expect(screen.getByRole('region', { name: 'Terminal' })).toBeVisible()
+		expect(terminalMounts).toHaveBeenCalledOnce()
+	})
+	it('disables the Terminal row for a task without a session', () => {
+		data.sessions = []
+		openPage()
+		const row = screen.getByRole('button', { name: /^Terminal/ })
+		expect(row).toBeDisabled()
+		expect(row).toHaveAttribute('title', 'Start a session to open a terminal')
 	})
 	it('keeps the selected recipient when switching artifacts and opening PR, and refuses a read-only recipient', () => {
 		data.canSend = false

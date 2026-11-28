@@ -1,5 +1,6 @@
 import { effectivePublicPermission } from '@devflow/db/artifact-public-permission'
 import { artifacts } from '@devflow/db/tables/artifacts'
+import { onlineHosts } from '@devflow/db/tables/online-hosts'
 import { organizationSettings } from '@devflow/db/tables/organization-settings'
 import { sessions } from '@devflow/db/tables/sessions'
 import { taskOrganizationAcl } from '@devflow/db/tables/task-organization-acl'
@@ -34,7 +35,8 @@ function maxTaskPermission(a: AclPermissionLevel | null, b: AclPermissionLevel |
 	return TASK_PERMISSION_RANK[a] >= TASK_PERMISSION_RANK[b] ? a : b
 }
 
-async function getEffectiveTaskPermission(
+/** The caller's task permission: owner → edit, else the stronger of their user and organization ACLs. */
+export async function getEffectiveTaskPermission(
 	db: DbClient,
 	taskId: string,
 	userId: string,
@@ -215,6 +217,31 @@ export async function canReadSession(
 ): Promise<boolean> {
 	const capability = await getSessionCapabilities(db, sessionId, userId, organizationId)
 	return SESSION_ACCESS_CONTROL_RANK[capability.accessLevel] >= SESSION_ACCESS_CONTROL_RANK.view
+}
+
+/**
+ * Whether `hostId` is an online host registered by this user in this organization. Mirrors
+ * validateHostOwnership in apps/api/src/db/host-auth.ts.
+ */
+export async function hostIsOwnedBy(
+	db: DbClient,
+	hostId: string,
+	userId: string,
+	organizationId: string,
+): Promise<boolean> {
+	const [host] = await db
+		.select({ hostId: onlineHosts.host_id })
+		.from(onlineHosts)
+		.where(
+			and(
+				eq(onlineHosts.host_id, hostId),
+				eq(onlineHosts.user_id, userId),
+				eq(onlineHosts.organization_id, organizationId),
+				eq(onlineHosts.status, 'online'),
+			),
+		)
+		.limit(1)
+	return host !== undefined
 }
 
 /** Membership comes from authenticated organization context, matched against the stored session organization. */
