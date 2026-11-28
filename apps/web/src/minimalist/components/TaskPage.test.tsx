@@ -1,8 +1,9 @@
 import type { Session } from '@devflow/db/tables/sessions'
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { type ReactNode, useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { requestTerminal } from '@/minimalist/lib/terminal-requests'
 import { UiProvider } from '@/minimalist/lib/ui-state'
 
 import { MinimalistTaskPage } from './TaskPage'
@@ -50,11 +51,13 @@ vi.mock('./ThreadView', () => ({
 		})
 		return (
 			<div data-testid="thread" data-visible={String(visible)}>
-				<textarea
-					aria-label={`Draft ${sessionId}`}
-					value={draft}
-					onChange={(event) => setDraft(event.target.value)}
-				/>
+				<div className="composer">
+					<textarea
+						aria-label={`Draft ${sessionId}`}
+						value={draft}
+						onChange={(event) => setDraft(event.target.value)}
+					/>
+				</div>
 			</div>
 		)
 	},
@@ -88,7 +91,12 @@ vi.mock('./PullRequestPanel', () => ({ PullRequestPanel: () => <div>PR details</
 vi.mock('./TerminalPane', () => ({
 	TerminalPane: ({ sessionId, active }: { sessionId?: string; active: boolean }) => {
 		useState(() => terminalMounts(sessionId))
-		return <output data-testid="terminal" data-active={String(active)} data-session={sessionId ?? ''} />
+		return (
+			<>
+				<output data-testid="terminal" data-active={String(active)} data-session={sessionId ?? ''} />
+				<textarea className="term-input" aria-label="Terminal input" />
+			</>
+		)
 	},
 }))
 vi.mock('./ReviewPanel', () => ({ ReviewPanel: () => <div>Files and diffs</div>, useDiffTotals: () => null }))
@@ -277,6 +285,28 @@ describe('task destinations', () => {
 		view.click('Changes')
 		expect(screen.getByRole('region', { name: 'Terminal' })).toBeVisible()
 		expect(terminalMounts).toHaveBeenCalledOnce()
+	})
+	it('opens the terminal with ⌃`, then moves focus between it and the composer', () => {
+		const view = openPage('first')
+		act(() => requestTerminal())
+		view.update()
+		expect(screen.getByRole('region', { name: 'Terminal' })).toBeVisible()
+		expect(screen.getByTestId('terminal')).toHaveAttribute('data-active', 'true')
+		// The real pane focuses its input when it opens.
+		const terminal = screen.getByLabelText('Terminal input')
+		terminal.focus()
+		act(() => requestTerminal())
+		expect(screen.getByLabelText('Draft first')).toHaveFocus()
+		act(() => requestTerminal())
+		expect(terminal).toHaveFocus()
+		expect(screen.getByRole('region', { name: 'Terminal' })).toBeVisible()
+	})
+	it('ignores ⌃` on a task without a session', () => {
+		data.sessions = []
+		const view = openPage()
+		act(() => requestTerminal())
+		view.update()
+		expect(view.container.querySelector('section.task-term')).not.toBeVisible()
 	})
 	it('disables the Terminal row for a task without a session', () => {
 		data.sessions = []

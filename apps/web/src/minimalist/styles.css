@@ -4668,6 +4668,17 @@
 		overflow: hidden;
 		pointer-events: none;
 	}
+	/* The terminal keeps the textarea on its cursor; during IME composition it shows the text being composed. */
+	.term-input.composing {
+		z-index: 1;
+		width: 30ch;
+		opacity: 1;
+		outline: none;
+		background: var(--terminal-bg, var(--bg));
+		color: var(--terminal-fg, var(--fg));
+		font: 12.5px / 1.4 var(--mono);
+		text-decoration: underline;
+	}
 	.term-empty {
 		color: var(--fg-3);
 		font-size: 12px;

@@ -81,4 +81,35 @@ test.describe('task terminal', () => {
 		await page.keyboard.press('Enter')
 		await expect.poll(() => screenText(page), { timeout: 30_000 }).toContain(`\n${worktree}`)
 	})
+
+	test('⌃` opens and focuses the terminal, and leaving the alternate screen restores the shell', async ({ page }) => {
+		await page.goto(`/tasks/${taskId}?session=${sessionId}`)
+		const pane = page.getByRole('region', { name: 'Terminal' })
+		// The row is enabled once the task's session has synced, which is when ⌃` can open the pane.
+		await expect(page.getByRole('button', { name: 'Terminal', exact: true })).toBeEnabled()
+		await expect(pane).toBeHidden()
+		await page.keyboard.press('Control+Backquote')
+		await expect(pane).toBeVisible()
+		await expect(pane.getByRole('textbox', { name: 'Terminal input' })).toBeFocused()
+		await expect(pane.locator('.term-head .meta')).toHaveText(worktree, { timeout: 30_000 })
+
+		await page.keyboard.type('echo before-$((40 + 2))')
+		await page.keyboard.press('Enter')
+		await expect.poll(() => screenText(page), { timeout: 30_000 }).toContain('\nbefore-42')
+
+		// A full-screen program's screen replaces the shell's, then hands it back untouched.
+		await page.keyboard.type("printf '\\e[?1049h'")
+		await page.keyboard.press('Enter')
+		await expect.poll(() => screenText(page), { timeout: 30_000 }).not.toContain('before-42')
+		await page.keyboard.type("printf '\\e[?1049l'")
+		await page.keyboard.press('Enter')
+		await expect.poll(() => screenText(page), { timeout: 30_000 }).toContain('\nbefore-42')
+		await expect.poll(() => screenText(page)).toContain("printf '\\e[?1049h'")
+
+		// ⌃` again moves focus to the composer, and back.
+		await page.keyboard.press('Control+Backquote')
+		await expect(pane.getByRole('textbox', { name: 'Terminal input' })).not.toBeFocused()
+		await page.keyboard.press('Control+Backquote')
+		await expect(pane.getByRole('textbox', { name: 'Terminal input' })).toBeFocused()
+	})
 })

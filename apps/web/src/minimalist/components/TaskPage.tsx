@@ -14,6 +14,7 @@ import {
 	rememberSession,
 	useTaskNavigation,
 } from '@/minimalist/lib/task-navigation'
+import { toggleTerminalFocus, useTerminalRequests } from '@/minimalist/lib/terminal-requests'
 import { linkRequest } from '@/minimalist/lib/thread-panel'
 import { useUi } from '@/minimalist/lib/ui-state'
 
@@ -37,6 +38,11 @@ export function MinimalistTaskPage({ taskId, sessionId }: { taskId: string; sess
 	const { taskSidebarOpen, toggleTaskSidebar, panelOpen, togglePanel } = useUi()
 	const [compact, setCompact] = useState(() => matchMedia('(max-width: 1200px)').matches)
 	const [terminalOpen, setTerminalOpen] = useState(false)
+	// ⌃`: open the terminal (the pane focuses it), or move focus between it and the composer.
+	useTerminalRequests(() => {
+		if (terminalOpen) toggleTerminalFocus()
+		else setTerminalOpen(true)
+	}, Boolean(session))
 	useMountEffect(() => {
 		const query = matchMedia('(max-width: 1200px)')
 		const update = () => setCompact(query.matches)

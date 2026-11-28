@@ -13,6 +13,7 @@ import { Toast } from '@/minimalist/components/Toast'
 import { useOpenTaskId, useTaskTree } from '@/minimalist/lib/data'
 import { useMinimalistInbox } from '@/minimalist/lib/inbox'
 import { matchShortcut, type ShortcutId } from '@/minimalist/lib/shortcuts'
+import { requestTerminal } from '@/minimalist/lib/terminal-requests'
 import { useUi } from '@/minimalist/lib/ui-state'
 import { useArchive } from '@/minimalist/lib/use-archive'
 import { useUnreadActions } from '@/minimalist/lib/use-unread'
@@ -35,7 +36,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 		const index = ordered.findIndex((row) => row.task.id === currentTaskId)
 		openTask(ordered[index === -1 ? 0 : (index + by + ordered.length) % ordered.length]?.task.id)
 	}
-	// Fork runs in the thread, which knows your last message.
+	// Fork runs in the thread, which knows your last message; the terminal belongs to the task page.
 	const actions: Partial<Record<ShortcutId, (digit: number) => void>> = {
 		'new-task': () => void navigate({ to: '/', search: {} }),
 		search: () => ui.setSearchOpen(true),
@@ -54,6 +55,7 @@ export function AppShell({ children }: { children: ReactNode }) {
 			const latest = ordered.find((row) => row.task.id === currentTaskId)?.latest
 			if (currentTaskId && latest) void markUnread(currentTaskId, latest.id)
 		},
+		terminal: requestTerminal,
 		attention: ui.toggleAttentionView,
 		'next-attention': () => {
 			const next = nextJumpRow(rows, useNotificationInboxStore.getState().opened)
