@@ -4758,7 +4758,8 @@
 		order: 1;
 		overflow: hidden;
 	}
-	.task-nav-browser {
+	/* The Browser and Terminal rows, under the task details. */
+	.task-nav-panes {
 		flex: none;
 		padding: 0 8px 6px;
 	}

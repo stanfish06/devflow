@@ -108,9 +108,32 @@ export function WiredTaskNavigation({
 			</header>
 			<WiredTaskTools taskId={taskId} />
 			<WiredTaskDetails taskId={taskId} />
-			{agentBrowserEnabled ? (
-				<div className="task-nav-browser">
-					<BrowserNavButton taskId={taskId} sessionId={sessionId} />
+			{agentBrowserEnabled || terminal ? (
+				<div className="task-nav-panes">
+					{agentBrowserEnabled ? <BrowserNavButton taskId={taskId} sessionId={sessionId} /> : null}
+					{terminal ? (
+						<button
+							type="button"
+							className={`row${terminal.open ? ' sel' : ''}`}
+							aria-pressed={terminal.open}
+							disabled={!terminal.available}
+							title={terminal.available ? undefined : 'Start a session to open a terminal'}
+							onClick={() => {
+								terminal.toggle()
+								closeTaskSidebarOnNarrow()
+							}}
+						>
+							<SquareTerminal className="i" strokeWidth={1.6} />
+							<span className="t">Terminal</span>
+							{terminal.available ? (
+								terminalStatus ? (
+									<span className="meta">{terminalStatus}</span>
+								) : null
+							) : (
+								<span className="meta">no session</span>
+							)}
+						</button>
+					) : null}
 				</div>
 			) : null}
 			{workflowPhases.length > 0 ? (
@@ -206,49 +229,22 @@ export function WiredTaskNavigation({
 						) : null}
 					</div>
 				</section>
-				{canReview(task) || terminal ? (
+				{canReview(task) ? (
 					<section className="task-nav-group task-nav-views" aria-label="Task views">
-						{canReview(task) ? (
-							<>
-								<button
-									type="button"
-									className={`row${navigation.search.view === 'changes' || navigation.search.diffFileId || navigation.search.diffCommentId ? ' sel' : ''}`}
-									aria-current={navigation.search.view === 'changes' ? 'page' : undefined}
-									onClick={() => {
-										navigation.open('review')
-										closeTaskSidebarOnNarrow()
-									}}
-								>
-									<FileDiff className="i" strokeWidth={1.6} />
-									<span className="t">Changes</span>
-									<WiredDiffTotals task={task} />
-								</button>
-								<WiredPullRequestRow taskId={taskId} sessionId={sessionId} />
-							</>
-						) : null}
-						{terminal ? (
-							<button
-								type="button"
-								className={`row${terminal.open ? ' sel' : ''}`}
-								aria-pressed={terminal.open}
-								disabled={!terminal.available}
-								title={terminal.available ? undefined : 'Start a session to open a terminal'}
-								onClick={() => {
-									terminal.toggle()
-									closeTaskSidebarOnNarrow()
-								}}
-							>
-								<SquareTerminal className="i" strokeWidth={1.6} />
-								<span className="t">Terminal</span>
-								{terminal.available ? (
-									terminalStatus ? (
-										<span className="meta">{terminalStatus}</span>
-									) : null
-								) : (
-									<span className="meta">no session</span>
-								)}
-							</button>
-						) : null}
+						<button
+							type="button"
+							className={`row${navigation.search.view === 'changes' || navigation.search.diffFileId || navigation.search.diffCommentId ? ' sel' : ''}`}
+							aria-current={navigation.search.view === 'changes' ? 'page' : undefined}
+							onClick={() => {
+								navigation.open('review')
+								closeTaskSidebarOnNarrow()
+							}}
+						>
+							<FileDiff className="i" strokeWidth={1.6} />
+							<span className="t">Changes</span>
+							<WiredDiffTotals task={task} />
+						</button>
+						<WiredPullRequestRow taskId={taskId} sessionId={sessionId} />
 					</section>
 				) : null}
 			</nav>

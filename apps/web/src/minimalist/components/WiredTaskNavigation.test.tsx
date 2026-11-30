@@ -8,6 +8,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import type { ReactNode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { useSettingsStore } from '@/hooks/stores/settingsStore'
 import { setTaskTerminalStatus } from '@/minimalist/lib/task-terminal'
 
 import { WiredTaskNavigation } from './WiredTaskNavigation'
@@ -28,6 +29,13 @@ const { useSync, data, updateTask, selectSession, openView, closeTaskSidebarOnNa
 	},
 }))
 vi.mock('./TaskDetails', () => ({ WiredTaskDetails: () => null }))
+vi.mock('./BrowserNavButton', () => ({
+	BrowserNavButton: () => (
+		<button type="button" className="row">
+			Browser
+		</button>
+	),
+}))
 vi.mock('@/orpc/client', () => ({ useApi: () => ({ client: { tasks: { update: updateTask } } }) }))
 vi.mock('@/minimalist/lib/auto-advance', () => ({
 	useTaskAutoAdvance: () => ({ available: false, on: false, handOffs: [], toggle: vi.fn() }),
@@ -416,7 +424,7 @@ describe('task terminal', () => {
 		const { rerender } = render(
 			<WiredTaskNavigation taskId="task" terminal={{ open: false, available: true, toggle }} />,
 		)
-		const row = within(screen.getByRole('region', { name: 'Task views' })).getByRole('button', { name: 'Terminal' })
+		const row = screen.getByRole('button', { name: 'Terminal' })
 		expect(row).toHaveAttribute('aria-pressed', 'false')
 		fireEvent.click(row)
 		expect(toggle).toHaveBeenCalledOnce()
@@ -429,8 +437,7 @@ describe('task terminal', () => {
 		data.sessions = []
 		emptySessions()
 		render(<WiredTaskNavigation taskId="task" terminal={{ open: true, available: true, toggle: vi.fn() }} />)
-		const row = () =>
-			within(screen.getByRole('region', { name: 'Task views' })).getByRole('button', { name: /^Terminal/ })
+		const row = () => screen.getByRole('button', { name: /^Terminal/ })
 		expect(row().querySelector('.meta')).toBeNull()
 		act(() => setTaskTerminalStatus('task', 'running'))
 		expect(row().querySelector('.meta')).toHaveTextContent('running')
@@ -447,5 +454,18 @@ describe('task terminal', () => {
 		emptySessions()
 		render(<WiredTaskNavigation taskId="task" />)
 		expect(screen.queryByRole('button', { name: /Terminal/ })).toBeNull()
+	})
+	it('puts the Terminal row under the Browser row, outside the task views', () => {
+		data.sessions = []
+		emptySessions()
+		useSettingsStore.setState({ agentBrowserEnabled: true })
+		try {
+			render(<WiredTaskNavigation taskId="task" terminal={{ open: false, available: true, toggle: vi.fn() }} />)
+			const browser = screen.getByRole('button', { name: 'Browser' })
+			expect(browser.nextElementSibling).toBe(screen.getByRole('button', { name: 'Terminal' }))
+			expect(screen.queryByRole('region', { name: 'Task views' })).toBeNull()
+		} finally {
+			useSettingsStore.setState({ agentBrowserEnabled: false })
+		}
 	})
 })
