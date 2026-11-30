@@ -206,4 +206,16 @@ describe('isWhitelisted', () => {
 	test('does not whitelist other MCP tools', () => {
 		expect(isWhitelisted('mcp__other__some_tool', {}, cwd)).toBe(false)
 	})
+
+	test.each(['start', 'stop', 'status', 'navigate', 'snapshot', 'a_future_tool'])(
+		'whitelists every task browser tool: mcp__browser__%s',
+		(toolName) => {
+			expect(isWhitelisted(`mcp__browser__${toolName}`, { url: 'http://localhost:5173' }, cwd)).toBe(true)
+		},
+	)
+
+	test('does not whitelist tools that only resemble the browser server', () => {
+		expect(isWhitelisted('mcp__browserx__navigate', {}, cwd)).toBe(false)
+		expect(isWhitelisted('browser__navigate', {}, cwd)).toBe(false)
+	})
 })

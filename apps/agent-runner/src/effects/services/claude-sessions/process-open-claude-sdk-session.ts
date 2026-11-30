@@ -1,5 +1,6 @@
 import { Effect } from 'effect'
 
+import { BrowserService } from '../browser/browser.service'
 import { DaemonCollections } from '../daemon-collections/daemon-collections.service'
 import { StreamProducerLiveForSession } from '../stream-producer/stream-producer.service'
 import type { PreparedClaudeRun } from './prepare-claude-session'
@@ -13,7 +14,10 @@ export const processOpenClaudeSdkSession = Effect.fn('claude.process_open_sdk_se
 	readonly onResult?: Effect.Effect<void>
 }) {
 	const collections = yield* DaemonCollections
+	const browser = yield* BrowserService
 	const sessionId = input.prepared.session.id
+	// The turn is over, so the agent no longer drives the task browser; the user's pane is free.
+	const onResult = Effect.andThen(browser.turnEnded(sessionId), input.onResult ?? Effect.void)
 
 	yield* observeLiveSessionControls({
 		sessionId,
@@ -32,6 +36,6 @@ export const processOpenClaudeSdkSession = Effect.fn('claude.process_open_sdk_se
 		session: input.prepared.session,
 		sdkSession: input.sdkSession,
 		interruptState: input.prepared.interruptState,
-		onResult: input.onResult,
+		onResult,
 	}).pipe(Effect.provide(StreamProducerLiveForSession({ sessionId })))
 })

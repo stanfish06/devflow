@@ -67,6 +67,7 @@ export function ExperimentsSettingsSection() {
 	const claudeInAppSignInEnabled = useSettingsStore((s) => s.claudeInAppSignInEnabled)
 	const codexInAppSignInEnabled = useSettingsStore((s) => s.codexInAppSignInEnabled)
 	const hostStatsEnabled = useSettingsStore((s) => s.hostStatsEnabled)
+	const agentBrowserEnabled = useSettingsStore((s) => s.agentBrowserEnabled)
 	const projectsV2Enabled = useSettingsStore((s) => s.projectsV2Enabled)
 	const setProjectsV2Enabled = useSettingsStore((s) => s.setProjectsV2Enabled)
 	const orgSettings = useSettingsStore((s) => s.orgSettings)
@@ -291,6 +292,17 @@ export function ExperimentsSettingsSection() {
 					id="host-stats-enabled"
 					checked={hostStatsEnabled}
 					onCheckedChange={handleExperimentToggle('hostStatsEnabled')}
+				/>
+			</SettingRow>
+			<SettingRow
+				htmlFor="agent-browser-enabled"
+				label="Agent browser"
+				description="Give Claude Code and Codex a browser for each task, so they can open your dev server, read the page and check their work. New sessions pick this up."
+			>
+				<Switch
+					id="agent-browser-enabled"
+					checked={agentBrowserEnabled}
+					onCheckedChange={handleExperimentToggle('agentBrowserEnabled')}
 				/>
 			</SettingRow>
 			<SettingRow label="Rounded Corners" description="Use a small border radius throughout the app.">

@@ -122,6 +122,8 @@ interface SettingsState {
 	codexInAppSignInEnabled: boolean
 	// Host cpu, memory, disk and busiest processes wherever hosts are shown (persisted)
 	hostStatsEnabled: boolean
+	// Agent-driven task browser: browser tools for agents, the Browser button and pane (persisted)
+	agentBrowserEnabled: boolean
 
 	// Bypass permissions nudge preference (persisted)
 	bypassNudgeSilenced: boolean
@@ -338,6 +340,7 @@ type PersistedSettingsState = Omit<
 			| 'claudeInAppSignInEnabled'
 			| 'codexInAppSignInEnabled'
 			| 'hostStatsEnabled'
+			| 'agentBrowserEnabled'
 			| 'bypassNudgeSilenced'
 			| 'lastNoticedAppVersion'
 			| 'minimalistBannersDismissed'
@@ -582,6 +585,9 @@ export function migrateSettingsState(persistedState: unknown, version: number): 
 	if (version < 40 && nextState.defaultCodelayerCodexModel === 'gpt-6-astra') {
 		nextState.defaultCodelayerCodexModel = 'gpt-6.1-sol'
 	}
+	if (version < 41) {
+		nextState.agentBrowserEnabled ??= false
+	}
 	const legacyPromptFirst = nextState as PersistedSettingsState & {
 		promptFirstTaskCreationAssignment?: unknown
 		promptFirstTaskCreationAssignments?: unknown
@@ -653,6 +659,7 @@ export const useSettingsStore = create<SettingsState>()(
 			claudeInAppSignInEnabled: false,
 			codexInAppSignInEnabled: false,
 			hostStatsEnabled: false,
+			agentBrowserEnabled: false,
 			bypassNudgeSilenced: false,
 			lastNoticedAppVersion: null,
 			minimalistBannersDismissed: { beta: false, tryIt: false },
@@ -804,7 +811,7 @@ export const useSettingsStore = create<SettingsState>()(
 		}),
 		{
 			name: SETTINGS_STORAGE_KEY,
-			version: 40,
+			version: 41,
 			migrate: migrateSettingsState,
 			// Persist user preferences
 			partialize: (state) => ({
@@ -854,6 +861,7 @@ export const useSettingsStore = create<SettingsState>()(
 				claudeInAppSignInEnabled: state.claudeInAppSignInEnabled,
 				codexInAppSignInEnabled: state.codexInAppSignInEnabled,
 				hostStatsEnabled: state.hostStatsEnabled,
+				agentBrowserEnabled: state.agentBrowserEnabled,
 				bypassNudgeSilenced: state.bypassNudgeSilenced,
 				lastNoticedAppVersion: state.lastNoticedAppVersion,
 				minimalistBannersDismissed: state.minimalistBannersDismissed,

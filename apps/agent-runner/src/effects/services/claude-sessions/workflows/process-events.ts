@@ -12,6 +12,7 @@ import { handleClaudeStreamEvent } from '@/agents/claudecode/stream-event-handle
 import { getMessageIdFromMessage, getTokenUsageFromMessage } from '@/agents/claudecode/token-usage'
 import type { InterruptStateService } from '@/agents/shared/interrupt-state.service'
 import type { CreateEventInput } from '@/agents/shared/streaming-events'
+import { BROWSER_TOOL_EVENT_PREFIX } from '@/browser/browser-tools'
 import { StreamProducer, type StreamProducerService } from '@/effects/services/stream-producer/stream-producer.service'
 import { discoverAgentCommands } from '@/lib/agent-commands/discover'
 import { captureAgentCommandsReportFailureAndContinue, toAgentCommands } from '@/lib/agent-commands/report'
@@ -313,6 +314,8 @@ const persistClaudeMessage = (input: {
 	readonly codingAgentSessionId: string
 	readonly message: SDKAssistantMessage | SDKUserMessage
 	readonly seenUsageMessageIds: Set<string>
+	/** Task browser calls awaiting their result, whose screenshots are not stored. */
+	readonly browserToolUseIds: Set<string>
 	readonly publicationWorker: DurablePublicationWorker
 }) =>
 	Effect.gen(function* () {
@@ -398,7 +401,12 @@ const persistClaudeMessage = (input: {
 					toolName: block.name,
 					toolInput: block.input,
 				})
+				if (block.name.startsWith(BROWSER_TOOL_EVENT_PREFIX)) input.browserToolUseIds.add(block.id)
 			}
+			const browserToolResult =
+				typeof block !== 'string' &&
+				block.type === 'tool_result' &&
+				input.browserToolUseIds.delete(block.tool_use_id)
 			const eventInput = transformClaudeContentBlock({
 				sessionId,
 				codingAgentSessionId: input.codingAgentSessionId,
@@ -409,6 +417,7 @@ const persistClaudeMessage = (input: {
 				inputTokens: usageAttached ? undefined : usage?.inputTokens,
 				outputTokens: usageAttached ? undefined : usage?.outputTokens,
 				eventId,
+				browserToolResult,
 			})
 			if (!eventInput) continue
 			yield* persist(eventInput)
@@ -491,6 +500,7 @@ export const processClaudeEvents = (input: ProcessClaudeEventsInput) =>
 					usageLimitRelease = yield* releaseParkedSessionAfter(releaseAt - now).pipe(Effect.forkScoped)
 				})
 			const seenUsageMessageIds = new Set<string>()
+			const browserToolUseIds = new Set<string>()
 			const recordUsageSnapshot = input.sdkSession.controls.readUsage.pipe(
 				Effect.timeout(usageSnapshotTimeout),
 				Effect.flatMap((snapshot) =>
@@ -647,6 +657,7 @@ export const processClaudeEvents = (input: ProcessClaudeEventsInput) =>
 									codingAgentSessionId,
 									message: event,
 									seenUsageMessageIds,
+									browserToolUseIds,
 									publicationWorker,
 								})
 								break

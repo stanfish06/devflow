@@ -8,8 +8,11 @@ import {
 	headingsOf,
 	isAttachment,
 	isHtmlArtifact,
+	groupBrowserScreenshots,
+	isBrowserScreenshot,
 	isImageArtifact,
 	isListedArtifact,
+	sessionShortId,
 	wordCount,
 } from '@/minimalist/lib/artifacts'
 
@@ -105,6 +108,50 @@ describe('isListedArtifact', () => {
 		expect(listed('report.pdf')).toBe(false)
 		expect(isImageArtifact({ file_name: 'board.png' })).toBe(true)
 		expect(isImageArtifact({ file_name: 'uploads/board.png' })).toBe(false)
+	})
+})
+
+describe('browser screenshots', () => {
+	it('are images in a session folder under browser/, left out of the flat list', () => {
+		expect(isBrowserScreenshot({ file_name: 'browser/a1b2c3/004-signup.jpg' })).toBe(true)
+		expect(isListedArtifact({ file_name: 'browser/a1b2c3/004-signup.jpg' })).toBe(false)
+		// Anything else under browser/ is an ordinary artifact.
+		expect(isBrowserScreenshot({ file_name: 'browser/notes.md' })).toBe(false)
+		expect(isBrowserScreenshot({ file_name: 'browser/a1b2c3/log.txt' })).toBe(false)
+		expect(isBrowserScreenshot({ file_name: 'browser/a/b/c.jpg' })).toBe(false)
+		expect(isBrowserScreenshot({ file_name: 'screens/browser.png' })).toBe(false)
+		expect(isListedArtifact({ file_name: 'browser/notes.md' })).toBe(true)
+	})
+
+	it('names a session folder by the last 6 hex digits of its id', () => {
+		expect(sessionShortId('0196A7B2-5C1E-7000-8000-0000004C2A1F')).toBe('4c2a1f')
+	})
+
+	it('group by session, newest session first, files newest first, with the session name', () => {
+		const sessions = [
+			{ id: '0196a7b2-5c1e-7000-8000-000000a1b2c3', title: 'Implement validation', summary: null },
+			{ id: '0196a7b2-5c1e-7000-8000-0000009f8e7d', title: null, summary: 'Review UI' },
+		]
+		// As the artifacts list comes: the latest change first.
+		const artifacts = [
+			{ id: '1', file_name: 'browser/a1b2c3/009-signup.jpg' },
+			{ id: '2', file_name: '02-research.md' },
+			{ id: '3', file_name: 'browser/9f8e7d/001-pricing.jpg' },
+			{ id: '4', file_name: 'browser/a1b2c3/010-signup.jpg' },
+			{ id: '5', file_name: 'browser/ffffff/001-home.jpg' },
+		]
+		expect(groupBrowserScreenshots(artifacts, sessions)).toEqual([
+			{
+				sessionShort: 'a1b2c3',
+				title: 'Implement validation',
+				sessionId: sessions[0]?.id,
+				files: [artifacts[3], artifacts[0]],
+			},
+			{ sessionShort: '9f8e7d', title: 'Review UI', sessionId: sessions[1]?.id, files: [artifacts[2]] },
+			// A session the task no longer lists keeps its folder name.
+			{ sessionShort: 'ffffff', title: 'ffffff', sessionId: null, files: [artifacts[4]] },
+		])
+		expect(groupBrowserScreenshots([{ file_name: '02-research.md' }], sessions)).toEqual([])
 	})
 })
 

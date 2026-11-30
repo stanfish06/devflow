@@ -13,6 +13,7 @@ import { HostUsageLimitsLive } from '@/lib/usage-limits/host-usage-limits'
 import type { ORPCClient } from '@/orpc/client'
 
 import { DaemonEffectLoggerLive } from './daemon-effect-logger'
+import { BrowserServiceLive } from './services/browser/browser.layer'
 import { ClaudeProcessEnvironment } from './services/claude-sessions/claude-process-environment'
 import { ClaudeSessionsLive } from './services/claude-sessions/claude-sessions.live'
 import { ClaudeSdkLive } from './services/claude-sessions/sdk/claude-sdk-session.layer'
@@ -138,6 +139,8 @@ export function createDaemonRuntime(options: CreateDaemonRuntimeOptions) {
 	const TaskWorkspaceContextRuntimeLive = TaskWorkspaceContextLive.pipe(Layer.provide(BaseRuntimeLive))
 	// One owner of every session's GitHub credential directory, shared by the Claude and Codex runs.
 	const GithubCredentialsRuntimeLive = GithubCredentialsLive.pipe(Layer.provide(BaseRuntimeLive), Layer.orDie)
+	// One Chromium per task, shared by Claude sessions, Codex threads and the user.
+	const BrowserRuntimeLive = BrowserServiceLive.pipe(Layer.provide(BaseRuntimeLive), Layer.orDie)
 	const ClaudeAdaptersLive = Layer.mergeAll(
 		ClaudeSdkLive,
 		TaskWorkspaceContextRuntimeLive,
@@ -214,6 +217,7 @@ export function createDaemonRuntime(options: CreateDaemonRuntimeOptions) {
 		WorkspaceSessionLaunchLive,
 		TaskWorkspaceContextRuntimeLive,
 		GithubCredentialsRuntimeLive,
+		BrowserRuntimeLive,
 	).pipe(Layer.provideMerge(BaseRuntimeLive))
 
 	return ManagedRuntime.make(DaemonRuntimeLive)

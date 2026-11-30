@@ -89,6 +89,10 @@ export function createMockORPCClient(overrides?: DeepPartial<ORPCClient>): ORPCC
 		approvals: {
 			create: notImplemented('approvals.create'),
 		},
+		browser: {
+			publish: notImplemented('browser.publish'),
+			commands: notImplemented('browser.commands'),
+		},
 		agents: {
 			research: notImplemented('agents.research'),
 		},

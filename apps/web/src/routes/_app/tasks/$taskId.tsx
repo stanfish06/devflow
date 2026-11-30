@@ -10,7 +10,8 @@ import { useTask } from '@/minimalist/lib/data'
 
 export const taskDetailSearchSchema = z.object({
 	session: z.string().optional(),
-	view: z.literal('changes').optional(),
+	/** `browser` opens the task browser in the minimalist UI, when the agent browser is on. */
+	view: z.enum(['changes', 'browser']).optional(),
 	pr: optionalBooleanSearchParam,
 	from: z.enum(['archive-tasks']).optional(),
 	artifactId: z.string().optional(),

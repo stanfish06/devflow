@@ -3,6 +3,7 @@ import { Effect } from 'effect'
 import { shutdownAllSessions } from '@/agents/claudecode/shutdown'
 import { shutdownCodexAppServers } from '@/devflow/codex-app-server'
 import type { DaemonRuntime } from '@/effects/runtime'
+import { BrowserService } from '@/effects/services/browser/browser.service'
 import { ClaudeSessions } from '@/effects/services/claude-sessions/claude-sessions.service'
 import { sendShutdown } from '@/lib/heartbeat'
 import type { ISyncService } from '@/lib/sync-service'
@@ -76,6 +77,18 @@ export const createGracefulShutdown = (options: ShutdownOptions) => {
 						}),
 					]),
 					GRACEFUL_SHUTDOWN_TIMEOUT_MS / 2,
+				),
+			)
+			// After the sessions, so no agent tool call starts a browser again; before the runtime goes.
+			await attempt('browsers', () =>
+				withTimeout(
+					options.runtime.runPromise(
+						Effect.gen(function* () {
+							const browsers = yield* BrowserService
+							yield* browsers.stopAll
+						}),
+					),
+					GRACEFUL_SHUTDOWN_TIMEOUT_MS / 5,
 				),
 			)
 			await attempt('subscriptions', options.stopSubscriptions)

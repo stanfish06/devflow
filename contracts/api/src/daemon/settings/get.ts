@@ -12,6 +12,9 @@ export const DaemonGetSettingsOutputSchema = z.object({
 	// when these are true.
 	commitTrackingEnabled: z.boolean(),
 	prTrackingEnabled: z.boolean(),
+	// The user's agentBrowserEnabled experiment flag. On, the daemon gives new sessions
+	// the task browser tools.
+	agentBrowserEnabled: z.boolean(),
 })
 
 export const daemonGetSettingsContract = contractBuilder

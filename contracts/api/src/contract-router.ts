@@ -28,6 +28,8 @@ import {
 import { getUserSettingsContract } from './api/auth/user/settings-get'
 import { updateUserSettingsContract } from './api/auth/user/settings-update'
 import { automationRunPrepareContract } from './api/automation/run-prepare'
+import { browserCommandContract } from './api/browser/command'
+import { watchBrowserContract } from './api/browser/watch'
 import { createCommentContract } from './api/comments/create'
 import { deleteCommentContract } from './api/comments/delete'
 import { editCommentContract } from './api/comments/edit'
@@ -210,6 +212,8 @@ import { createApprovalContract } from './daemon/approvals/create'
 import { daemonCreateUploadContract } from './daemon/artifacts/create-upload'
 import { getDaemonDownloadUrlContract } from './daemon/artifacts/download-url'
 import { upsertArtifactContract } from './daemon/artifacts/upsert'
+import { browserCommandsContract } from './daemon/browser/commands'
+import { publishBrowserEventsContract } from './daemon/browser/publish'
 import { getCommentsContract } from './daemon/comments/get'
 import { replyCommentContract } from './daemon/comments/reply'
 import { updateCommentContract } from './daemon/comments/update'
@@ -433,6 +437,11 @@ export const ApiContract = {
 	approvals: {
 		resolve: resolveApprovalContract,
 	},
+	// The task browser relay: live frames and status out, user commands in.
+	browser: {
+		watch: watchBrowserContract,
+		command: browserCommandContract,
+	},
 	durableStreams: durableStreamsContract,
 	comments: {
 		get: getApiCommentsContract,
@@ -632,6 +641,10 @@ export const DaemonApiContract = {
 	},
 	approvals: {
 		create: createApprovalContract,
+	},
+	browser: {
+		publish: publishBrowserEventsContract,
+		commands: browserCommandsContract,
 	},
 	agents: {
 		research: researchContract,

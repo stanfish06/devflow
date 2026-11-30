@@ -1,10 +1,11 @@
 import { Check, ChevronDown, ChevronRight, Square, X } from 'lucide-react'
 import { useState } from 'react'
 
+import { TaskArtifactInline } from '@/components/TaskArtifactInline'
 import { StepGlyph } from '@/minimalist/components/icons'
 import { Prose } from '@/minimalist/components/Prose'
 import { formatDuration, plural, text } from '@/minimalist/lib/format'
-import { isEditTool, summarizeStep } from '@/minimalist/lib/tools'
+import { browserScreenshotPath, isEditTool, summarizeStep } from '@/minimalist/lib/tools'
 import {
 	groupSteps,
 	normalizeToolName,
@@ -85,6 +86,8 @@ function StepRow({ step }: { step: Step }) {
 	const feedback = denied ? readDenial(step.result)?.feedback : null
 	if (name === 'todowrite') return null
 	const isAgent = name === 'task' || name === 'agent'
+	// The agent's screenshot shows under its step; the image is a task artifact, not the result.
+	const screenshot = browserScreenshotPath(step)
 	return (
 		<>
 			<button type="button" className="step grp clickable" onClick={() => setOpen(!open)} aria-expanded={open}>
@@ -103,6 +106,11 @@ function StepRow({ step }: { step: Step }) {
 				) : null}
 			</button>
 			{feedback ? <div className="denial">{feedback}</div> : null}
+			{screenshot ? (
+				<div className="step-shot">
+					<TaskArtifactInline path={screenshot} alt="Browser screenshot" />
+				</div>
+			) : null}
 			{open ? <StepDetail step={step} /> : null}
 		</>
 	)

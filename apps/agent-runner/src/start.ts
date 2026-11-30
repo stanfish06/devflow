@@ -1,15 +1,18 @@
-import { Duration, Effect, Exit, Option, Queue, Scope } from 'effect'
+import { Duration, Effect, Exit, Fiber, Option, Queue, Scope } from 'effect'
 import * as Layer from 'effect/Layer'
 import * as Schema from 'effect/Schema'
 
 import { defaultShutdownCoordinator } from './agents/claudecode/shutdown'
 import type { DaemonServices } from './agents/claudecode/types'
+import { makeOrpcBrowserRelayTransport, runBrowserRelayClient } from './browser/relay-client'
+import { watchTaskBrowsers } from './browser/watch-task-browsers'
 import { executeCodelayerSlot, failUnsupportedAgent } from './devflow/codex-app-server'
 import { removeStaleSandboxContainers } from './devflow/docker-sandbox'
 import { daemonTerminalEnvSources } from './devflow/terminal/terminal-env'
 import { startTerminalLink } from './devflow/terminal/terminal-link'
 import { watchTaskVms } from './devflow/vm-sandbox'
 import { createDaemonRuntime } from './effects/runtime'
+import { BrowserService } from './effects/services/browser/browser.service'
 import { createClaudeSessionExecutor } from './effects/services/claude-sessions/claude-session-executor'
 import { DaemonCollections } from './effects/services/daemon-collections/daemon-collections.service'
 import { DaemonInstanceAlreadyRunning, DaemonInstanceLeaseState } from './effects/services/daemon-instance-lock'
@@ -158,6 +161,22 @@ async function startDaemonInitialized(
 		logger.debug('Collections initialized')
 		// Adopt VMs left by an earlier daemon; delete task VMs once their task is seen archived.
 		const stopTaskVms = watchTaskVms(collections)
+		// Delete a task's browser profile once the task is seen archived.
+		const stopTaskBrowsers = watchTaskBrowsers(collections, {
+			purge: (taskId) => daemonRuntime.runPromise(BrowserService.use((browser) => browser.purge(taskId))),
+			storedTaskIds: () => daemonRuntime.runPromise(BrowserService.use((browser) => browser.storedTaskIds)),
+		})
+		// The task browsers' live view and the users' commands, through the API. It takes commands
+		// only while the user has the agent browser on, and checks again every minute.
+		const browserRelay = daemonRuntime.runFork(
+			runBrowserRelayClient({
+				transport: makeOrpcBrowserRelayTransport(orpc),
+				enabled: Effect.tryPromise(() => orpc.settings.get({}, { context: { retry: 0 } })).pipe(
+					Effect.map((settings) => settings.agentBrowserEnabled),
+					Effect.orElseSucceed(() => false),
+				),
+			}),
+		)
 		// Task terminals: one outbound socket to the relay; PTYs for this host's sessions.
 		const terminalLink = startTerminalLink({
 			syncOrigin,
@@ -285,7 +304,10 @@ async function startDaemonInitialized(
 			stopSelfUpdate: () => Effect.runPromise(Scope.close(selfUpdateScope, Exit.void)),
 			stopCaptureSources: async () => {
 				stopTaskVms()
+				stopTaskBrowsers()
 				terminalLink.stop()
+				// After the browsers stopped, so their last statuses still reach the watchers.
+				await Effect.runPromise(Fiber.interrupt(browserRelay))
 				commitWatcher?.stop()
 				repositoryObserver?.stop()
 				await daemonRuntime.runPromise(

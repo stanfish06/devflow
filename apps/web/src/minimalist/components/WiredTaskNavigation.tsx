@@ -2,6 +2,8 @@ import type { Task } from '@devflow/db/tables/tasks'
 import { WorkflowGraphLite } from '@devflow/ui/components/workflow-graph'
 import { Link } from '@tanstack/react-router'
 import {
+	ChevronDown,
+	ChevronRight,
 	Copy,
 	FileDiff,
 	FileText,
@@ -19,12 +21,21 @@ import { TaskDiffContext } from '@/components/diffs/task-diff-context'
 import { groupChecks } from '@/components/github/check-groups'
 import type { TaskArtifact } from '@/hooks/live-queries/useTaskArtifacts'
 import { usePrStatusStream } from '@/hooks/session-detail/usePrStatusStream'
+import { useSettingsStore } from '@/hooks/stores/settingsStore'
 import { useUnreadStore } from '@/hooks/stores/unreadStore'
 import { useTaskWorkflowInfo } from '@/hooks/task-detail/useTaskWorkflowInfo'
 import { toWorkflowSessions } from '@/lib/workflow-phases'
-import { artifactName, isImageArtifact, isListedArtifact, isPromptArtifact } from '@/minimalist/lib/artifacts'
+import {
+	artifactName,
+	type BrowserScreenshotGroup,
+	groupBrowserScreenshots,
+	isImageArtifact,
+	isListedArtifact,
+	isPromptArtifact,
+} from '@/minimalist/lib/artifacts'
 import { useTaskAutoAdvance } from '@/minimalist/lib/auto-advance'
 import { canReview, useSession, useTask, useTaskArtifacts } from '@/minimalist/lib/data'
+import { plural } from '@/minimalist/lib/format'
 import { phaseOf } from '@/minimalist/lib/phases'
 import { pullRequestBadge, useTaskPullRequest } from '@/minimalist/lib/pull-requests'
 import { sessionName } from '@/minimalist/lib/session-name'
@@ -35,6 +46,7 @@ import { useUi } from '@/minimalist/lib/ui-state'
 import { useCopy } from '@/minimalist/lib/use-copy'
 import { useApi } from '@/orpc/client'
 
+import { BrowserNavButton } from './BrowserNavButton'
 import { ResizeHandle } from './ResizeHandle'
 import { useDiffTotals } from './ReviewPanel'
 import { WiredTaskDetails } from './TaskDetails'
@@ -64,6 +76,7 @@ export function WiredTaskNavigation({
 	const workflowSessions = useMemo(() => toWorkflowSessions(sessions, workflowPhases), [sessions, workflowPhases])
 	const navigation = useTaskNavigation(taskId, sessionId)
 	const { taskSidebarOpen, toggleTaskSidebar, closeTaskSidebarOnNarrow } = useUi()
+	const agentBrowserEnabled = useSettingsStore((state) => state.agentBrowserEnabled)
 	// Newest first: the session you are most likely to want sits under the title.
 	const newestFirst = [...sessions].reverse()
 	const active = newestFirst.filter((session) => !session.archived && session.status !== 'draft')
@@ -74,6 +87,11 @@ export function WiredTaskNavigation({
 		...documents.filter((artifact) => !isPromptArtifact(artifact)),
 		...documents.filter(isPromptArtifact),
 	]
+	const screenshots = groupBrowserScreenshots(artifacts, sessions)
+	const openArtifact = (artifactId: string) => {
+		navigation.open(`artifact:${artifactId}`)
+		closeTaskSidebarOnNarrow()
+	}
 	if (!task) return null
 	return (
 		<aside className={`task-nav${taskSidebarOpen ? ' open' : ''}`} aria-label="Task navigation">
@@ -90,6 +108,34 @@ export function WiredTaskNavigation({
 			</header>
 			<WiredTaskTools taskId={taskId} />
 			<WiredTaskDetails taskId={taskId} />
+			{agentBrowserEnabled || terminal ? (
+				<div className="task-nav-panes">
+					{agentBrowserEnabled ? <BrowserNavButton taskId={taskId} sessionId={sessionId} /> : null}
+					{terminal ? (
+						<button
+							type="button"
+							className={`row${terminal.open ? ' sel' : ''}`}
+							aria-pressed={terminal.open}
+							disabled={!terminal.available}
+							title={terminal.available ? undefined : 'Start a session to open a terminal'}
+							onClick={() => {
+								terminal.toggle()
+								closeTaskSidebarOnNarrow()
+							}}
+						>
+							<SquareTerminal className="i" strokeWidth={1.6} />
+							<span className="t">Terminal</span>
+							{terminal.available ? (
+								terminalStatus ? (
+									<span className="meta">{terminalStatus}</span>
+								) : null
+							) : (
+								<span className="meta">no session</span>
+							)}
+						</button>
+					) : null}
+				</div>
+			) : null}
 			{workflowPhases.length > 0 ? (
 				<section className="task-nav-graph" aria-label="Workflow graph">
 					<div className="minimalist-shared h-full">
@@ -168,58 +214,37 @@ export function WiredTaskNavigation({
 								key={artifact.id}
 								artifact={artifact}
 								selected={navigation.search.artifactId === artifact.id}
-								onOpen={() => {
-									navigation.open(`artifact:${artifact.id}`)
-									closeTaskSidebarOnNarrow()
-								}}
+								onOpen={() => openArtifact(artifact.id)}
 							/>
 						))}
-						{ordered.length === 0 ? <div className="empty">No artifacts yet</div> : null}
+						{screenshots.length > 0 ? (
+							<BrowserScreenshotsFolder
+								groups={screenshots}
+								selectedArtifactId={navigation.search.artifactId}
+								onOpen={openArtifact}
+							/>
+						) : null}
+						{ordered.length === 0 && screenshots.length === 0 ? (
+							<div className="empty">No artifacts yet</div>
+						) : null}
 					</div>
 				</section>
-				{canReview(task) || terminal ? (
+				{canReview(task) ? (
 					<section className="task-nav-group task-nav-views" aria-label="Task views">
-						{canReview(task) ? (
-							<>
-								<button
-									type="button"
-									className={`row${navigation.search.view === 'changes' || navigation.search.diffFileId || navigation.search.diffCommentId ? ' sel' : ''}`}
-									aria-current={navigation.search.view === 'changes' ? 'page' : undefined}
-									onClick={() => {
-										navigation.open('review')
-										closeTaskSidebarOnNarrow()
-									}}
-								>
-									<FileDiff className="i" strokeWidth={1.6} />
-									<span className="t">Changes</span>
-									<WiredDiffTotals task={task} />
-								</button>
-								<WiredPullRequestRow taskId={taskId} sessionId={sessionId} />
-							</>
-						) : null}
-						{terminal ? (
-							<button
-								type="button"
-								className={`row${terminal.open ? ' sel' : ''}`}
-								aria-pressed={terminal.open}
-								disabled={!terminal.available}
-								title={terminal.available ? undefined : 'Start a session to open a terminal'}
-								onClick={() => {
-									terminal.toggle()
-									closeTaskSidebarOnNarrow()
-								}}
-							>
-								<SquareTerminal className="i" strokeWidth={1.6} />
-								<span className="t">Terminal</span>
-								{terminal.available ? (
-									terminalStatus ? (
-										<span className="meta">{terminalStatus}</span>
-									) : null
-								) : (
-									<span className="meta">no session</span>
-								)}
-							</button>
-						) : null}
+						<button
+							type="button"
+							className={`row${navigation.search.view === 'changes' || navigation.search.diffFileId || navigation.search.diffCommentId ? ' sel' : ''}`}
+							aria-current={navigation.search.view === 'changes' ? 'page' : undefined}
+							onClick={() => {
+								navigation.open('review')
+								closeTaskSidebarOnNarrow()
+							}}
+						>
+							<FileDiff className="i" strokeWidth={1.6} />
+							<span className="t">Changes</span>
+							<WiredDiffTotals task={task} />
+						</button>
+						<WiredPullRequestRow taskId={taskId} sessionId={sessionId} />
 					</section>
 				) : null}
 			</nav>
@@ -233,17 +258,24 @@ function WiredTaskSessionRow({ sessionId, selectedSessionId }: { sessionId: stri
 	const navigation = useTaskNavigation(session?.task_id ?? null, selectedSessionId)
 	const unread = useUnreadStore((state) => state.unreadSessionIds.has(sessionId))
 	const { closeTaskSidebarOnNarrow } = useUi()
+	const agentBrowserEnabled = useSettingsStore((state) => state.agentBrowserEnabled)
 	const anchor = useRef<HTMLButtonElement>(null)
 	const [menu, setMenu] = useState(false)
 	const [dialog, setDialog] = useState<SessionDialog | null>(null)
 	if (!session) return null
+	// With the agent browser off, a browser link shows the session as usual.
+	const browserOpen = navigation.search.view === 'browser' && agentBrowserEnabled
+	const view = navigation.search.view === 'browser' && !agentBrowserEnabled ? undefined : navigation.search.view
 	const main =
 		sessionId === selectedSessionId &&
 		!navigation.search.artifactId &&
-		!navigation.search.view &&
+		!view &&
 		!navigation.search.diffFileId &&
 		!navigation.search.diffCommentId
-	const companion = sessionId === selectedSessionId && Boolean(navigation.search.artifactId) && !navigation.search.pr
+	const companion =
+		sessionId === selectedSessionId &&
+		(Boolean(navigation.search.artifactId) || browserOpen) &&
+		!navigation.search.pr
 	const name = sessionName(session)
 	return (
 		<>
@@ -449,15 +481,102 @@ function WiredPullRequestBadge({
 	)
 }
 
+/**
+ * The agent's browser screenshots, as a `browser` folder with a folder per session. Both levels
+ * fold; the folder opens on its own when it holds the open artifact, and a session's folder when
+ * it is the newest or holds the open artifact.
+ */
+function BrowserScreenshotsFolder({
+	groups,
+	selectedArtifactId,
+	onOpen,
+}: {
+	groups: BrowserScreenshotGroup<TaskArtifact>[]
+	selectedArtifactId: string | undefined
+	onOpen: (artifactId: string) => void
+}) {
+	const [folderOpen, setFolderOpen] = useState<boolean | null>(null)
+	const [sessionsOpen, setSessionsOpen] = useState<Record<string, boolean>>({})
+	const holdsSelected = (group: BrowserScreenshotGroup<TaskArtifact>) =>
+		group.files.some((file) => file.id === selectedArtifactId)
+	const count = groups.reduce((total, group) => total + group.files.length, 0)
+	const open = folderOpen ?? groups.some(holdsSelected)
+	return (
+		<>
+			<button
+				type="button"
+				className="row task-history browser-folder"
+				aria-expanded={open}
+				aria-label={`Browser screenshots, ${count}`}
+				title="Screenshots the agent took in the task browser"
+				onClick={() => setFolderOpen(!open)}
+			>
+				{open ? (
+					<ChevronDown className="i" strokeWidth={1.6} />
+				) : (
+					<ChevronRight className="i" strokeWidth={1.6} />
+				)}
+				<span className="t">browser</span>
+				<span className="meta">{count}</span>
+			</button>
+			{open
+				? groups.map((group, index) => {
+						const sessionOpen = sessionsOpen[group.sessionShort] ?? (index === 0 || holdsSelected(group))
+						const label = group.sessionId ? `${group.sessionShort} · ${group.title}` : group.sessionShort
+						return (
+							<div key={group.sessionShort} role="group" aria-label={`Screenshots from ${group.title}`}>
+								<button
+									type="button"
+									className="row task-history browser-session"
+									aria-expanded={sessionOpen}
+									aria-label={`${group.title}, ${plural(group.files.length, 'screenshot')}`}
+									title={label}
+									onClick={() =>
+										setSessionsOpen((current) => ({
+											...current,
+											[group.sessionShort]: !sessionOpen,
+										}))
+									}
+								>
+									{sessionOpen ? (
+										<ChevronDown className="i" strokeWidth={1.6} />
+									) : (
+										<ChevronRight className="i" strokeWidth={1.6} />
+									)}
+									<span className="t">{label}</span>
+									<span className="meta">{group.files.length}</span>
+								</button>
+								{sessionOpen
+									? group.files.map((file) => (
+											<ArtifactRow
+												key={file.id}
+												artifact={file}
+												className="browser-shot"
+												selected={selectedArtifactId === file.id}
+												onOpen={() => onOpen(file.id)}
+											/>
+										))
+									: null}
+							</div>
+						)
+					})
+				: null}
+		</>
+	)
+}
+
 /** An artifact in the outline: click opens it beside the thread, right-click opens its menu. */
 function ArtifactRow({
 	artifact,
 	selected,
 	onOpen,
+	className,
 }: {
 	artifact: TaskArtifact
 	selected: boolean
 	onOpen: () => void
+	/** Extra classes, such as the indent of a file inside a folder. */
+	className?: string
 }) {
 	const anchor = useRef<HTMLButtonElement>(null)
 	const [menu, setMenu] = useState(false)
@@ -466,7 +585,7 @@ function ArtifactRow({
 			<button
 				ref={anchor}
 				type="button"
-				className={`row${selected ? ' sel' : ''}`}
+				className={`row${selected ? ' sel' : ''}${className ? ` ${className}` : ''}`}
 				aria-current={selected ? 'page' : undefined}
 				title={artifact.file_name}
 				onClick={onOpen}

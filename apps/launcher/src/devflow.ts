@@ -16,7 +16,8 @@
  *   bun run devflow trust    trust Caddy's local CA in the browsers' NSS databases (also run by `up`)
  *   bun run devflow <other>  devflow's CLI against this stack, e.g. `bun run devflow api --help`
  *
- * Config, keys and logs live in DEVFLOW_HOME (default ~/.devflow).
+ * Config, keys and logs live in DEVFLOW_HOME (default ~/.devflow). `up` and `host` also make sure the
+ * task browser's Chromium is in DEVFLOW_HOME/browsers; DEVFLOW_PREFETCH_CHROMIUM=0 skips that.
  */
 import { spawn, spawnSync } from 'node:child_process'
 import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto'
@@ -340,6 +341,24 @@ function ensureAgentImage(): void {
 	run('docker', ['build', '-t', AGENT_IMAGE, join(REPO_ROOT, 'docker/devflow-agent')], {})
 }
 
+/**
+ * Download the task browser's Chromium into DEVFLOW_HOME/browsers unless DEVFLOW_PREFETCH_CHROMIUM=0,
+ * so the first browser start does not wait for it (and so a daemon that cannot download it, such
+ * as a compiled build, finds it there). Already installed: a quick check. A failure only warns; the
+ * daemon downloads it on the browser's first start instead.
+ */
+function prefetchChromium(env: Record<string, string>): void {
+	if (process.env.DEVFLOW_PREFETCH_CHROMIUM === '0') return
+	console.log('Making sure Chromium for the task browser is installed (the first time downloads about 150 MB)...')
+	const result = spawnSync('bun', ['--bun', 'src/browser/install-chromium.ts'], {
+		cwd: join(REPO_ROOT, 'apps/agent-runner'),
+		env: { ...process.env, ...env, DEVFLOW_HOME },
+		stdio: 'inherit',
+	})
+	if (result.status !== 0)
+		console.warn('[devflow] Chromium prefetch failed; the task browser downloads it on first start.')
+}
+
 /** Backend ports behind the app, api, sync and s3 routes. */
 type RouteTargets = { ui: number; api: number; sync: number; s3: number }
 
@@ -496,6 +515,7 @@ async function up(): Promise<void> {
 	compose(env, ['up', '-d', '--wait', ...CONTAINER_SERVICES.filter((service) => service !== 'minio-setup')])
 	writeCaddyfile()
 	ensureAgentImage()
+	prefetchChromium(env)
 	// Bun's fetch trusts only its bundled CAs; the services call each other through Caddy's HTTPS routes.
 	const childEnv: NodeJS.ProcessEnv = { ...process.env, ...env, NODE_EXTRA_CA_CERTS: CADDY_ROOT_CA }
 	const devUi = process.argv.includes('--dev')
@@ -848,6 +868,7 @@ async function host(): Promise<void> {
 		LOG_BASE: LOG_DIR,
 	}
 	ensureAgentImage()
+	prefetchChromium(env)
 	let stopping = false
 	let child: ReturnType<typeof spawn> | undefined
 	const stop = () => {

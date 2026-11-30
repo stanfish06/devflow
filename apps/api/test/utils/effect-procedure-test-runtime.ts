@@ -13,6 +13,8 @@ import { makeInMemoryPersonalAccessTokenStore, PersonalAccessTokenStore } from '
 import type { AppRuntime, AppRuntimeInitializationError, AppRuntimeServices } from '../../src/effects/app-runtime'
 import { makeTokenCipher, TokenCipher } from '../../src/effects/github-accounts/token-cipher'
 import { ArtifactCommentsLive } from '../../src/effects/services/artifact-comments/artifact-comments-live'
+import { BrowserRelayMemoryLive } from '../../src/effects/services/browser-relay/browser-relay.memory'
+import type { BrowserRelay } from '../../src/effects/services/browser-relay/browser-relay.service'
 import { DiffCommentsLive } from '../../src/effects/services/diff-comments/diff-comments-live'
 import { DurableStreamsConfig } from '../../src/effects/services/durable-streams/durable-streams-config.service'
 import { DurableStreamSessionServiceLive } from '../../src/effects/services/durable-streams/streams'
@@ -54,6 +56,8 @@ export type TestRuntimeOptions = {
 	httpClient?: Layer.Layer<HttpClient>
 	/** Defaults to a cipher over a fixed test key. */
 	tokenCipher?: Layer.Layer<TokenCipher>
+	/** Defaults to a fresh in-process relay, so a test sees only its own browser events. */
+	browserRelay?: Layer.Layer<BrowserRelay>
 }
 
 function testDurableStreamsConfigLayer(origin: string) {
@@ -171,6 +175,7 @@ export function createRuntimeWithTestPostgresLayer(
 			options?.github ?? fakeGitHubLayer,
 			options?.prStatusStream ?? fakePrStatusStreamLayer,
 			options?.tokenCipher ?? testTokenCipherLayer,
+			options?.browserRelay ?? BrowserRelayMemoryLive,
 		)
 			// Mirrors production: one transport, provided once, ambient to every service that needs it.
 			.pipe(Layer.provideMerge(options?.httpClient ?? FetchHttpClient.layer)),

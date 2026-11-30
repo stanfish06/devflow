@@ -1066,6 +1066,32 @@ describe('settings', async () => {
 		// With no org or user settings, defaults to false
 		expect(result.experimentalSubagentsEnabled).toBe(false)
 		expect(result.claudeCodeEffectRuntimeEnabled).toBe(false)
+		expect(result.agentBrowserEnabled).toBe(false)
+	})
+
+	test('daemon settings GET returns the agentBrowserEnabled experiment flag', async () => {
+		const userId = getUniqueUserId()
+		const orgId = await createTestOrg()
+		const userAuth = makeUserAuth(userId, orgId)
+		const daemonAuth = makeDaemonAuth(userId, orgId)
+		const getDaemonSettings = () =>
+			call(daemonGetSettingsProcedure, {}, { context: createMockDaemonContext({ auth: daemonAuth, services }) })
+		const setExperiments = (experiments: { agentBrowserEnabled?: boolean; hostStatsEnabled?: boolean }) =>
+			call(
+				updateUserSettingsProcedure,
+				{ experiments },
+				{ context: createMockApiContext({ auth: userAuth, services }) },
+			)
+
+		// A row whose experiment map lacks the key still reads as off.
+		await setExperiments({ hostStatsEnabled: true })
+		expect((await getDaemonSettings()).agentBrowserEnabled).toBe(false)
+
+		await setExperiments({ agentBrowserEnabled: true })
+		expect((await getDaemonSettings()).agentBrowserEnabled).toBe(true)
+
+		await setExperiments({ agentBrowserEnabled: false })
+		expect((await getDaemonSettings()).agentBrowserEnabled).toBe(false)
 	})
 
 	test('daemon settings GET: org=true AND user=false => effective=false', async () => {

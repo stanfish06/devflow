@@ -12,7 +12,7 @@ export type TaskNavigationSearch = {
 	diffFileId?: string
 	diffCommentId?: string
 	focus?: 'workspace'
-	view?: 'changes'
+	view?: 'changes' | 'browser'
 	pr?: boolean
 }
 
@@ -65,6 +65,8 @@ export function useTaskNavigation(taskId: string | null, sessionId?: string) {
 			else if (tab === 'review') go({ session: sessionId, view: 'changes', diffFileId: file })
 			else go({ session: sessionId, artifactId: tab.slice('artifact:'.length) })
 		},
+		/** The task browser in the center, with the session beside it. */
+		openBrowser: () => go({ session: sessionId, view: 'browser' }),
 		closePr: () => go({ ...search, session: sessionId, pr: undefined }),
 		selectSession: (id: string) => go({ session: id }),
 	}

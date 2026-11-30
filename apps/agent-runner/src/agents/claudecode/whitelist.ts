@@ -96,5 +96,11 @@ export function isWhitelisted(toolName: string, input: Record<string, unknown>, 
 		return true
 	}
 
+	// Task browser tools are fully allowed: the browser is the task's own isolated profile, and an
+	// approval per click would make the check-your-work loop unusable.
+	if (toolName.startsWith('mcp__browser__')) {
+		return true
+	}
+
 	return false
 }

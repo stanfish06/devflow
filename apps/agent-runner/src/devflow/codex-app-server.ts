@@ -10,7 +10,10 @@
  *
  * Mapping to devflow's conversation events:
  *   agentMessage -> assistant message; reasoning -> thinking; commandExecution -> `bash` tool call
- *   and result; fileChange -> `apply_patch` call and result per file; mcpToolCall -> `mcp__s__t`.
+ *   and result; fileChange -> `apply_patch` call and result per file; mcpToolCall -> `mcp__s__t`;
+ *   dynamicToolCall of a task browser tool -> `mcp__browser__<tool>`, as Claude names it.
+ * With the user's agentBrowserEnabled experiment, a task's new thread gets the task browser as
+ * dynamic tools (browser/codex-adapter.ts); their `item/tool/call` requests run without approval.
  * A commandExecution whose output shows GitHub refusing the session's account stops the turn, and
  * the session fails with the reason the API gives (see GithubCredentials.reportRejection).
  * The Codex thread id is stored as the session's coding_agent_session_id and resumed from there.
@@ -31,6 +34,15 @@ import { Effect } from 'effect'
 import { getWorkflowRoutingContext } from '@/agents/claudecode/hooks/workflow-routing-hook'
 import { handleInterruptOutcome, subscribeToSessionInterrupt } from '@/agents/claudecode/interrupts'
 import type { ForkMeta, SessionContext, SessionExecutor, SessionForExecution } from '@/agents/shared/run-session'
+import type { BrowserToolContext } from '@/browser/browser-tools'
+import {
+	codexToolFailure,
+	isCodexBrowserTool,
+	recordedBrowserToolCall,
+	runCodexBrowserTool,
+	toDynamicTools,
+} from '@/browser/codex-adapter'
+import { createScreenshotStore } from '@/browser/screenshot-store'
 import { agentEnvironment, codexHome, vmCodexEnvironment } from '@/devflow/agent-env'
 import {
 	isVmSandbox,
@@ -41,6 +53,7 @@ import {
 } from '@/devflow/agent-sandbox'
 import { CodexSessionClosedError, CodexSessionProcesses } from '@/devflow/codex-session-processes'
 import { vmManager, type VmLease, type VmResources } from '@/devflow/vm-sandbox'
+import { BrowserService } from '@/effects/services/browser/browser.service'
 import { requestToolApproval } from '@/effects/services/claude-sessions/workflows/approvals'
 import type { GithubEnv } from '@/effects/services/github-credentials/credential-files'
 import { GithubCredentials } from '@/effects/services/github-credentials/github-credentials.service'
@@ -342,6 +355,26 @@ async function prepareCodexGithubCredentials(
 	}
 }
 
+/**
+ * Whether the session's Codex thread gets the task browser: the user's agentBrowserEnabled
+ * experiment, for a session of a task. Unreadable settings leave it off, as they do for Claude.
+ */
+async function codexBrowserEnabled(
+	session: Pick<SessionForExecution, 'id' | 'task_id'>,
+	orpc: SessionContext['services']['orpc'],
+): Promise<boolean> {
+	if (!session.task_id) return false
+	try {
+		return (await orpc.settings.get({})).agentBrowserEnabled
+	} catch (error) {
+		logger.warn({ error, sessionId: session.id }, 'Could not read settings; the Codex session gets no task browser')
+		return false
+	}
+}
+
+const BROWSER_TURNED_OFF =
+	'The task browser is turned off. The user can turn it on in Settings → Experiments → Agent browser.'
+
 type CreateEvent = Parameters<SessionContext['services']['orpc']['sessions']['events']['create']>[0]
 
 /** A notification field that should hold text, or '' when it holds anything else. */
@@ -457,7 +490,15 @@ async function prepareCodexWorkflow(
 						signal,
 					})
 			: undefined
-	return { skill, context, pluginPath, artifacts, syncArtifacts }
+	// The task browser's screenshots become task artifacts as they are taken.
+	const screenshots =
+		sync && taskId
+			? createScreenshotStore({
+					uploader: sync.createSessionManager(session.id),
+					taskSlug: () => slug ?? sync.getTaskSlug() ?? null,
+				})
+			: undefined
+	return { skill, context, pluginPath, artifacts, syncArtifacts, screenshots }
 }
 
 type CodexProcess = {
@@ -604,10 +645,49 @@ export async function executeCodexAppServer(
 	const emit = (event: Omit<CreateEvent, 'sessionId' | 'codingAgentSessionId'>) =>
 		orpc.sessions.events.create({ ...event, sessionId: session.id, codingAgentSessionId: threadId } as CreateEvent)
 
+	// Read before the thread starts; a resumed thread keeps the tools it started with, so a call can
+	// still arrive after the user turned the experiment off.
+	let browserEnabled = false
+	const callBrowserTool = (tool: string, args: unknown) => {
+		const taskId = session.task_id
+		if (!browserEnabled || !taskId) return Promise.resolve(codexToolFailure(BROWSER_TURNED_OFF))
+		const context: BrowserToolContext = {
+			taskId,
+			sessionId: session.id,
+			agent: 'codex',
+			screenshots: workflow?.screenshots,
+		}
+		return services.daemonRuntime.runPromise(
+			Effect.gen(function* () {
+				const browser = yield* BrowserService
+				return yield* runCodexBrowserTool(browser, context, tool, args)
+			}),
+		)
+	}
+
+	// The turn is over, so the agent no longer drives the task browser; the user's pane is free.
+	const releaseBrowser = () => {
+		if (!browserEnabled || !session.task_id) return
+		services.daemonRuntime
+			.runPromise(
+				Effect.gen(function* () {
+					const browser = yield* BrowserService
+					yield* browser.turnEnded(session.id)
+				}),
+			)
+			.catch((error: unknown) =>
+				logger.warn({ sessionId: session.id, error }, 'Could not hand the task browser back after the turn'),
+			)
+	}
+
 	// Approvals go through devflow's approval rows, so the UI's approval card works unchanged.
 	const abort = new AbortController()
 	client.onRequest(async (method, params) => {
 		const itemId = String(params.itemId ?? '')
+		// Every browser tool is allowed, so its calls never ask for approval.
+		if (method === 'item/tool/call' && isCodexBrowserTool(params.tool)) {
+			return callBrowserTool(params.tool, params.arguments)
+		}
 		if (method === 'item/commandExecution/requestApproval') {
 			const result = await services.daemonRuntime.runPromise(
 				requestToolApproval({
@@ -729,6 +809,26 @@ export async function executeCodexAppServer(
 					})
 				})
 				break
+			case 'dynamicToolCall': {
+				const call = recordedBrowserToolCall(item)
+				if (!call) break
+				enqueue(async () => {
+					await emit({
+						eventType: 'tool_call',
+						role: 'assistant',
+						toolCallId: id,
+						toolName: call.toolName,
+						toolInputJson: call.input,
+					})
+					await emit({
+						eventType: 'tool_result',
+						role: 'user',
+						toolResultForId: id,
+						toolResultContent: call.result,
+					})
+				})
+				break
+			}
 			default:
 				break
 		}
@@ -771,8 +871,13 @@ export async function executeCodexAppServer(
 			sessionsCollection: services.collections.sessions,
 		})
 
+		browserEnabled = await codexBrowserEnabled(session, orpc)
 		if (!warm) {
-			await client.request('initialize', { clientInfo: { name: 'devflow', title: 'devflow', version: '1' } })
+			// Dynamic tools, and the `item/tool/call` requests that run them, are experimental API.
+			await client.request('initialize', {
+				clientInfo: { name: 'devflow', title: 'devflow', version: '1' },
+				capabilities: { experimentalApi: true },
+			})
 			client.notify('initialized')
 			const threadSettings = {
 				cwd,
@@ -789,9 +894,15 @@ export async function executeCodexAppServer(
 				},
 			}
 			if (threadId) {
+				// Codex stores a thread's dynamic tools with it and restores them here; `thread/resume`
+				// has no field to add them, so a thread started without the browser stays without it.
 				await client.request('thread/resume', { threadId, ...threadSettings, excludeTurns: true })
 			} else {
-				const started = (await client.request('thread/start', threadSettings)) as { thread: { id: string } }
+				// Undefined is left out of the request.
+				const dynamicTools = browserEnabled ? toDynamicTools() : undefined
+				const started = (await client.request('thread/start', { ...threadSettings, dynamicTools })) as {
+					thread: { id: string }
+				}
 				threadId = started.thread.id
 				await orpc.sessions.update({ sessionId: session.id, codingAgentSessionId: threadId })
 			}
@@ -859,6 +970,7 @@ export async function executeCodexAppServer(
 		if (slot.wasCancelled()) return
 		if (!(await Effect.runPromise(interruptState.wasInterrupted))) throw error
 	} finally {
+		releaseBrowser()
 		unsubscribeInterrupt?.()
 		abort.abort()
 		client.clearTurnHandlers()

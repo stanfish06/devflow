@@ -24,6 +24,7 @@ import { HostUsageLimitsLive } from '@/lib/usage-limits/host-usage-limits'
 import { makeSessionContext } from '../fixtures/effect-claude-runtime'
 import { describeRealClaude } from '../helpers/real-claude'
 import { createTestSession } from '../helpers/session-fixtures'
+import { makeUnusedBrowserService } from '../mocks/browser.mock'
 import { makeHostLoginGithubCredentials } from '../mocks/github-credentials.mock'
 import { makeMockTaskWorkspaceContextLayer } from '../mocks/task-workspace-context.mock'
 
@@ -79,6 +80,7 @@ describeRealClaude('Session Runner - Real SDK Integration', () => {
 						haikuResearchSubagentsEnabled: false,
 						commitTrackingEnabled: false,
 						prTrackingEnabled: false,
+						agentBrowserEnabled: false,
 					}),
 				listEnabledContextShards: () => Effect.succeed({ data: [] }),
 				updateSession: (input) =>
@@ -136,6 +138,7 @@ describeRealClaude('Session Runner - Real SDK Integration', () => {
 					ensureTaskSync: () => Effect.die('A taskless test session unexpectedly requested task sync'),
 				}),
 				DurableStreamFetchLive,
+				makeUnusedBrowserService(),
 				Layer.succeed(TaskDiffServiceRegistry, {
 					requestCapture: () => Effect.die('A taskless test session unexpectedly requested diff capture'),
 					registerWorkspace: () => Effect.die('A taskless test session unexpectedly registered a workspace'),

@@ -2,6 +2,7 @@ import { isHtmlFile } from '@devflow/ui/lib/file-types'
 
 import type { TaskArtifact } from '@/hooks/live-queries/useTaskArtifacts'
 import { isImageFileName } from '@/lib/task-artifact-path'
+import { sessionName } from '@/minimalist/lib/session-name'
 
 /**
  * What a reader should see: no YAML frontmatter (the panel header already shows it)
@@ -118,9 +119,74 @@ export function isHtmlArtifact(artifact: Pick<TaskArtifact, 'file_name'>): boole
 	return isHtmlFile(artifact.file_name)
 }
 
-/** What a task's artifact lists show: documents and the agent's images, not attachments or archives. */
+/** The task browser keeps the agent's screenshots under `browser/<session>/` in the task's artifacts. */
+const BROWSER_SCREENSHOT = /^browser\/([^/]+)\/([^/]+)$/
+
+/** A screenshot the agent took in the task browser: `browser/<session>/<NNN>-<page>.jpg`. */
+export function isBrowserScreenshot(artifact: Pick<TaskArtifact, 'file_name'>): boolean {
+	const match = BROWSER_SCREENSHOT.exec(artifact.file_name)
+	return Boolean(match?.[2] && isImageFileName(match[2]))
+}
+
+/**
+ * What a task's artifact lists show: documents and the agent's images, not attachments, archives
+ * or browser screenshots, which the task sidebar keeps in a folder of their own.
+ */
 export function isListedArtifact(artifact: Pick<TaskArtifact, 'file_name'>): boolean {
-	return !isAttachment(artifact) || isImageArtifact(artifact)
+	return (!isAttachment(artifact) || isImageArtifact(artifact)) && !isBrowserScreenshot(artifact)
+}
+
+export type BrowserScreenshotGroup<A> = {
+	/** The folder name: the last 6 hex digits of the session's id. */
+	sessionShort: string
+	/** The session's name, or the folder name for a session this task no longer lists. */
+	title: string
+	sessionId: string | null
+	/** Newest first. */
+	files: A[]
+}
+
+/** The last 6 hex digits of a session's id, which name its screenshot folder. */
+export function sessionShortId(sessionId: string): string {
+	return sessionId
+		.toLowerCase()
+		.replace(/[^0-9a-f]/g, '')
+		.slice(-6)
+}
+
+/**
+ * The task's browser screenshots by session, for the sidebar's browser folder. Sessions are in
+ * the order of their newest screenshot among `artifacts` (which lists the latest change first),
+ * and each session's files run newest first by their number.
+ */
+export function groupBrowserScreenshots<A extends Pick<TaskArtifact, 'file_name'>>(
+	artifacts: readonly A[],
+	sessions: ReadonlyArray<{ id: string; title?: string | null; summary?: string | null }>,
+): BrowserScreenshotGroup<A>[] {
+	const bySession = new Map(sessions.map((session) => [sessionShortId(session.id), session]))
+	const groups = new Map<string, BrowserScreenshotGroup<A>>()
+	for (const artifact of artifacts) {
+		if (!isBrowserScreenshot(artifact)) continue
+		const short = artifact.file_name.split('/')[1] ?? ''
+		let group = groups.get(short)
+		if (!group) {
+			const session = bySession.get(short)
+			group = {
+				sessionShort: short,
+				title: session ? sessionName(session) : short,
+				sessionId: session?.id ?? null,
+				files: [],
+			}
+			groups.set(short, group)
+		}
+		group.files.push(artifact)
+	}
+	for (const group of groups.values()) {
+		group.files.sort((a, b) =>
+			artifactName(b.file_name).localeCompare(artifactName(a.file_name), 'en', { numeric: true }),
+		)
+	}
+	return [...groups.values()]
 }
 
 /** The task's own prompt, saved as task.md. The thread already shows it, so it never leads the panel. */
