@@ -18,10 +18,8 @@
 import type { ChildProcess } from 'node:child_process'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readdirSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { isAbsolute, join, relative, sep } from 'node:path'
+import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import * as nodeUtil from 'node:util'
 import { stripVTControlCharacters } from 'node:util'
@@ -33,12 +31,18 @@ import { Effect } from 'effect'
 import { getWorkflowRoutingContext } from '@/agents/claudecode/hooks/workflow-routing-hook'
 import { handleInterruptOutcome, subscribeToSessionInterrupt } from '@/agents/claudecode/interrupts'
 import type { ForkMeta, SessionContext, SessionExecutor, SessionForExecution } from '@/agents/shared/run-session'
-import { isVmSandbox, sessionSandbox, waitForTaskSandbox, whileLaunching } from '@/devflow/agent-sandbox'
+import { agentEnvironment, codexHome, vmCodexEnvironment } from '@/devflow/agent-env'
+import {
+	isVmSandbox,
+	sessionSandbox,
+	vmLeaseInputFor,
+	waitForTaskSandbox,
+	whileLaunching,
+} from '@/devflow/agent-sandbox'
 import { CodexSessionClosedError, CodexSessionProcesses } from '@/devflow/codex-session-processes'
-import { DEVFLOW_SECRET_ENV, githubCredentialMounts, gitCommonDir } from '@/devflow/docker-sandbox'
 import { vmManager, type VmLease, type VmResources } from '@/devflow/vm-sandbox'
 import { requestToolApproval } from '@/effects/services/claude-sessions/workflows/approvals'
-import { withGithubEnvironment, type GithubEnv } from '@/effects/services/github-credentials/credential-files'
+import type { GithubEnv } from '@/effects/services/github-credentials/credential-files'
 import { GithubCredentials } from '@/effects/services/github-credentials/github-credentials.service'
 import { matchGithubRejection } from '@/effects/services/github-credentials/rejection-signatures'
 import { stopRunOnGithubRejection } from '@/effects/services/github-credentials/stop-on-github-rejection'
@@ -267,58 +271,19 @@ export function startAppServer(cwd: string, env: NodeJS.ProcessEnv = process.env
 	return spawn('codex', ['app-server'], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] })
 }
 
-const codexHome = (env: NodeJS.ProcessEnv = process.env) => env.CODEX_HOME ?? join(homedir(), '.codex')
+// The Codex env builders live with the other agents' in agent-env.ts.
+export { codexEnvironment, vmCodexEnvironment } from '@/devflow/agent-env'
 
-/**
- * What Codex in a VM needs of its task: the whole task workspace (every repository's worktree, not
- * only the default one it starts in) and each worktree's git directory. Claude Code gets the sibling
- * worktrees through the SDK's additional directories instead.
- */
-export function taskWorkspaceMounts(
-	cwd: string,
-	workspacesRoot = join(process.env.DEVFLOW_HOME ?? join(homedir(), '.devflow'), 'workspaces'),
-): string[] {
-	const fromRoot = relative(workspacesRoot, cwd)
-	if (fromRoot.startsWith('..') || isAbsolute(fromRoot) || fromRoot === '')
-		return [cwd, ...optional(gitCommonDir(cwd))]
-	const workspace = join(workspacesRoot, fromRoot.split(sep)[0] ?? '')
-	const worktrees = [
-		workspace,
-		...readdirSync(workspace, { withFileTypes: true })
-			.filter((entry) => entry.isDirectory())
-			.map((entry) => join(workspace, entry.name)),
-	]
-	return [
-		workspace,
-		...worktrees.flatMap((dir) => (existsSync(join(dir, '.git')) ? optional(gitCommonDir(dir)) : [])),
-	]
-}
-
-const optional = (path: string | undefined): string[] => (path ? [path] : [])
-
-/** What a Codex process in a VM gets of the daemon's env: Codex and OpenAI settings, git identity, devflow metadata. */
-const VM_CODEX_ENV_ALLOW = /^(CODEX_|OPENAI_|DEVFLOW_|GIT_(AUTHOR|COMMITTER)_|GH_TOKEN$|RUST_LOG$)/
-
-export function vmCodexEnvironment(
-	githubEnv: GithubEnv | null,
-	env: NodeJS.ProcessEnv = process.env,
-): Record<string, string> {
-	const allowed: Record<string, string> = {}
-	for (const [key, value] of Object.entries(env)) {
-		if (value !== undefined && VM_CODEX_ENV_ALLOW.test(key) && !DEVFLOW_SECRET_ENV.test(key)) allowed[key] = value
-	}
-	const result: Record<string, string> = {}
-	for (const [key, value] of Object.entries(withGithubEnvironment(allowed, githubEnv))) {
-		if (value !== undefined) result[key] = value
-	}
-	// The guest's HOME differs from the host's; point Codex at the mounted host login.
-	result.CODEX_HOME = codexHome(env)
-	return result
-}
+// Codex's VM mounts are worked out with every other agent's VM lease input, in agent-sandbox.ts.
+export { taskWorkspaceMounts } from '@/devflow/agent-sandbox'
 
 /** Start `codex app-server` in the leased VM; killing the returned process also stops it in the guest. */
-export function startVmAppServer(lease: VmLease, cwd: string, githubEnv: GithubEnv | null): ChildProcess {
-	const env = vmCodexEnvironment(githubEnv)
+export function startVmAppServer(
+	lease: VmLease,
+	cwd: string,
+	githubEnv: GithubEnv | null,
+	env: Record<string, string> = vmCodexEnvironment(githubEnv),
+): ChildProcess {
 	const profile = createHash('sha256').update(codexHome()).digest('hex').slice(0, 16)
 	// SQLite WAL and shared memory need a guest-native filesystem. Rollouts and login stay in CODEX_HOME.
 	const { child, stop } = lease.run({
@@ -343,15 +308,6 @@ export function startVmAppServer(lease: VmLease, cwd: string, githubEnv: GithubE
 		return kill(signal)
 	}
 	return child
-}
-
-/**
- * The Codex process env for a session: the daemon's own, pointed at the session's GitHub account
- * when it has one. Codex runs on the host, so the account's gitconfig keeps the user's own global
- * git config underneath. Null keeps the host's own gh login and the env exactly as before.
- */
-export function codexEnvironment(githubEnv: GithubEnv | null, env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-	return withGithubEnvironment(env, githubEnv)
 }
 
 /**
@@ -548,18 +504,18 @@ async function openCodexProcess(
 			// The dispatcher marks a launch as launching and a continuation as running.
 			const activeStatus = continuing ? 'running' : 'launching'
 			lease = await whileLaunching(
-				vmManager.acquire({
-					scope: sandbox === 'vm-task' ? 'task' : 'shared',
-					resources,
-					taskId: session.task_id,
-					paths: [
-						...taskWorkspaceMounts(cwd),
-						codexHome(),
-						...githubCredentialMounts(github.githubEnv),
-						workflow.artifacts?.storagePath,
-					],
-					workflowPluginPath: pluginPath,
-				}),
+				vmManager.acquire(
+					vmLeaseInputFor({
+						agent: 'codex',
+						sandbox,
+						resources,
+						taskId: session.task_id,
+						cwd,
+						githubEnv: github.githubEnv,
+						paths: [workflow.artifacts?.storagePath],
+						workflowPluginPath: pluginPath,
+					}),
+				),
 				// Only while still launching: a stop request must not be overwritten.
 				() =>
 					services.collections.sessions.get(session.id)?.status === activeStatus
@@ -575,10 +531,14 @@ async function openCodexProcess(
 			}
 		}
 		signal.throwIfAborted()
+		const env = agentEnvironment({
+			agent: 'codex',
+			kind: sandbox,
+			inheritedEnv: process.env,
+			githubEnv: github.githubEnv,
+		})
 		client = new AppServerClient(
-			lease
-				? startVmAppServer(lease, cwd, github.githubEnv)
-				: startAppServer(cwd, codexEnvironment(github.githubEnv)),
+			lease ? startVmAppServer(lease, cwd, github.githubEnv, env) : startAppServer(cwd, env),
 		)
 	} catch (error) {
 		lease?.release()

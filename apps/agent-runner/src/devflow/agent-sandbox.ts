@@ -3,7 +3,17 @@
  * (tasks.sandbox); a task without one, or a session without a task, follows the host's
  * DEVFLOW_AGENT_SANDBOX (`docker`, `vm` for the shared VM, anything else for none).
  */
+import { existsSync, readdirSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { isAbsolute, join, relative, sep } from 'node:path'
+
 import type { TaskSandbox } from '@devflow/schemas/zod/host/agent-sandbox'
+
+import type { GithubEnv } from '@/effects/services/github-credentials/credential-files'
+
+import { type AgentKind, codexHome } from './agent-env'
+import { githubCredentialMounts, gitCommonDir, sandboxMountPaths } from './docker-sandbox'
+import type { VmLeaseInput, VmResources } from './vm-sandbox'
 
 export type SessionSandbox = TaskSandbox
 
@@ -83,5 +93,71 @@ export async function whileLaunching<A>(
 		return await work
 	} finally {
 		clearInterval(timer)
+	}
+}
+
+const optional = (path: string | undefined): string[] => (path ? [path] : [])
+
+/**
+ * What Codex in a VM needs of its task: the whole task workspace (every repository's worktree, not
+ * only the default one it starts in) and each worktree's git directory. Claude Code gets the sibling
+ * worktrees through the SDK's additional directories instead.
+ */
+export function taskWorkspaceMounts(
+	cwd: string,
+	workspacesRoot = join(process.env.DEVFLOW_HOME ?? join(homedir(), '.devflow'), 'workspaces'),
+): string[] {
+	const fromRoot = relative(workspacesRoot, cwd)
+	if (fromRoot.startsWith('..') || isAbsolute(fromRoot) || fromRoot === '')
+		return [cwd, ...optional(gitCommonDir(cwd))]
+	const workspace = join(workspacesRoot, fromRoot.split(sep)[0] ?? '')
+	const worktrees = [
+		workspace,
+		...readdirSync(workspace, { withFileTypes: true })
+			.filter((entry) => entry.isDirectory())
+			.map((entry) => join(workspace, entry.name)),
+	]
+	return [
+		workspace,
+		...worktrees.flatMap((dir) => (existsSync(join(dir, '.git')) ? optional(gitCommonDir(dir)) : [])),
+	]
+}
+
+/** What decides the VM lease a session's agent takes. */
+export interface VmLeaseSource {
+	readonly agent: AgentKind
+	readonly sandbox: 'vm-shared' | 'vm-task'
+	readonly taskId: string | null
+	/** The task's own VM size, used when its VM is first created. */
+	readonly resources?: Partial<VmResources>
+	/** The session's worktree. */
+	readonly cwd: string
+	/** The session's GitHub credential directory; its files must be visible in the guest. */
+	readonly githubEnv: GithubEnv | null
+	/**
+	 * The run's other paths. Claude: its additional directories (configured repositories, the
+	 * workflow plugin, the artifacts root). Codex: the task's artifact storage.
+	 */
+	readonly paths?: readonly (string | undefined)[]
+	/** The workflow plugin the agent loads, mounted read-only and kept current in the guest. */
+	readonly workflowPluginPath?: string
+}
+
+/**
+ * The VM lease a session's agent asks for: which VM, its size, and the mounts that agent needs.
+ * Everything that holds a VM for a session (the agent run, the task terminal) asks through this, so
+ * they ask for the same paths, and one doesn't hit VmBusyError just for wanting a different set.
+ */
+export function vmLeaseInputFor(input: VmLeaseSource): VmLeaseInput {
+	const paths = input.paths ?? []
+	return {
+		scope: input.sandbox === 'vm-task' ? 'task' : 'shared',
+		resources: input.resources,
+		taskId: input.taskId,
+		paths:
+			input.agent === 'codex'
+				? [...taskWorkspaceMounts(input.cwd), codexHome(), ...githubCredentialMounts(input.githubEnv), ...paths]
+				: sandboxMountPaths({ cwd: input.cwd, mountPaths: paths, githubEnv: input.githubEnv }),
+		workflowPluginPath: input.workflowPluginPath,
 	}
 }

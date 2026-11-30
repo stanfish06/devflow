@@ -1,5 +1,6 @@
 /**
- * Sizes of the resizable panes: widths, plus the height of the task outline's sessions list.
+ * Sizes of the resizable panes: widths, plus the heights of the task outline's sessions list and
+ * the task terminal.
  * A drag sets a CSS variable on the minimalist root, so the layout follows the pointer without
  * a React render, and the size is kept for next time.
  */
@@ -10,6 +11,7 @@ export const PANES = {
 	panel: { variable: '--panel-w', label: 'side panel', min: 320, max: 1000 },
 	'changed-files': { variable: '--changed-files-w', label: 'file tree', min: 160, max: 600 },
 	'task-sessions': { variable: '--task-sessions-h', label: 'sessions list', min: 60, max: 1600 },
+	'task-term': { variable: '--task-term-h', label: 'terminal', min: 120, max: 1200 },
 } as const
 
 export type PaneId = keyof typeof PANES

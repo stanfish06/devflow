@@ -5,10 +5,11 @@ import { getBundledAgents } from '@/agents/claudecode/bundled-agents'
 import type { EffectiveSettings } from '@/agents/claudecode/effective-settings'
 import { mapToSdkPermissionMode } from '@/agents/claudecode/permission-mode'
 import type { ForkMeta } from '@/agents/shared/run-session'
+import { claudeBaseEnv } from '@/devflow/agent-env'
 import { createDockerSandboxSpawner } from '@/devflow/docker-sandbox'
 import { createVmSandboxSpawner, type VmLease } from '@/devflow/vm-sandbox'
 
-import { withGithubEnvironment, type GithubEnv } from '../github-credentials/credential-files'
+import type { GithubEnv } from '../github-credentials/credential-files'
 
 export const CLAUDE_TOOLS = [
 	'Agent',
@@ -77,7 +78,8 @@ function sandboxSpawner(input: BuildClaudeQueryOptionsInput): Options['spawnClau
 	}
 	switch (input.sandbox.kind) {
 		case 'docker':
-			return createDockerSandboxSpawner(launch)
+			// Labelled with the task and session, so the task's terminal can join the agent's container.
+			return createDockerSandboxSpawner({ ...launch, taskId: input.session.task_id, sessionId: input.session.id })
 		case 'vm':
 			return createVmSandboxSpawner(input.sandbox.lease, launch)
 		case 'none':
@@ -125,25 +127,12 @@ export function buildClaudeQueryOptions(input: BuildClaudeQueryOptionsInput): Op
 		forwardSubagentText: true,
 		// The SDK replaces the process env with exactly this, so stripping a variable here keeps it
 		// out of the agent (and of the sandbox, which filters this same env).
-		env: withGithubEnvironment(
-			{
-				CLAUDE_CODE_EFFORT_LEVEL: effort ?? 'high',
-				CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: '1',
-				CLAUDE_CODE_DISABLE_CRON: '1',
-				CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1',
-				CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
-				ENABLE_TOOL_SEARCH: 'auto:5',
-				CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS: '0',
-				CLAUDE_AGENT_SDK_MCP_NO_PREFIX: '0',
-				CLAUDE_CODE_SYNC_PLUGIN_INSTALL: '1',
-				CLAUDE_CODE_SYNC_PLUGIN_INSTALL_TIMEOUT_MS: '20000',
-				MCP_CONNECTION_NONBLOCKING: '0',
-				CLAUDE_CODE_ENABLE_BACKGROUND_PLUGIN_REFRESH: '1',
-				...input.inheritedEnv,
-				...input.commitAttributionEnv,
-			},
-			input.githubEnv ?? null,
-		),
+		env: claudeBaseEnv({
+			inheritedEnv: input.inheritedEnv,
+			commitAttributionEnv: input.commitAttributionEnv,
+			githubEnv: input.githubEnv ?? null,
+			effortLevel: effort,
+		}),
 		systemPrompt: {
 			type: 'preset',
 			preset: 'claude_code',

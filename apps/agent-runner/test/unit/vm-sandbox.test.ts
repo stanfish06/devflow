@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -9,12 +9,14 @@ import {
 	githubCredentialScope,
 	hostDefaultSandbox,
 	sessionSandbox,
+	vmLeaseInputFor,
 	waitForTaskSandbox,
 	whileLaunching,
 } from '@/devflow/agent-sandbox'
 import { taskWorkspaceMounts, vmCodexEnvironment } from '@/devflow/codex-app-server'
 import { sandboxEnvironment } from '@/devflow/docker-sandbox'
 import {
+	ADOPTION_SWEEP,
 	baseVmName,
 	type LimaResult,
 	mountExpression,
@@ -29,6 +31,8 @@ import {
 	type VmConfig,
 	VmBusyError,
 	VmManager,
+	vmEnvDirectory,
+	vmNameFor,
 	watchTaskVms,
 } from '@/devflow/vm-sandbox'
 
@@ -49,6 +53,58 @@ describe('waitForTaskSandbox', () => {
 			vmResources: { cpus: 8, memoryGiB: 16 },
 		})
 		await expect(waitForTaskSandbox(() => undefined, TASK_ID, 300)).rejects.toThrow(/has not synced/)
+	})
+})
+
+describe('vmLeaseInputFor', () => {
+	it("asks for the Claude run's mounts: worktree, Claude config, its directories and GitHub credentials", () => {
+		const worktree = mkdtempSync(join(scratch, 'claude-'))
+		const input = vmLeaseInputFor({
+			agent: 'claude',
+			sandbox: 'vm-task',
+			taskId: TASK_ID,
+			resources: { cpus: 8 },
+			cwd: worktree,
+			githubEnv: { GH_CONFIG_DIR: '/creds/gh', GIT_CONFIG_GLOBAL: '/creds/gitconfig' },
+			paths: ['/plugins/rpi', '/artifacts'],
+			workflowPluginPath: '/plugins/rpi',
+		})
+		expect(input).toMatchObject({
+			scope: 'task',
+			taskId: TASK_ID,
+			resources: { cpus: 8 },
+			workflowPluginPath: '/plugins/rpi',
+		})
+		expect(input.paths).toEqual(expect.arrayContaining([worktree, '/plugins/rpi', '/artifacts']))
+		expect(input.paths.some((path) => path?.startsWith('/creds'))).toBe(true)
+		expect(input.paths.some((path) => path?.endsWith(join('sandbox', 'claude')))).toBe(true)
+	})
+
+	it("asks for the Codex run's mounts: its worktree, CODEX_HOME and artifacts, in the shared VM", () => {
+		const worktree = mkdtempSync(join(scratch, 'codex-'))
+		vi.stubEnv('CODEX_HOME', '/codex-home')
+		try {
+			const input = vmLeaseInputFor({
+				agent: 'codex',
+				sandbox: 'vm-shared',
+				taskId: TASK_ID,
+				cwd: worktree,
+				githubEnv: null,
+				paths: ['/artifacts/task'],
+			})
+			expect(input.scope).toBe('shared')
+			expect(input.paths).toEqual(expect.arrayContaining([worktree, '/codex-home', '/artifacts/task']))
+			// Claude's config is Claude's alone.
+			expect(input.paths.some((path) => path?.endsWith(join('sandbox', 'claude')))).toBe(false)
+		} finally {
+			vi.unstubAllEnvs()
+		}
+	})
+
+	it('names the VM a lease input asks for', () => {
+		expect(vmNameFor({ scope: 'task', taskId: TASK_ID })).toBe(taskVmName(TASK_ID))
+		expect(vmNameFor({ scope: 'shared', taskId: TASK_ID })).toBe(SHARED_VM)
+		expect(vmNameFor({ scope: 'task', taskId: null })).toBe(SHARED_VM)
 	})
 })
 
@@ -447,6 +503,90 @@ describe('VmManager', () => {
 		const stopCall = lima.calls.find((call) => call.join(' ').includes('kill'))
 		expect(stopCall?.join(' ')).toContain('/bin/kill -s TERM -- -')
 		lease.release()
+	})
+
+	it('gives a terminal `bash -l` in the guest worktree, keeping its TTY and session', async () => {
+		const { manager, lima, devflowHome, worktree } = setup()
+		const lease = await manager.acquire({ scope: 'task', taskId: TASK_ID, paths: [worktree] })
+		const terminal = lease.terminalCommand({
+			cwd: worktree,
+			// A bound GitHub account brings its own identity, so no host identity file is staged.
+			env: { TERM: 'xterm-256color', GIT_CONFIG_GLOBAL: '/creds/gitconfig', TOKEN: "it's $secret" },
+		})
+		const name = taskVmName(TASK_ID)
+		const envDirectory = vmEnvDirectory(devflowHome, name)
+		const [envFile] = readdirSync(envDirectory).map((file) => join(envDirectory, file))
+		expect(terminal.argv).toEqual([
+			'limactl',
+			'shell',
+			`--workdir=${worktree}`,
+			name,
+			'--',
+			'/usr/local/bin/devflow-exec',
+			expect.stringMatching(/^\/tmp\/devflow-term-[0-9a-f-]{36}\.pid$/),
+			envFile,
+			'bash',
+			'-l',
+		])
+		// Without these, bash would lose the PTY as its controlling terminal.
+		expect(terminal.argv).not.toContain('--tty=false')
+		expect(terminal.argv).not.toContain('setsid')
+		// limactl gets its own few variables and TERM; the agent's env goes only through the file.
+		expect(terminal.env.TERM).toBe('xterm-256color')
+		expect(terminal.env).not.toHaveProperty('TOKEN')
+		expect(terminal.env).not.toHaveProperty('GIT_CONFIG_GLOBAL')
+
+		expect(statSync(envFile!).mode & 0o777).toBe(0o600)
+		const loaded = execFileSync('bash', ['-c', '. "$1"; printf %s "$TOKEN|$GIT_CONFIG_GLOBAL"', 'bash', envFile!], {
+			encoding: 'utf8',
+		})
+		expect(loaded).toBe("it's $secret|/creds/gitconfig")
+
+		lima.calls.length = 0
+		terminal.cleanup()
+		terminal.cleanup()
+		expect(existsSync(envFile!)).toBe(false)
+		// The guest pid file goes too, once.
+		const removals = lima.calls.filter((call) => call.includes('rm'))
+		expect(removals).toEqual([['shell', name, '--', 'rm', '-f', terminal.argv[6]]])
+		lease.release()
+		expect(() => lease.terminalCommand({ cwd: worktree, env: {} })).toThrow(/released/)
+	})
+
+	it("stages the host's Git identity for a terminal without a GitHub account", async () => {
+		const { manager, devflowHome, worktree } = setup()
+		execFileSync('git', ['init', '-q'], { cwd: worktree })
+		const hostConfig = join(worktree, '..', 'terminal-host.gitconfig')
+		execFileSync('git', ['config', '--file', hostConfig, 'user.name', 'Terminal Host'])
+		vi.stubEnv('GIT_CONFIG_GLOBAL', hostConfig)
+		try {
+			const lease = await manager.acquire({ scope: 'shared', taskId: null, paths: [worktree] })
+			const terminal = lease.terminalCommand({ cwd: worktree, env: {} })
+			const envDirectory = vmEnvDirectory(devflowHome, SHARED_VM)
+			const files = readdirSync(envDirectory)
+			expect(files.filter((file) => file.endsWith('.gitconfig'))).toHaveLength(1)
+			terminal.cleanup()
+			expect(readdirSync(envDirectory)).toEqual([])
+			lease.release()
+		} finally {
+			vi.unstubAllEnvs()
+		}
+	})
+
+	it('leaves terminal shells out of the adoption sweep of leftover agent runs', async () => {
+		const guest = mkdtempSync(join(scratch, 'sweep-'))
+		// The sweep's own script, pointed at a stand-in /tmp, with kill recorded instead of run.
+		const script = ADOPTION_SWEEP.replaceAll('/tmp/', `${guest}/`).replaceAll('/bin/kill', 'echo kill')
+		writeFileSync(join(guest, 'devflow-0001.pid'), '101')
+		writeFileSync(join(guest, 'devflow-term-0002.pid'), '202')
+		const killed = execFileSync('sh', ['-c', script], { encoding: 'utf8' })
+		expect(killed.trim()).toBe('kill -s TERM -- -101')
+		expect(readdirSync(guest)).toEqual(['devflow-term-0002.pid'])
+		const { manager, lima, worktree } = setup()
+		;(await manager.acquire({ scope: 'shared', taskId: null, paths: [worktree] })).release()
+		lima.calls.length = 0
+		await manager.reconcile(() => false)
+		expect(lima.calls.find((call) => call.includes('-c'))?.at(-1)).toBe(ADOPTION_SWEEP)
 	})
 
 	it('refuses to start a process on a released lease', async () => {

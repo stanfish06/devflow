@@ -17,6 +17,7 @@ const databaseTests = [
 	'test/v3.agent-slash-commands.test.ts',
 	'test/v3.online-hosts.test.ts',
 	'test/on-demand-partial-updates.test.ts',
+	'test/terminals.auth.test.ts',
 ]
 
 export default mergeConfig(

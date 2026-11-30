@@ -34,7 +34,8 @@
 		"./zod/host": "./src/zod/host/index.ts",
 		"./zod/host/*": "./src/zod/host/*.ts",
 		"./zod/session": "./src/zod/session/index.ts",
-		"./zod/session/*": "./src/zod/session/*.ts"
+		"./zod/session/*": "./src/zod/session/*.ts",
+		"./zod/terminal/*": "./src/zod/terminal/*.ts"
 	},
 	"scripts": {
 		"typecheck": "tsc --noEmit",
