@@ -15,6 +15,8 @@ import {
 	rememberSession,
 	useTaskNavigation,
 } from '@/minimalist/lib/task-navigation'
+import { useTaskTerminal } from '@/minimalist/lib/task-terminal'
+import { toggleTerminalFocus, useTerminalRequests } from '@/minimalist/lib/terminal-requests'
 import { linkRequest } from '@/minimalist/lib/thread-panel'
 import { useUi } from '@/minimalist/lib/ui-state'
 
@@ -23,6 +25,7 @@ import { BrowserPanel } from './BrowserPanel'
 import { PullRequestPanel } from './PullRequestPanel'
 import { ResizeHandle } from './ResizeHandle'
 import { ReviewPanel } from './ReviewPanel'
+import { TerminalPane } from './TerminalPane'
 import { ThreadView } from './ThreadView'
 import { WiredTaskNavigation } from './WiredTaskNavigation'
 import { WorkspaceSetup } from './WorkspaceSetup'
@@ -37,6 +40,14 @@ export function MinimalistTaskPage({ taskId, sessionId }: { taskId: string; sess
 	const { search, relink } = navigation
 	const { taskSidebarOpen, toggleTaskSidebar, panelOpen, togglePanel } = useUi()
 	const [compact, setCompact] = useState(() => matchMedia('(max-width: 1200px)').matches)
+	// Open or closed per task, kept across reloads and task switches.
+	const terminal = useTaskTerminal(taskId)
+	const terminalOpen = terminal.open
+	// ⌃`: open the terminal (the pane focuses it), or move focus between it and the composer.
+	useTerminalRequests(() => {
+		if (terminalOpen) toggleTerminalFocus()
+		else terminal.setOpen(true)
+	}, Boolean(session))
 	useMountEffect(() => {
 		const query = matchMedia('(max-width: 1200px)')
 		const update = () => setCompact(query.matches)
@@ -199,6 +210,16 @@ export function MinimalistTaskPage({ taskId, sessionId }: { taskId: string; sess
 					<ResizeHandle pane="task-right" edge="left" />
 				</aside>
 			) : null}
+			{/* Fixed slot under the centre column: never remounts when the centre column swaps. */}
+			<section className="term task-term" hidden={!terminalOpen} aria-label="Terminal">
+				<ResizeHandle pane="task-term" edge="top" />
+				<TerminalPane
+					taskId={taskId}
+					sessionId={session?.id}
+					active={terminalOpen}
+					onClose={() => terminal.setOpen(false)}
+				/>
+			</section>
 			{companion && session && !pr ? (
 				<button
 					className="task-right-close iconbtn"
@@ -222,7 +243,15 @@ export function MinimalistTaskPage({ taskId, sessionId }: { taskId: string; sess
 	// The navigation sits inside the diff scope too, so its Changes row can count lines.
 	const layout = (body: ReactNode) => (
 		<div className="task-layout">
-			<WiredTaskNavigation taskId={taskId} sessionId={session?.id} />
+			<WiredTaskNavigation
+				taskId={taskId}
+				sessionId={session?.id}
+				terminal={{
+					open: terminalOpen,
+					available: Boolean(session),
+					toggle: terminal.toggle,
+				}}
+			/>
 			{taskSidebarOpen ? (
 				<button
 					className="task-nav-scrim"

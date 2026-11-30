@@ -20,6 +20,14 @@ describe('panel widths', () => {
 		expect(storedWidthStyle()).toEqual({})
 	})
 
+	it('keeps the task terminal height between 120 and 1200px', () => {
+		expect(clampWidth('task-term', 40)).toBe(120)
+		expect(clampWidth('task-term', 5000)).toBe(1200)
+		saveWidth('task-term', 360)
+		expect(storedWidth('task-term')).toBe(360)
+		expect(storedWidthStyle()).toEqual({ '--task-term-h': '360px' })
+	})
+
 	it('ignores junk and clamps a saved width that is out of range', () => {
 		localStorage.setItem('hl-min-width-sidebar', 'wide')
 		localStorage.setItem('hl-min-width-panel', '5000')

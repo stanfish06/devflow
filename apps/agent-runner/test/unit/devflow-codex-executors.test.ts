@@ -90,6 +90,9 @@ require('node:fs').writeFileSync('launch.json', JSON.stringify({
 	const lease: VmLease = {
 		name: 'test',
 		uncovered: () => [],
+		terminalCommand: () => {
+			throw new Error('not a terminal')
+		},
 		release: () => {},
 		run: ({ cwd, command, env }) => ({
 			child: spawn(command[0]!, command.slice(1), {
@@ -170,7 +173,7 @@ describe('Codex conversation events', () => {
 		const run = vi.fn(() => ({ child: startAppServer(dir), stop: vi.fn() }))
 		const acquire = vi
 			.spyOn(vmManager, 'acquire')
-			.mockResolvedValue({ name: 'test', uncovered: () => [], run, release })
+			.mockResolvedValue({ name: 'test', uncovered: () => [], run, release, terminalCommand: vi.fn() })
 		try {
 			installTestAppServer(dir)
 			vi.stubEnv('DEVFLOW_AGENT_SANDBOX', sandbox)

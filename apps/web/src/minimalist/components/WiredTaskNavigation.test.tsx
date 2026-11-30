@@ -8,6 +8,8 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import type { ReactNode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { setTaskTerminalStatus } from '@/minimalist/lib/task-terminal'
+
 import { WiredTaskNavigation } from './WiredTaskNavigation'
 
 type NavigationSession = Pick<Session, 'id' | 'task_id' | 'title' | 'summary' | 'archived' | 'status' | 'labels'> &
@@ -327,6 +329,12 @@ describe('task navigation list layout', () => {
 		expect(cssRule('.task-nav-views')).not.toContain('min-height')
 	})
 
+	// With the workflow graph the panel scrolls; the lists must not split what is left under it.
+	it('lets the lists take their full height when the workflow graph makes the panel scroll', () => {
+		expect(cssRule('.task-nav:has(.task-nav-graph) .task-nav-groups')).toContain('flex: none;')
+		expect(cssRule('.task-nav:has(.task-nav-graph) .task-nav-groups')).toContain('container-type: inline-size;')
+	})
+
 	// A long artifact list could squeeze the sessions down to one row with no way to get them back.
 	it('lets the sessions list be resized against the artifacts', () => {
 		data.sessions = []
@@ -372,5 +380,72 @@ describe('task navigation list layout', () => {
 		fireEvent.doubleClick(handle)
 		expect(root.style.getPropertyValue('--task-sessions-h')).toBe('')
 		expect(localStorage.getItem('hl-min-width-task-sessions')).toBeNull()
+	})
+})
+
+describe('task terminal', () => {
+	const emptySessions = () =>
+		useSync.mockReturnValue({
+			sessionsCollection: syncedSession({
+				id: 'none',
+				task_id: 'task',
+				title: null,
+				summary: null,
+				archived: false,
+				status: 'ready_for_input',
+				labels: [],
+			}).collection,
+		})
+
+	it('docks the terminal under the centre column while the right column spans both rows', () => {
+		expect(cssRule('.task-content')).toContain('display: grid;')
+		expect(cssRule('.task-content')).toContain('grid-template-columns: minmax(0, 1fr) auto;')
+		expect(cssRule('.task-content')).toContain('grid-template-rows: minmax(0, 1fr) auto;')
+		expect(cssRule('.task-primary')).toContain('grid-column: 1;')
+		expect(cssRule('.task-primary')).toContain('grid-row: 1;')
+		expect(cssRule('.task-term')).toContain('grid-column: 1;')
+		expect(cssRule('.task-term')).toContain('grid-row: 2;')
+		expect(cssRule('.task-right')).toContain('grid-column: 2;')
+		expect(cssRule('.task-right')).toContain('grid-row: 1 / -1;')
+	})
+
+	it('toggles the terminal from its row, even for a task without reviewable changes', () => {
+		data.sessions = []
+		emptySessions()
+		const toggle = vi.fn()
+		const { rerender } = render(
+			<WiredTaskNavigation taskId="task" terminal={{ open: false, available: true, toggle }} />,
+		)
+		const row = within(screen.getByRole('region', { name: 'Task views' })).getByRole('button', { name: 'Terminal' })
+		expect(row).toHaveAttribute('aria-pressed', 'false')
+		fireEvent.click(row)
+		expect(toggle).toHaveBeenCalledOnce()
+		expect(closeTaskSidebarOnNarrow).toHaveBeenCalled()
+		rerender(<WiredTaskNavigation taskId="task" terminal={{ open: true, available: true, toggle }} />)
+		expect(screen.getByRole('button', { name: 'Terminal' })).toHaveClass('sel')
+	})
+
+	it('says whether the shell is running or has exited', () => {
+		data.sessions = []
+		emptySessions()
+		render(<WiredTaskNavigation taskId="task" terminal={{ open: true, available: true, toggle: vi.fn() }} />)
+		const row = () =>
+			within(screen.getByRole('region', { name: 'Task views' })).getByRole('button', { name: /^Terminal/ })
+		expect(row().querySelector('.meta')).toBeNull()
+		act(() => setTaskTerminalStatus('task', 'running'))
+		expect(row().querySelector('.meta')).toHaveTextContent('running')
+		act(() => setTaskTerminalStatus('task', 'exited'))
+		expect(row().querySelector('.meta')).toHaveTextContent('exited')
+		act(() => setTaskTerminalStatus('other-task', 'running'))
+		expect(row().querySelector('.meta')).toHaveTextContent('exited')
+		act(() => setTaskTerminalStatus('task', null))
+		expect(row().querySelector('.meta')).toBeNull()
+	})
+
+	it('leaves the row out where there is no terminal to drive', () => {
+		data.sessions = []
+		emptySessions()
+		render(<WiredTaskNavigation taskId="task" />)
+		expect(screen.queryByRole('button', { name: /Terminal/ })).toBeNull()
 	})
 })

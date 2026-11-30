@@ -38,6 +38,7 @@ import {
 import type { GithubEnv } from '@/effects/services/github-credentials/credential-files'
 import logger from '@/logger'
 
+import { vmGuestEnvironment } from './agent-env'
 import { outermost, sandboxLaunch } from './docker-sandbox'
 import { ensureVmWorkflowPlugin } from './vm-workflow-plugin'
 
@@ -55,6 +56,15 @@ export const SHARED_VM = 'devflow-shared'
 const BASE_PREFIX = 'devflow-base-'
 const TASK_PREFIX = 'devflow-task-'
 const EXEC = '/usr/local/bin/devflow-exec'
+/** Pid files of terminal shells in the guest; the adoption sweep leaves them alone. */
+const TERMINAL_PID_PREFIX = '/tmp/devflow-term-'
+/**
+ * At adoption: stop the agent runs an earlier daemon left behind (each recorded its process group in
+ * /tmp/devflow-<id>.pid). Terminal shells (/tmp/devflow-term-*) are skipped: they are not agent runs,
+ * and they end with their PTY anyway.
+ */
+export const ADOPTION_SWEEP =
+	'for f in /tmp/devflow-*.pid; do case "$f" in /tmp/devflow-term-*) continue ;; esac; [ -f "$f" ] && /bin/kill -s TERM -- -"$(cat "$f")" 2>/dev/null; rm -f "$f"; done; true'
 const STATE_FILE = 'devflow.json'
 
 export interface VmConfig {
@@ -230,10 +240,17 @@ export function vmGitIdentityConfig(cwd: string): string | undefined {
 }
 
 const FORWARDABLE_ADDRESSES = new Set(['0.0.0.0', '::', '*', '127.0.0.1', '::1'])
+const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '::1'])
+
+/** A guest TCP port to forward; `loopback` when it listens only on the guest's loopback. */
+export interface ListeningPort {
+	readonly port: number
+	readonly loopback: boolean
+}
 
 /** Listening TCP ports from `ss -ltnH` that can be forwarded: 1024 and up, on a wildcard or loopback address. */
-export function parseListeningPorts(ss: string): number[] {
-	const ports = new Set<number>()
+export function parseListeningPorts(ss: string): ListeningPort[] {
+	const ports = new Map<number, boolean>()
 	for (const line of ss.split('\n')) {
 		const local = line.trim().split(/\s+/)[3]
 		if (!local) continue
@@ -243,9 +260,10 @@ export function parseListeningPorts(ss: string): number[] {
 			.replace(/^\[|\]$/g, '')
 			.replace(/%.*$/, '')
 		const port = Number(local.slice(separator + 1))
-		if (Number.isInteger(port) && port >= 1024 && FORWARDABLE_ADDRESSES.has(address)) ports.add(port)
+		if (Number.isInteger(port) && port >= 1024 && FORWARDABLE_ADDRESSES.has(address))
+			ports.set(port, (ports.get(port) ?? true) && LOOPBACK_ADDRESSES.has(address))
 	}
-	return [...ports].sort((a, b) => a - b)
+	return [...ports].sort(([a], [b]) => a - b).map(([port, loopback]) => ({ port, loopback }))
 }
 
 /** Paths in `required` that no mount in `mounted` covers. */
@@ -272,12 +290,14 @@ export function limaEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.Pr
 	return Object.fromEntries(Object.entries(env).filter(([key]) => keep.has(key)))
 }
 
-function defaultRunner(limactl: string): LimaRunner {
+/** `showProgress` passes limactl's stderr (download and provisioning progress) to the terminal; the
+ * failure detail of `check` is then empty, since the person already saw it. */
+export function defaultRunner(limactl: string, options: { showProgress?: boolean } = {}): LimaRunner {
 	return (args, timeoutMs = 120_000, stdin) =>
 		new Promise((resolve) => {
 			const child = spawn(limactl, ['--tty=false', ...args], {
 				env: limaEnvironment(),
-				stdio: [stdin ?? 'ignore', 'pipe', 'pipe'],
+				stdio: [stdin ?? 'ignore', 'pipe', options.showProgress ? 'inherit' : 'pipe'],
 			})
 			let stdout = ''
 			let stderr = ''
@@ -353,6 +373,31 @@ export interface VmProcess {
 	readonly stop: () => void
 }
 
+/** What a session asks of its VM: which one, how big when first created, and what it must mount. */
+export interface VmLeaseInput {
+	readonly scope: VmScope
+	readonly resources?: Partial<VmResources>
+	readonly taskId: string | null
+	/** Host paths the session needs inside the VM. */
+	readonly paths: readonly (string | undefined)[]
+	/** The agent loads this host plugin read-only at the same path in the guest. */
+	readonly workflowPluginPath?: string
+}
+
+/** The VM a lease input names: the task's own VM for a task scope, else the shared one. */
+export const vmNameFor = (input: Pick<VmLeaseInput, 'scope' | 'taskId'>) =>
+	input.scope === 'task' && input.taskId ? taskVmName(input.taskId) : SHARED_VM
+
+/**
+ * An interactive login shell in a VM, for a PTY on the host: the `limactl shell` argv, the env the
+ * limactl process itself gets, and `cleanup`, which removes what was staged on the host for it.
+ */
+export interface VmTerminalCommand {
+	readonly argv: readonly string[]
+	readonly env: Record<string, string>
+	readonly cleanup: () => void
+}
+
 /** A hold on a running VM for one agent run; the VM may stop only once every lease is released. */
 export interface VmLease {
 	readonly name: string
@@ -364,6 +409,14 @@ export interface VmLease {
 		readonly env: Readonly<Record<string, string>>
 		readonly command: readonly string[]
 	}) => VmProcess
+	/**
+	 * `bash -l` in the guest, in `cwd`, with `env` (through a 0600 env file, like `run`). Unlike an
+	 * agent run it keeps a TTY and its own session, so bash has the PTY as its controlling terminal.
+	 */
+	readonly terminalCommand: (input: {
+		readonly cwd: string
+		readonly env: Readonly<Record<string, string>>
+	}) => VmTerminalCommand
 	readonly release: () => void
 }
 
@@ -400,7 +453,8 @@ async function waitForSocks(child: ChildProcess, port: number, stderr: () => str
 	const deadline = Date.now() + SOCKS_READY_TIMEOUT_MS
 	while (Date.now() < deadline) {
 		if (failure) throw failure
-		if (!isAlive(child)) throw new Error(`ssh exited (${child.exitCode ?? child.signalCode}): ${stderr().trim() || 'no output'}`)
+		if (!isAlive(child))
+			throw new Error(`ssh exited (${child.exitCode ?? child.signalCode}): ${stderr().trim() || 'no output'}`)
 		if (await acceptsConnections(port)) return
 		await new Promise((resolve) => setTimeout(resolve, 100))
 	}
@@ -458,17 +512,10 @@ export class VmManager {
 	 * Start (creating it if needed) the VM for a session and hold it until `release`. `paths` are
 	 * the host paths the session needs inside it.
 	 */
-	async acquire(input: {
-		readonly scope: VmScope
-		readonly resources?: Partial<VmResources>
-		readonly taskId: string | null
-		readonly paths: readonly (string | undefined)[]
-		/** The agent loads this host plugin read-only at the same path in the guest. */
-		readonly workflowPluginPath?: string
-	}): Promise<VmLease> {
+	async acquire(input: VmLeaseInput): Promise<VmLease> {
 		// Adoption sweeps agent processes left by an earlier daemon; it must not reach this session's.
 		await this.adoption.catch(() => undefined)
-		const name = input.scope === 'task' && input.taskId ? taskVmName(input.taskId) : SHARED_VM
+		const name = vmNameFor(input)
 		const kind: VmScope = name === SHARED_VM ? 'shared' : 'task'
 		// Mounted when the VM is created, so they must exist first (a fresh DEVFLOW_HOME has neither).
 		const envDirectory = vmEnvDirectory(this.config.devflowHome, name)
@@ -518,6 +565,10 @@ export class VmManager {
 				if (released) throw new Error(`The ${name} lease was released; not starting ${run.label}`)
 				return this.run(name, run)
 			},
+			terminalCommand: (terminal) => {
+				if (released) throw new Error(`The ${name} lease was released; not starting a terminal`)
+				return this.terminalCommand(name, terminal)
+			},
 			release: () => {
 				if (released) return
 				released = true
@@ -558,14 +609,7 @@ export class VmManager {
 			entry.mounts = state.mounts
 			entry.status = instanceStatus(instance.status)
 			if (entry.status !== 'running') continue
-			await this.lima([
-				'shell',
-				instance.name,
-				'--',
-				'sh',
-				'-c',
-				'for f in /tmp/devflow-*.pid; do [ -f "$f" ] && /bin/kill -s TERM -- -"$(cat "$f")" 2>/dev/null; rm -f "$f"; done; true',
-			])
+			await this.lima(['shell', instance.name, '--', 'sh', '-c', ADOPTION_SWEEP])
 			this.startForwarding(entry)
 			this.armIdleStop(entry)
 		}
@@ -776,8 +820,11 @@ export class VmManager {
 		this.startForwarding(entry)
 	}
 
-	/** The provisioned base VM for the current template, created (several minutes) on first use. */
-	private ensureBase(): Promise<string> {
+	/**
+	 * The provisioned base VM for the current template, created on first use: a ~1 GB image download
+	 * plus provisioning, 15-30 minutes. `bun run devflow setup-vm` calls this ahead of `up`.
+	 */
+	ensureBase(): Promise<string> {
 		const template = renderVmTemplate()
 		// The disk size is fixed when the base is created, so it is part of the base's identity.
 		const name = baseVmName(`${template}\n# disk ${this.config.diskGiB} GiB`)
@@ -840,18 +887,74 @@ export class VmManager {
 		if (entry && entry.leases === 0) this.entries.delete(name)
 	}
 
-	private run(name: string, input: Parameters<VmLease['run']>[0]): VmProcess {
-		const id = randomUUID()
+	/**
+	 * Write a process's env to a 0600 file on the VM's own env mount, where `devflow-exec` loads and
+	 * deletes it, adding the host's Git identity as GIT_CONFIG_SYSTEM when the env brings none.
+	 */
+	private stageEnvironment(
+		name: string,
+		id: string,
+		cwd: string,
+		env: Readonly<Record<string, string>>,
+	): { envFile: string; remove: () => void } {
 		const envDirectory = vmEnvDirectory(this.config.devflowHome, name)
 		mkdirSync(envDirectory, { recursive: true, mode: 0o700 })
 		const envFile = join(envDirectory, `${id}.env`)
 		// A bound GitHub account already supplies its own identity. Each other process gets
 		// its own defaults so concurrent tasks on a shared VM cannot overwrite one another.
-		const identity = input.env.GIT_CONFIG_GLOBAL === undefined ? vmGitIdentityConfig(input.cwd) : undefined
+		const identity = env.GIT_CONFIG_GLOBAL === undefined ? vmGitIdentityConfig(cwd) : undefined
 		const gitConfig = join(envDirectory, `${id}.gitconfig`)
 		if (identity !== undefined) writeFileSync(gitConfig, identity, { mode: 0o600 })
-		const env = identity === undefined ? input.env : { ...input.env, GIT_CONFIG_SYSTEM: gitConfig }
-		writeFileSync(envFile, renderEnvFile(env), { mode: 0o600 })
+		const staged = identity === undefined ? env : { ...env, GIT_CONFIG_SYSTEM: gitConfig }
+		writeFileSync(envFile, renderEnvFile(staged), { mode: 0o600 })
+		return {
+			envFile,
+			remove: () => {
+				rmSync(envFile, { force: true })
+				if (identity !== undefined) rmSync(gitConfig, { force: true })
+			},
+		}
+	}
+
+	private terminalCommand(name: string, input: Parameters<VmLease['terminalCommand']>[0]): VmTerminalCommand {
+		const id = randomUUID()
+		const staged = this.stageEnvironment(name, id, input.cwd, input.env)
+		// Not `devflow-<id>.pid`: the adoption sweep kills those groups, and a shell is no agent run.
+		const pidFile = `${TERMINAL_PID_PREFIX}${id}.pid`
+		logger.info({ vm: name, cwd: input.cwd }, 'Starting a task terminal in the devflow VM sandbox')
+		const limaEnv: Record<string, string> = {}
+		for (const [key, value] of Object.entries(limaEnvironment())) if (value !== undefined) limaEnv[key] = value
+		let cleaned = false
+		return {
+			// No --tty=false and no `setsid -w`: limactl gives ssh the PTY, and bash keeps it as its
+			// controlling terminal (job control, ^C, SIGWINCH).
+			argv: [
+				this.config.limactl,
+				'shell',
+				`--workdir=${input.cwd}`,
+				name,
+				'--',
+				EXEC,
+				pidFile,
+				staged.envFile,
+				'bash',
+				'-l',
+			],
+			// ssh hands TERM to the guest; everything else of the agent's env goes through the env file.
+			env: { ...limaEnv, TERM: input.env.TERM ?? 'xterm-256color' },
+			cleanup: () => {
+				if (cleaned) return
+				cleaned = true
+				// The guest deletes the env file once read; this covers a shell that never got that far.
+				staged.remove()
+				void this.lima(['shell', name, '--', 'rm', '-f', pidFile])
+			},
+		}
+	}
+
+	private run(name: string, input: Parameters<VmLease['run']>[0]): VmProcess {
+		const id = randomUUID()
+		const { envFile, remove } = this.stageEnvironment(name, id, input.cwd, input.env)
 		const pidFile = `/tmp/devflow-${id}.pid`
 		logger.info({ vm: name, cwd: input.cwd }, `Starting ${input.label} in the devflow VM sandbox`)
 		// setsid makes the agent its own process group, which stop() ends as a whole.
@@ -879,8 +982,7 @@ export class VmManager {
 		const cleanUp = () => {
 			if (exited) return
 			exited = true
-			rmSync(envFile, { force: true })
-			if (identity !== undefined) rmSync(gitConfig, { force: true })
+			remove()
 			// A stale pid file would point the next daemon's adoption sweep at a reused pid. After a
 			// stop, the stop command reads and removes it: the spawners kill limactl right after stop().
 			if (!stopped) void this.lima(['shell', name, '--', 'rm', '-f', pidFile])
@@ -923,7 +1025,7 @@ export class VmManager {
 				}
 				return
 			}
-			const listening = new Set(parseListeningPorts(listed.stdout))
+			const listening = new Map(parseListeningPorts(listed.stdout).map(({ port, loopback }) => [port, loopback]))
 			for (const [guestPort, forward] of entry.forwards) {
 				if (!listening.has(guestPort) || forward.process.exitCode !== null) {
 					forward.process.kill('SIGTERM')
@@ -931,11 +1033,14 @@ export class VmManager {
 				}
 			}
 			const taken = this.hostPortsInUse()
-			for (const guestPort of listening) {
+			for (const [guestPort, loopback] of listening) {
 				if (entry.forwards.has(guestPort)) continue
 				// One ssh process per port: keep the live set to what the task page can show.
 				if (entry.forwards.size >= SANDBOX_VM_PORTS_MAX) break
-				const hostPort = await freeHostPort(guestPort, taken)
+				// A service the guest keeps on its loopback (a build cache, a language server) gets any
+				// free host port: on its own number it would take the port from the host's copy of the
+				// same tool whenever that one is not running (sccache's 4226).
+				const hostPort = await freeHostPort(loopback ? 0 : guestPort, taken)
 				if (!current()) return
 				taken.add(hostPort)
 				const forwarder = this.spawnProcess(
@@ -1148,12 +1253,10 @@ export function createVmSandboxSpawner(
 		const uncovered = lease.uncovered(mounts)
 		if (uncovered.length > 0)
 			logger.warn({ vm: lease.name, uncovered }, 'Paths Claude Code was given are not mounted in its VM')
-		// The guest keeps its own HOME (tool caches, nix profile); only Claude's config comes from the host.
-		const { HOME: _home, ...vmEnv } = env
 		const { child, stop } = lease.run({
 			label: 'Claude Code',
 			cwd,
-			env: vmEnv,
+			env: vmGuestEnvironment(env),
 			command: ['claude', ...options.args],
 		})
 		child.stderr?.on('data', (chunk: Buffer) => process.stderr.write(`[vm] ${chunk.toString()}`))

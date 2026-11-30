@@ -2,11 +2,15 @@ import { describe, expect, it } from 'vitest'
 
 import { matchShortcut, shortcutHint } from '@/minimalist/lib/shortcuts'
 
-const press = (key: string, code: string, mods: { shift?: boolean; alt?: boolean; ctrl?: boolean } = {}) =>
+const press = (
+	key: string,
+	code: string,
+	mods: { shift?: boolean; alt?: boolean; ctrl?: boolean; meta?: boolean } = {},
+) =>
 	matchShortcut({
 		key,
 		code,
-		metaKey: !mods.ctrl,
+		metaKey: mods.meta ?? !mods.ctrl,
 		ctrlKey: !!mods.ctrl,
 		shiftKey: !!mods.shift,
 		altKey: !!mods.alt,
@@ -33,6 +37,16 @@ describe('matchShortcut', () => {
 		expect(press('#', 'Digit3', { shift: true })).toBeNull()
 	})
 
+	it('matches ⌃` only with the Control key, never with ⌘', () => {
+		expect(press('`', 'Backquote', { ctrl: true })?.id).toBe('terminal')
+		// A layout where ` sits behind a dead key still reports the physical key.
+		expect(press('Dead', 'Backquote', { ctrl: true })?.id).toBe('terminal')
+		expect(press('`', 'Backquote')).toBeNull()
+		expect(press('`', 'Backquote', { ctrl: true, meta: true })).toBeNull()
+		expect(press('`', 'Backquote', { ctrl: true, alt: true })).toBeNull()
+		expect(press('~', 'Backquote', { ctrl: true, shift: true })).toBeNull()
+	})
+
 	it('ignores keys without ⌘ or Ctrl, and unbound keys', () => {
 		expect(
 			matchShortcut({ key: 'k', code: 'KeyK', metaKey: false, ctrlKey: false, shiftKey: false, altKey: false }),
@@ -51,5 +65,9 @@ describe('shortcutHint', () => {
 	it('lists the task-navigation bindings', () => {
 		expect(shortcutHint('previous-task')).toBe('⌥⌘[')
 		expect(shortcutHint('next-task')).toBe('⌥⌘]')
+	})
+
+	it('lists the terminal binding with the Control key', () => {
+		expect(shortcutHint('terminal')).toBe('⌃`')
 	})
 })

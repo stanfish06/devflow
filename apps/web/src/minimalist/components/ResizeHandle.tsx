@@ -6,12 +6,14 @@ const STEP = 16
 
 /**
  * A drag edge for a pane. `edge` is the side of the pane it sits on: dragging away from the
- * pane makes it bigger. A left or right edge sets a width, a bottom edge sets a height.
- * Double-click resets the default size; arrow keys move it in steps.
+ * pane makes it bigger. A left or right edge sets a width, a top or bottom edge sets a height.
+ * Double-click resets the default size; arrow keys move it in steps, away from the pane to grow.
  */
-export function ResizeHandle({ pane, edge }: { pane: PaneId; edge: 'left' | 'right' | 'bottom' }) {
+export function ResizeHandle({ pane, edge }: { pane: PaneId; edge: 'left' | 'right' | 'top' | 'bottom' }) {
 	const { variable, label, min, max } = PANES[pane]
-	const rows = edge === 'bottom'
+	const rows = edge === 'top' || edge === 'bottom'
+	// A left or top edge grows the pane as the pointer moves toward smaller coordinates.
+	const inverted = edge === 'left' || edge === 'top'
 	const [size, setSize] = useState<number | null>(() => storedWidth(pane))
 	const currentSize = (element: HTMLElement) => {
 		const rect = element.parentElement?.getBoundingClientRect()
@@ -22,9 +24,9 @@ export function ResizeHandle({ pane, edge }: { pane: PaneId; edge: 'left' | 'rig
 		setSize(null)
 	}
 	/**
-	 * Sets the size and returns the one kept. The stylesheet stops a list at its last entry, so a
-	 * bottom edge keeps the height that shows: a drag past the end goes no further, and the way
-	 * back starts at the last entry.
+	 * Sets the size and returns the one kept. The stylesheet can stop a pane short of the size asked
+	 * for (a list at its last entry, the terminal at its maximum height), so a height keeps what
+	 * shows: a drag past the end goes no further, and the way back starts there.
 	 */
 	const apply = (element: HTMLElement, next: number) => {
 		const root = element.closest<HTMLElement>('.minimalist-ui')
@@ -49,7 +51,7 @@ export function ResizeHandle({ pane, edge }: { pane: PaneId; edge: 'left' | 'rig
 		root?.classList.add(resizing)
 		const move = (moveEvent: globalThis.PointerEvent) => {
 			const delta = (rows ? moveEvent.clientY : moveEvent.clientX) - start
-			latest = apply(handle, clampWidth(pane, startSize + (edge === 'left' ? -delta : delta)))
+			latest = apply(handle, clampWidth(pane, startSize + (inverted ? -delta : delta)))
 		}
 		const stop = () => {
 			handle.removeEventListener('pointermove', move)
@@ -64,8 +66,13 @@ export function ResizeHandle({ pane, edge }: { pane: PaneId; edge: 'left' | 'rig
 	}
 
 	const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-		const grow = rows ? 'ArrowDown' : edge === 'right' ? 'ArrowRight' : 'ArrowLeft'
-		const shrink = rows ? 'ArrowUp' : edge === 'right' ? 'ArrowLeft' : 'ArrowRight'
+		const keys = {
+			left: ['ArrowLeft', 'ArrowRight'],
+			right: ['ArrowRight', 'ArrowLeft'],
+			top: ['ArrowUp', 'ArrowDown'],
+			bottom: ['ArrowDown', 'ArrowUp'],
+		} as const
+		const [grow, shrink] = keys[edge]
 		if (event.key !== grow && event.key !== shrink) return
 		event.preventDefault()
 		const next = apply(

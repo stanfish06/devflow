@@ -8,6 +8,8 @@ import { makeOrpcBrowserRelayTransport, runBrowserRelayClient } from './browser/
 import { watchTaskBrowsers } from './browser/watch-task-browsers'
 import { executeCodelayerSlot, failUnsupportedAgent } from './devflow/codex-app-server'
 import { removeStaleSandboxContainers } from './devflow/docker-sandbox'
+import { daemonTerminalEnvSources } from './devflow/terminal/terminal-env'
+import { startTerminalLink } from './devflow/terminal/terminal-link'
 import { watchTaskVms } from './devflow/vm-sandbox'
 import { createDaemonRuntime } from './effects/runtime'
 import { BrowserService } from './effects/services/browser/browser.service'
@@ -175,6 +177,14 @@ async function startDaemonInitialized(
 				),
 			}),
 		)
+		// Task terminals: one outbound socket to the relay; PTYs for this host's sessions.
+		const terminalLink = startTerminalLink({
+			syncOrigin,
+			token: identity.token,
+			hostId: identity.hostId,
+			collections,
+			environment: daemonTerminalEnvSources(daemonRuntime),
+		})
 		daemonRuntime.runFork(
 			Effect.gen(function* () {
 				const workspaceSetup = yield* WorkspaceSetup
@@ -295,6 +305,7 @@ async function startDaemonInitialized(
 			stopCaptureSources: async () => {
 				stopTaskVms()
 				stopTaskBrowsers()
+				terminalLink.stop()
 				// After the browsers stopped, so their last statuses still reach the watchers.
 				await Effect.runPromise(Fiber.interrupt(browserRelay))
 				commitWatcher?.stop()

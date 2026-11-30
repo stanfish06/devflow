@@ -5,18 +5,48 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import type { SpawnOptions } from '@anthropic-ai/claude-agent-sdk'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import {
+	AGENT_CONTAINER_LABEL,
+	agentContainerLabels,
+	createDockerSandboxSpawner,
 	type DockerDialError,
+	dockerCliEnvironment,
+	dockerRunArgs,
 	execDial,
 	execDialArgs,
 	githubCredentialMounts,
 	liveAgentContainer,
+	pickAgentContainer,
+	removeStaleSandboxContainers,
 	sandboxEnvironment,
 	sandboxLaunch,
-	sandboxRunArgs,
+	TERMINAL_CONTAINER_LABEL,
 } from '@/devflow/docker-sandbox'
+
+// `docker run` is replaced, so starting an agent container records its docker argv instead; any
+// other spawn (the execDial tests' local Node) runs for real.
+const { spawnCalls } = vi.hoisted(() => ({
+	spawnCalls: [] as Array<{ command: string; args: string[]; env: Record<string, string | undefined> }>,
+}))
+vi.mock('node:child_process', async (importOriginal) => {
+	const actual = await importOriginal<typeof import('node:child_process')>()
+	return {
+		...actual,
+		spawn: (...input: Parameters<typeof actual.spawn>) => {
+			const [command, args, options] = input as unknown as [
+				string,
+				string[],
+				{ env: Record<string, string | undefined> },
+			]
+			if (command !== 'docker' || args[0] !== 'run') return actual.spawn(...input)
+			spawnCalls.push({ command, args, env: options.env })
+			return { stderr: { on: () => undefined }, kill: () => true }
+		},
+	}
+})
 
 const SESSION_ID = '01a20f22-9699-78f3-badc-974bce4771af'
 
@@ -112,28 +142,163 @@ describe('sandboxLaunch', () => {
 	})
 })
 
+describe('dockerRunArgs', () => {
+	const spec = {
+		name: 'devflow-agent-0123456789ab',
+		labels: ['devflow.agent=1', 'devflow.task=t-1'],
+		cwd: '/work/tree',
+		mounts: ['/work/tree', '/sandbox/claude'],
+		envKeys: ['ANTHROPIC_API_KEY', 'HOME'],
+		command: ['claude', '--print'],
+		user: '501:20',
+		image: 'devflow-agent:test',
+	}
+
+	it('labels the container, mounts at the same paths and passes env by name only', () => {
+		expect(dockerRunArgs({ ...spec, tty: false })).toEqual([
+			'run',
+			'--rm',
+			'-i',
+			'--name',
+			'devflow-agent-0123456789ab',
+			'--label',
+			'devflow.agent=1',
+			'--label',
+			'devflow.task=t-1',
+			'--user',
+			'501:20',
+			'--workdir',
+			'/work/tree',
+			'--volume',
+			'/work/tree:/work/tree',
+			'--volume',
+			'/sandbox/claude:/sandbox/claude',
+			'--env',
+			'ANTHROPIC_API_KEY',
+			'--env',
+			'HOME',
+			'devflow-agent:test',
+			'claude',
+			'--print',
+		])
+	})
+
+	it('allocates a TTY only for a terminal', () => {
+		const agent = dockerRunArgs({ ...spec, tty: false })
+		const terminal = dockerRunArgs({ ...spec, tty: true })
+		expect(agent).toContain('-i')
+		expect(agent).not.toContain('-it')
+		expect(terminal).toContain('-it')
+		expect(terminal.map((arg) => (arg === '-it' ? '-i' : arg))).toEqual(agent)
+	})
+
+	it("gives the docker CLI the container's values plus its own PATH, HOME and DOCKER_* settings", () => {
+		expect(
+			dockerCliEnvironment(
+				{ ANTHROPIC_API_KEY: 'sk-ant', HOME: '/sandbox/claude/home' },
+				{ PATH: '/usr/bin', HOME: '/home/me', DOCKER_HOST: 'unix:///run/docker.sock', SECRET: 'x' },
+			),
+		).toEqual({
+			ANTHROPIC_API_KEY: 'sk-ant',
+			HOME: '/home/me',
+			PATH: '/usr/bin',
+			DOCKER_HOST: 'unix:///run/docker.sock',
+		})
+	})
+})
+
+describe('agent containers', () => {
+	it('carry the task and session labels', () => {
+		expect(agentContainerLabels({ taskId: 't-1', sessionId: 's-1' })).toEqual([
+			AGENT_CONTAINER_LABEL,
+			'devflow.task=t-1',
+			'devflow.session=s-1',
+		])
+		// A session without a task keeps only what it has.
+		expect(agentContainerLabels({ taskId: null, sessionId: 's-1' })).toEqual([
+			AGENT_CONTAINER_LABEL,
+			'devflow.session=s-1',
+		])
+	})
+
+	it("are started with both labels and the env's keys, never its values", () => {
+		spawnCalls.length = 0
+		const cwd = mkdtempSync(join(scratch, 'worktree-'))
+		const spawner = createDockerSandboxSpawner({
+			cwd,
+			mountPaths: [],
+			githubEnv: null,
+			taskId: 't-1',
+			sessionId: 's-1',
+		})
+		spawner({
+			command: 'claude',
+			args: ['--print'],
+			cwd,
+			env: sdkEnv,
+			signal: new AbortController().signal,
+		} as SpawnOptions)
+		const [call] = spawnCalls
+		expect(call?.command).toBe('docker')
+		const args = call?.args ?? []
+		expect(args.slice(0, 3)).toEqual(['run', '--rm', '-i'])
+		const labels = args.flatMap((arg, i) => (args[i - 1] === '--label' ? [arg] : []))
+		expect(labels).toEqual([AGENT_CONTAINER_LABEL, 'devflow.task=t-1', 'devflow.session=s-1'])
+		expect(args.slice(-2)).toEqual(['claude', '--print'])
+		expect(args.join(' ')).not.toContain('sk-ant')
+		expect(call?.env).toMatchObject({ ANTHROPIC_API_KEY: 'sk-ant' })
+	})
+
+	it("pick the session's own container, else the newest", () => {
+		const containers = [
+			{ id: 'newest', sessionId: 's-2' },
+			{ id: 'mine', sessionId: 's-1' },
+			{ id: 'unlabelled', sessionId: '' },
+		]
+		expect(pickAgentContainer(containers, 's-1')?.id).toBe('mine')
+		expect(pickAgentContainer(containers, 's-9')?.id).toBe('newest')
+		expect(pickAgentContainer([], 's-1')).toBeNull()
+	})
+})
+
+describe('removeStaleSandboxContainers', () => {
+	it('removes agent and terminal containers, each found by its own label', () => {
+		const calls: string[][] = []
+		removeStaleSandboxContainers((args) => {
+			calls.push([...args])
+			if (args.includes(`label=${AGENT_CONTAINER_LABEL}`)) return { status: 0, stdout: 'a1\na2\n' }
+			if (args.includes(`label=${TERMINAL_CONTAINER_LABEL}`)) return { status: 0, stdout: 't1\n' }
+			return { status: 0, stdout: '' }
+		})
+		expect(calls).toEqual([
+			['ps', '-aq', '--filter', `label=${AGENT_CONTAINER_LABEL}`],
+			['ps', '-aq', '--filter', `label=${TERMINAL_CONTAINER_LABEL}`],
+			['rm', '-f', 'a1', 'a2', 't1'],
+		])
+	})
+
+	it('does nothing when docker does not answer, or nothing is left over', () => {
+		const calls: string[][] = []
+		removeStaleSandboxContainers((args) => {
+			calls.push([...args])
+			return { status: 1, stdout: '' }
+		})
+		expect(calls).toHaveLength(1)
+		calls.length = 0
+		removeStaleSandboxContainers((args) => {
+			calls.push([...args])
+			return { status: 0, stdout: '' }
+		})
+		expect(calls.map((call) => call[0])).toEqual(['ps', 'ps'])
+	})
+})
+
 describe('task browser access to agent containers', () => {
 	const TASK_ID = '019b049c-950d-7baa-b9a8-b9364599319b'
 
-	it('labels an agent container with its task', () => {
-		const args = sandboxRunArgs({
-			name: 'devflow-agent-abc',
-			cwd: '/work',
-			mounts: ['/work'],
-			env: { ANTHROPIC_API_KEY: 'sk-ant' },
-			command: ['claude', '--print'],
-			taskId: TASK_ID,
-		})
-		expect(args.join(' ')).toContain(`--label devflow.agent=1 --label devflow.task=${TASK_ID} --user`)
-		expect(args.slice(-2)).toEqual(['claude', '--print'])
-		expect(sandboxRunArgs({ name: 'n', cwd: '/w', mounts: [], env: {}, command: [] })).not.toContain(
-			`devflow.task=${TASK_ID}`,
-		)
-	})
-
 	it("finds the task's newest running agent container by its labels", async () => {
 		const docker = vi.fn(async (_args: readonly string[]) => ({
-			code: 0,
+			status: 0,
 			stdout: 'newest\nolder\n',
 			stderr: '',
 		}))
@@ -147,9 +312,9 @@ describe('task browser access to agent containers', () => {
 			'--filter',
 			`label=devflow.task=${TASK_ID}`,
 		])
-		docker.mockResolvedValue({ code: 0, stdout: '', stderr: '' })
+		docker.mockResolvedValue({ status: 0, stdout: '', stderr: '' })
 		expect(await liveAgentContainer(TASK_ID, docker)).toBeNull()
-		docker.mockResolvedValue({ code: 1, stdout: '', stderr: 'Cannot connect to the Docker daemon' })
+		docker.mockResolvedValue({ status: 1, stdout: '', stderr: 'Cannot connect to the Docker daemon' })
 		await expect(liveAgentContainer(TASK_ID, docker)).rejects.toThrow('Cannot connect to the Docker daemon')
 	})
 
@@ -202,7 +367,10 @@ describe('task browser access to agent containers', () => {
 			const gone = vi.fn((_command: string, _args: readonly string[], options: object) =>
 				spawn(
 					process.execPath,
-					['-e', "process.stderr.write('Error response from daemon: No such container: container-a\\n');process.exit(1)"],
+					[
+						'-e',
+						"process.stderr.write('Error response from daemon: No such container: container-a\\n');process.exit(1)",
+					],
 					options,
 				),
 			)
