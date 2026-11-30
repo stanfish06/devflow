@@ -1,7 +1,7 @@
 /**
  * Downloads the task browser's Chromium into DEVFLOW_HOME/browsers ahead of its first start, with
  * the same pinned Playwright and the same check as the daemon: an installed Chromium is left as
- * is. `bun run devflow up` runs it when DEVFLOW_PREFETCH_CHROMIUM=1.
+ * is. `bun run devflow up` runs it unless DEVFLOW_PREFETCH_CHROMIUM=0.
  *
  *   bun --bun src/browser/install-chromium.ts
  */

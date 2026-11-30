@@ -68,6 +68,7 @@ Copy `.env.example` to `.env` at the repository root and set what you use:
 | `GITHUB_APP_ID`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_SLUG`, `GITHUB_APP_PRIVATE_KEY`, `GITHUB_APP_WEBHOOK_SECRET` | placeholders | your own GitHub App, for the GitHub issue picker and PR status in the UI |
 | `GITHUB_ACCOUNT_TOKEN_KEY` | generated into `.env` once | encrypts the GitHub accounts stored in Settings → GitHub accounts; changing it means adding them again |
 | `DEVFLOW_HOME` | `~/.devflow` | config, keys, logs, sandbox Claude config |
+| `DEVFLOW_PREFETCH_CHROMIUM` | `1` | `up` and `host` download the task browser's Chromium into `DEVFLOW_HOME/browsers` (about 150 MB, once); `0` leaves it to the browser's first start |
 
 ## Artifacts
 

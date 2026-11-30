@@ -15,8 +15,8 @@
  *   bun run devflow trust    trust Caddy's local CA in the browsers' NSS databases (also run by `up`)
  *   bun run devflow <other>  devflow's CLI against this stack, e.g. `bun run devflow api --help`
  *
- * Config, keys and logs live in DEVFLOW_HOME (default ~/.devflow). With DEVFLOW_PREFETCH_CHROMIUM=1,
- * `up` and `host` also download the task browser's Chromium into DEVFLOW_HOME/browsers.
+ * Config, keys and logs live in DEVFLOW_HOME (default ~/.devflow). `up` and `host` also make sure the
+ * task browser's Chromium is in DEVFLOW_HOME/browsers; DEVFLOW_PREFETCH_CHROMIUM=0 skips that.
  */
 import { spawn, spawnSync } from 'node:child_process'
 import { generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto'
@@ -341,13 +341,13 @@ function ensureAgentImage(): void {
 }
 
 /**
- * Download the task browser's Chromium into DEVFLOW_HOME/browsers when DEVFLOW_PREFETCH_CHROMIUM=1,
+ * Download the task browser's Chromium into DEVFLOW_HOME/browsers unless DEVFLOW_PREFETCH_CHROMIUM=0,
  * so the first browser start does not wait for it (and so a daemon that cannot download it, such
  * as a compiled build, finds it there). Already installed: a quick check. A failure only warns; the
  * daemon downloads it on the browser's first start instead.
  */
 function prefetchChromium(env: Record<string, string>): void {
-	if (process.env.DEVFLOW_PREFETCH_CHROMIUM !== '1') return
+	if (process.env.DEVFLOW_PREFETCH_CHROMIUM === '0') return
 	console.log('Making sure Chromium for the task browser is installed (the first time downloads about 150 MB)...')
 	const result = spawnSync('bun', ['--bun', 'src/browser/install-chromium.ts'], {
 		cwd: join(REPO_ROOT, 'apps/agent-runner'),
