@@ -801,6 +801,21 @@ describe('tasks v2 create', () => {
 		expect(await state()).toMatchObject({ status: 'failed' })
 		await control('resume')
 		expect(await state()).toMatchObject({ status: 'resuming', coding_agent_session_id: 'native-conversation' })
+		await currentRun()
+		for (const terminal of ['ready_for_input', 'failed', 'interrupted'] as const) {
+			await db.update(sessions).set({ status: terminal }).where(eq(sessions.id, sessionId))
+			await expect(call(updateSessionProcedure, { sessionId, status: 'running' }, daemon)).rejects.toMatchObject({
+				code: 'CONFLICT',
+			})
+			const late = terminal === 'ready_for_input' ? 'failed' : 'ready_for_input'
+			await expect(call(updateSessionProcedure, { sessionId, status: late }, daemon)).rejects.toMatchObject({
+				code: 'CONFLICT',
+			})
+			// A result arriving after completion remains inspectable without reopening the run.
+			const eventId = uuidv7()
+			expect(await call(createEventProcedure, { ...toolResult, eventId }, daemon)).toMatchObject({ eventId })
+			expect(await state()).toMatchObject({ status: terminal })
+		}
 		await control('kill')
 		await currentRun()
 		await call(updateSessionProcedure, { sessionId, status: 'ready_for_input' }, daemon)

@@ -45,7 +45,7 @@ done
 	let server:
 		| {
 				exitCode: number | null
-				signalCode: string | null
+				signalCode: number | NodeJS.Signals | null
 				exited: Promise<unknown>
 				kill(signal?: NodeJS.Signals): unknown
 		  }

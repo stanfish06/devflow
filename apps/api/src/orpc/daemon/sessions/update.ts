@@ -15,7 +15,7 @@ import { getTxId } from '../../../db/get-tx-id'
 import { rejectPendingApprovals } from '../../../db/reject-pending-approvals'
 import { canWriteTaskForSession } from '../../../db/task-auth'
 import { workerBlocksSession } from '../../../devflow/worker-control'
-import { checkWorkerRun } from '../../../devflow/worker-run'
+import { checkWorkerRun, workerRunFinished } from '../../../devflow/worker-run'
 import { buildAttributedPrompt } from '../../../lib/session-prompt-attribution'
 import logger from '../../../logger'
 import { daemonBase } from '../../base'
@@ -131,11 +131,23 @@ export const updateSessionProcedure = daemonBase.sessions.update.handler(async (
 			checkWorkerRun(session.workerRunId, context.headers)
 			const workerStopped =
 				input.status !== undefined && (await workerBlocksSession(tx, session.task_id, session.id))
+			const finished = workerRunFinished(session.workerRunId, session.status)
 			if (
-				workerStopped &&
+				!workerStopped &&
+				finished &&
+				input.status &&
+				input.status !== session.status &&
+				workerRunFinished(session.workerRunId, input.status)
+			) {
+				throw new ORPCError('CONFLICT', { message: 'This worker run already reported its final status.' })
+			}
+			if (
+				(workerStopped || finished) &&
 				(input.status === 'launching' || input.status === 'running' || input.status === 'waiting_for_workspace')
 			) {
-				throw new ORPCError('CONFLICT', { message: 'The worker stopped before this execution was claimed.' })
+				throw new ORPCError('CONFLICT', {
+					message: 'This worker run stopped before this execution was claimed.',
+				})
 			}
 			// Build update object with only provided fields
 			const updateFields: Record<string, unknown> = {}

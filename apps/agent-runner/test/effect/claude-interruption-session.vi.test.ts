@@ -10,9 +10,15 @@ import { makeSessionChange } from '../helpers/session-fixtures'
 describe('Effect Claude interruption session', () => {
 	it.effect('marks interruption before interrupting the SDK and closing input', ({ expect }) => {
 		const order: string[] = []
+		const generation = crypto.randomUUID()
 		const interruptChange = makeSessionChange({
 			type: 'update',
-			value: { id: 'effect-session-1', status: 'interrupt_requested', prompt: 'replacement' },
+			value: {
+				id: 'effect-session-1',
+				worker_run_id: generation,
+				status: 'interrupt_requested',
+				prompt: 'replacement',
+			},
 			previousValue: { status: 'running', prompt: 'original' },
 		})
 		const collections: DaemonCollectionsService = {
@@ -25,7 +31,14 @@ describe('Effect Claude interruption session', () => {
 			taskUserSettingsChanges: Stream.empty,
 			workspaceSetups: Stream.empty,
 			workspaceSetupSessions: Stream.empty,
-			streamSessionChanges: () => Stream.make(interruptChange),
+			streamSessionChanges: () =>
+				Stream.make(
+					{
+						...interruptChange,
+						value: { ...interruptChange.value, worker_run_id: crypto.randomUUID(), prompt: 'previous run' },
+					},
+					interruptChange,
+				),
 			streamApprovalChanges: () => Stream.never,
 		}
 		const sdkSession = {
@@ -56,6 +69,7 @@ describe('Effect Claude interruption session', () => {
 
 		return observeLiveSessionControls({
 			sessionId: 'effect-session-1',
+			workerRunId: generation,
 			collections,
 			sdkSession,
 			interruptState,

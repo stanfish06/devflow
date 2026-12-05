@@ -83,15 +83,19 @@ test('malformed SDK routes cannot run a turn, and a failed first attempt checks 
 		},
 	}
 	try {
-		const job = new Native({ storage: store }, env)
+		const job = Object.assign(new Native(), { ctx: { storage: store }, env })
 		const headers = { authorization: 'Bearer private' }
 		const body = JSON.stringify({ message: 'assign', lease: 'first' })
 		expect((await job.fetch(request('inspect', 'POST', body, headers))).status).toBe(404)
 		expect((await job.fetch(request('turn', 'POST', body))).status).toBe(401)
 		expect((await job.fetch(request('turn', 'POST', body, headers))).status).toBe(502)
-		expect((await new Native({ storage: store }, env).fetch(request('turn', 'POST', body, headers))).status).toBe(
-			502,
-		)
+		expect(
+			(
+				await Object.assign(new Native(), { ctx: { storage: store }, env }).fetch(
+					request('turn', 'POST', body, headers),
+				)
+			).status,
+		).toBe(502)
 		expect(turns).toEqual([false, false])
 		expect((await job.fetch(request('commit', 'PUT', '1', { 'x-step-lease': 'first' }))).status).toBe(409)
 	} finally {
@@ -108,7 +112,7 @@ test('transient and malformed dispatch replies retain the previous job and alarm
 		Response.json({ id: 'other', stage: 'completed', report: 'wrong' }),
 		Response.json({ stage: 'completed' }),
 	]
-	const job = new Dispatch(ctx, { RUNNER: { fetch: () => responses.shift() } })
+	const job = Object.assign(new Dispatch(), { ctx, env: { RUNNER: { fetch: () => responses.shift() } } })
 	for (let i = 0; i < 4; i++) await job.alarm()
 	expect(ctx.storage.setAlarm).toHaveBeenCalledTimes(4)
 	expect(ctx.storage.transaction).not.toHaveBeenCalled()

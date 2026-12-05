@@ -10,7 +10,7 @@ import { getTxId } from '../../../../db/get-tx-id'
 import { canWriteTaskForSession } from '../../../../db/task-auth'
 import { workerBlocksSession } from '../../../../devflow/worker-control'
 import { deliverWorkerJournal } from '../../../../devflow/worker-journal'
-import { checkWorkerRun } from '../../../../devflow/worker-run'
+import { checkWorkerRun, workerRunFinished } from '../../../../devflow/worker-run'
 import { stripNullBytes } from '../../../../lib/strip-null-bytes'
 import logger from '../../../../logger'
 import { daemonBase } from '../../../base'
@@ -188,6 +188,7 @@ export const createEventProcedure = daemonBase.sessions.events.create.handler(as
 			}
 			if (
 				provesActiveExecution(input.eventType, input.role) &&
+				!workerRunFinished(session.worker_run_id, session.status) &&
 				EVENT_REPAIRABLE_SESSION_STATUSES.includes(session.status) &&
 				!(await workerBlocksSession(tx, session.task_id, session.id))
 			) {

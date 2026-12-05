@@ -1,4 +1,9 @@
+import type { SessionStatus } from '@devflow/db/tables/sessions'
 import { ORPCError } from '@orpc/server'
+
+export function workerRunFinished(runId: string | null, status: SessionStatus) {
+	return !!runId && (status === 'ready_for_input' || status === 'interrupted' || status === 'failed')
+}
 
 // Before the first requeue, older daemons and existing sessions have no generation to compare.
 export function checkWorkerRun(
