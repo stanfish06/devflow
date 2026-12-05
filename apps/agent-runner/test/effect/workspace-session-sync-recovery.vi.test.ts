@@ -49,6 +49,8 @@ const task: Task = {
 	archived: false,
 	is_draft: false,
 	draft_launch: null,
+	worker_state: null,
+	worker_session_id: null,
 	drafted_at: null,
 	setup_status: null,
 	setup_details: null,

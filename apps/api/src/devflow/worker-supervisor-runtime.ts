@@ -1,0 +1,182 @@
+import { spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { createRequire } from 'node:module'
+import type { AddressInfo } from 'node:net'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { setTimeout as delay } from 'node:timers/promises'
+import { fileURLToPath } from 'node:url'
+
+import * as Schema from 'effect/Schema'
+
+import type { RecoveryPolicy } from './worker-control'
+
+export type Reconcile = (taskId: string, policy: RecoveryPolicy) => Promise<'watching' | 'recovered' | 'inactive'>
+
+const JournalEvent = Schema.StructWithRest(
+	Schema.Struct({
+		eventId: Schema.String,
+		sessionId: Schema.String,
+		eventType: Schema.String,
+		role: Schema.String,
+	}),
+	[Schema.Record(Schema.String, Schema.Unknown)],
+)
+const JournalEntry = Schema.Struct({ seq: Schema.Int, event: JournalEvent })
+const journalEntries = Schema.decodeUnknownSync(Schema.mutable(Schema.Array(JournalEntry)))
+const journalIds = Schema.decodeUnknownSync(Schema.mutable(Schema.Array(Schema.String)))
+const journalSequence = Schema.decodeUnknownSync(Schema.Int)
+
+export type WorkerJournalEvent = typeof JournalEvent.Type
+export type WorkerJournalEntry = typeof JournalEntry.Type
+
+export async function startWorkerRuntime(directory: string, reconcile: Reconcile, pollMs = 5_000) {
+	const token = randomBytes(32).toString('hex')
+	const bridge = createServer(async (request, response) => {
+		const taskId = request.url?.slice(1)
+		if (request.headers.authorization !== 'Bearer ' + token) {
+			response.writeHead(403).end()
+			return
+		}
+		const policy = request.headers['x-recovery-policy']
+		if (
+			request.method !== 'POST' ||
+			!taskId ||
+			!/^[0-9a-f-]{36}$/i.test(taskId) ||
+			(policy !== 'recover' && policy !== 'cooldown' && policy !== 'exhausted')
+		) {
+			response.writeHead(404).end()
+			return
+		}
+		try {
+			response.end(await reconcile(taskId, policy))
+		} catch (error) {
+			console.error('Worker reconciliation failed', taskId, error)
+			response.writeHead(503).end()
+		}
+	})
+	const binary = (createRequire(import.meta.url)('workerd') as { default: string }).default
+	const host = fileURLToPath(new URL('./worker-supervisor-host.mjs', import.meta.url))
+	const source = await readFile(new URL('./worker-supervisor-job.js', import.meta.url), 'utf8')
+	await mkdir(join(directory, 'state'), { recursive: true, mode: 0o700 })
+	await new Promise<void>((resolve, reject) => {
+		bridge.once('error', reject)
+		bridge.listen(0, '127.0.0.1', resolve)
+	})
+	const closeBridge = () => {
+		bridge.close()
+		bridge.closeAllConnections()
+	}
+	const bridgePort = (bridge.address() as AddressInfo).port
+	const config = `using Workerd = import "/workerd/workerd.capnp";
+const config :Workerd.Config = (
+  services = [
+    (name = "supervisor", worker = (
+      compatibilityDate = "2026-11-27",
+      modules = [(name = "job.js", esModule = ${JSON.stringify(source)})],
+      bindings = [
+        (name = "JOBS", durableObjectNamespace = "Job"),
+        (name = "API", service = "api"),
+        (name = "TOKEN", text = "${token}"),
+        (name = "POLL_MS", text = "${pollMs}")
+      ],
+      durableObjectNamespaces = [(className = "Job", uniqueKey = "devflow-supervised-task-v1", enableSql = true)],
+      durableObjectStorage = (localDisk = "state")
+    )),
+    (name = "state", disk = (path = "state", writable = true)),
+    (name = "api", external = (address = "127.0.0.1:${bridgePort}", http = ()))
+  ],
+  sockets = [(name = "http", address = "127.0.0.1:0", http = (), service = "supervisor")]
+);\n`
+	try {
+		await writeFile(join(directory, 'supervisor.capnp'), config, { mode: 0o600 })
+		const child = spawn(process.execPath, [host, binary, 'serve', 'supervisor.capnp', '--control-fd=1'], {
+			cwd: directory,
+			stdio: ['pipe', 'pipe', 'inherit'],
+		})
+		let running = true
+		const exited = new Promise<void>((resolve) => {
+			child.once('close', () => {
+				running = false
+				closeBridge()
+				resolve()
+			})
+		})
+		const lines = createInterface({ input: child.stdout })
+		const ready = new Promise<number>((resolve, reject) => {
+			child.once('error', reject)
+			void exited.then(() => reject(new Error('Worker supervisor process exited')))
+			lines.on('line', (line: string) => {
+				try {
+					const status = JSON.parse(line) as { event: string; socket: string; port: number }
+					if (status.event === 'listen' && status.socket === 'http' && status.port > 0) resolve(status.port)
+				} catch (error) {
+					reject(error)
+				}
+			})
+		})
+		const timeout = new AbortController()
+		try {
+			const port = await Promise.race([
+				ready,
+				delay(10_000, undefined, { signal: timeout.signal }).then(() => {
+					throw new Error('Worker supervisor listen timeout')
+				}),
+			])
+			async function request(taskId: string, path: string, method: string, body?: string): Promise<unknown> {
+				const response = await fetch(`http://127.0.0.1:${port}/${encodeURIComponent(taskId)}${path}`, {
+					method,
+					headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+					signal: AbortSignal.timeout(10_000),
+					body,
+				})
+				if (!response.ok) {
+					await response.body?.cancel()
+					throw new Error('Worker supervisor ' + method + ' ' + path + ' returned ' + response.status)
+				}
+				return response.status === 204 ? null : response.json()
+			}
+			return {
+				get running() {
+					return running
+				},
+				async enroll(taskId: string) {
+					await request(taskId, '', 'PUT')
+				},
+				async appendJournal(
+					taskId: string,
+					event: WorkerJournalEvent,
+					options?: { onlyIfMissing: boolean },
+				): Promise<number> {
+					const path = options?.onlyIfMissing ? '/journal?onlyIfMissing=true' : '/journal'
+					return journalSequence(await request(taskId, path, 'PUT', JSON.stringify(event)))
+				},
+				async missingJournalEvents(taskId: string, eventIds: string[]): Promise<string[]> {
+					return journalIds(await request(taskId, '/journal-missing', 'POST', JSON.stringify(eventIds)))
+				},
+				async readJournalTail(taskId: string, maxChars = 32_000): Promise<WorkerJournalEntry[]> {
+					return journalEntries(await request(taskId, `/journal-tail?maxChars=${maxChars}`, 'GET'))
+				},
+				async readJournal(taskId: string, after = 0, limit = 100): Promise<WorkerJournalEntry[]> {
+					return journalEntries(await request(taskId, `/journal?after=${after}&limit=${limit}`, 'GET'))
+				},
+				async stop() {
+					child.stdin.end()
+					await exited
+				},
+			}
+		} catch (error) {
+			child.stdin.end()
+			await exited
+			throw error
+		} finally {
+			timeout.abort()
+			lines.close()
+		}
+	} catch (error) {
+		closeBridge()
+		throw error
+	}
+}

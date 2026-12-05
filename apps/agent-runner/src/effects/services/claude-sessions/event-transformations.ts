@@ -1,4 +1,5 @@
-import { Schema } from 'effect'
+import { eventUuid } from '@devflow/session-sdk-sessions'
+import { Predicate, Schema } from 'effect'
 
 import type { CreateEventInput } from '@/agents/shared/streaming-events'
 
@@ -21,6 +22,7 @@ export const ClaudeContentBlockSchema = Schema.Union([
 	Schema.Struct({
 		type: Schema.Literal('tool_result'),
 		tool_use_id: Schema.String,
+		is_error: Schema.optionalKey(Schema.Boolean),
 		content: Schema.optionalKey(Schema.Union([Schema.String, Schema.Array(Schema.Unknown)])),
 	}),
 	Schema.Struct({
@@ -137,6 +139,8 @@ export interface TransformClaudeContentBlockInput {
 	 * only: the stored result keeps its text, which references the screenshot's task artifact.
 	 */
 	readonly browserToolResult?: boolean
+	/** The SDK sends native tool output separately from the model-facing content block. */
+	readonly nativeToolResult?: unknown
 }
 
 /** The text blocks of a tool result, without its images or any other block. */
@@ -179,12 +183,19 @@ export const transformClaudeContentBlock = (input: TransformClaudeContentBlockIn
 		case 'tool_use':
 			return {
 				...common,
+				eventId:
+					common.eventId ??
+					eventUuid(JSON.stringify([input.sessionId, input.codingAgentSessionId, 'call', input.content.id])),
 				eventType: 'tool_call',
 				toolCallId: input.content.id,
 				toolName: input.content.name,
 				toolInputJson: input.content.input,
 			}
 		case 'tool_result': {
+			const raw = Predicate.isObject(input.nativeToolResult) ? input.nativeToolResult : undefined
+			let status = input.content.is_error ? 'failed' : 'completed'
+			if (typeof raw?.backgroundTaskId === 'string') status = 'backgrounded'
+			if (raw?.interrupted === true) status = 'interrupted'
 			const content = input.content.content
 			const result =
 				typeof content === 'string'
@@ -194,9 +205,28 @@ export const transformClaudeContentBlock = (input: TransformClaudeContentBlockIn
 						: (JSON.stringify(content) ?? '')
 			return {
 				...common,
+				eventId:
+					common.eventId ??
+					eventUuid(
+						JSON.stringify([
+							input.sessionId,
+							input.codingAgentSessionId,
+							'result',
+							input.content.tool_use_id,
+						]),
+					),
 				eventType: 'tool_result',
 				toolResultForId: input.content.tool_use_id,
 				toolResultContent: result.includes('\0') ? `[binary content, ${result.length} bytes]` : result,
+				toolResultDetails: {
+					status,
+					stdout: typeof raw?.stdout === 'string' ? raw.stdout : undefined,
+					stderr: typeof raw?.stderr === 'string' ? raw.stderr : undefined,
+					exitCode:
+						typeof raw?.exitCode === 'number' && Number.isSafeInteger(raw.exitCode)
+							? raw.exitCode
+							: undefined,
+				},
 			}
 		}
 		default:

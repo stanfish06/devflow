@@ -3,6 +3,7 @@ import { sessions } from '@devflow/db/tables/sessions'
 import { and, count, eq } from 'drizzle-orm'
 import { Effect } from 'effect'
 
+import { workerBlocksSession } from '../../../devflow/worker-control'
 import { mapPostgresErrorToResponse } from '../../../effects/services/postgres/error-mapping'
 import { getTransactionId } from '../../../effects/services/postgres/helpers'
 import { PostgresDb } from '../../../effects/services/postgres/postgres-db.service'
@@ -48,7 +49,8 @@ export const resolveApprovalEffectProcedure = effectOrpcBaseOrganizationRequired
 						})
 						.from(approvals)
 						.innerJoin(sessions, eq(approvals.session_id, sessions.id))
-						.where(and(eq(approvals.id, approvalId), eq(approvals.organization_id, organizationId))),
+						.where(and(eq(approvals.id, approvalId), eq(approvals.organization_id, organizationId)))
+						.for('no key update', { of: sessions }),
 				)
 
 				if (!pendingApproval) {
@@ -75,6 +77,10 @@ export const resolveApprovalEffectProcedure = effectOrpcBaseOrganizationRequired
 					nowMillis,
 				)
 				if (!hasRequiredSessionAccess(accessLevel, SessionAccessControl.prompt)) {
+					return yield* Effect.fail(errors.FORBIDDEN())
+				}
+
+				if (yield* tx.run(() => workerBlocksSession(tx.client, pendingApproval.task_id, sessionId))) {
 					return yield* Effect.fail(errors.FORBIDDEN())
 				}
 

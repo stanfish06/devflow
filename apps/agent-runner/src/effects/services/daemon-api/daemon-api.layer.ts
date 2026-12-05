@@ -79,7 +79,11 @@ export const DaemonApiLive = (client: ORPCClient) =>
 		createConversationEvent: (input) =>
 			reportDaemonApiFailure(
 				Effect.tryPromise({
-					try: (signal) => client.sessions.events.create(input, { signal }),
+					try: (signal) =>
+						client.sessions.events.create(
+							{ ...input, eventId: input.eventId ?? crypto.randomUUID() },
+							{ signal },
+						),
 					catch: (cause) => new DaemonConversationEventCreateError({ cause }),
 				}),
 			),

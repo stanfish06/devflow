@@ -1,7 +1,8 @@
 import { approvals } from '@devflow/db/tables/approvals'
 import { onlineHosts } from '@devflow/db/tables/online-hosts'
 import { DAEMON_ACTIVE_SESSION_STATUSES, sessions } from '@devflow/db/tables/sessions'
-import { and, asc, eq, inArray, lt, or } from 'drizzle-orm'
+import { tasks } from '@devflow/db/tables/tasks'
+import { and, asc, eq, exists, inArray, lt, notExists, or } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 
 export const STALE_DAEMON_AFTER_MS = 120_000
@@ -89,6 +90,40 @@ export async function sweepStaleDaemonBatch(db: Database, cutoff: bigint): Promi
 		}
 
 		const now = BigInt(Date.now())
+		// A worker can reopen a lost conversation when its host returns. Approval and usage waits need operator input.
+		await tx
+			.update(sessions)
+			.set({
+				status: 'lost',
+				error_message: 'Worker host timed out. Waiting for it to reconnect.',
+				updated_at: now,
+			})
+			.where(
+				and(
+					sessionFilter,
+					inArray(sessions.status, ['launching', 'running', 'resuming']),
+					exists(
+						tx
+							.select({ id: tasks.id })
+							.from(tasks)
+							.where(
+								and(
+									eq(tasks.id, sessions.task_id),
+									eq(tasks.organization_id, sessions.organization_id),
+									eq(tasks.worker_state, 'running'),
+									eq(tasks.worker_session_id, sessions.id),
+									eq(tasks.archived, false),
+								),
+							),
+					),
+					notExists(
+						tx
+							.select({ id: approvals.id })
+							.from(approvals)
+							.where(and(eq(approvals.session_id, sessions.id), eq(approvals.status, 'pending'))),
+					),
+				),
+			)
 		const failedSessions = await tx
 			.update(sessions)
 			.set({

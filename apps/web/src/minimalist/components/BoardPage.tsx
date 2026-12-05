@@ -3,6 +3,7 @@
 // with collapsible groups. Both open the task on click (a draft opens in the composer); + starts a new
 // task in that status. Each card shows its agent's state, with Start, Stop, Resume or Retry on hover.
 // The column and the agent are independent: moving a card never touches its agent, and the reverse.
+import { DAEMON_ACTIVE_SESSION_STATUSES, type SessionStatus } from '@devflow/db/tables/sessions'
 import { TASK_STATUSES, type TaskStatus } from '@devflow/schemas/effect/taskconfiguration'
 import {
 	DropdownMenu,
@@ -11,7 +12,7 @@ import {
 	DropdownMenuTrigger,
 } from '@devflow/ui/components/dropdown-menu'
 import { Link, useNavigate } from '@tanstack/react-router'
-import { ChevronRight, Plus } from 'lucide-react'
+import { ChevronRight, Ellipsis, Plus } from 'lucide-react'
 import { useState } from 'react'
 
 import { useBrowserAuth as useAuth } from '@/hooks/use-browser-auth'
@@ -23,6 +24,7 @@ import { TASK_STATUS_META, TaskStatusIcon } from '@/minimalist/components/TaskSt
 import { type CardAction, cardAgent } from '@/minimalist/lib/card-agent'
 import { type TaskRow, type TaskTreeScope, useHosts, useProjects, useTaskTree } from '@/minimalist/lib/data'
 import { startBlocker } from '@/minimalist/lib/draft-blocker'
+import { statusLabel } from '@/minimalist/lib/status'
 import { useUi } from '@/minimalist/lib/ui-state'
 import { useCardAction } from '@/minimalist/lib/use-card-action'
 import { useApi } from '@/orpc/client'
@@ -58,7 +60,13 @@ type ViewProps = {
 }
 
 /** What a card's action button needs: a way to run the action, and why a Start can't run. */
+const ACTIVE_AGENT_STATES = new Set<SessionStatus>([...DAEMON_ACTIVE_SESSION_STATUSES, 'interrupt_requested'])
+
+type WorkerAction = 'pause' | 'resume' | 'kill'
+
 type CardControls = {
+	ownerId: string | undefined
+	controlWorker: (taskId: string, action: WorkerAction) => Promise<void>
 	run: (row: TaskRow, action: NonNullable<CardAction>) => Promise<void>
 	startBlocker: (row: TaskRow) => string | null
 }
@@ -135,11 +143,21 @@ function updatedText(row: TaskRow): string {
  */
 function useCardControls(): CardControls {
 	const run = useCardAction()
+	const { client: api } = useApi()
+	const { showToast } = useUi()
 	const { user } = useAuth()
 	const { hosts, isReady: hostsReady } = useHosts()
 	const projects = useProjects()
 	return {
 		run,
+		ownerId: user?.id,
+		controlWorker: async (taskId, action) => {
+			try {
+				await api.tasks.controlWorker({ taskId, action }, { context: { silent: true } })
+			} catch (error) {
+				showToast(error instanceof Error ? error.message : `Could not ${action} the worker`)
+			}
+		},
 		startBlocker: (row) => {
 			if (row.task.resource_owner_user_id !== user?.id) return 'Only its owner can start this draft'
 			if (!hostsReady) return 'Loading…'
@@ -196,6 +214,13 @@ export function BoardPage({ layout, onLayout }: { layout: BoardLayout; onLayout:
 				<span className="title">Board</span>
 				<span className="meta">{rows.length}</span>
 				<span className="sp" />
+				<button
+					type="button"
+					className="btn"
+					onClick={() => void navigate({ to: '/', search: { worker: true } })}
+				>
+					New worker
+				</button>
 				<Segmented label="Show" value={scope} options={SCOPES} onChange={setScope} />
 				<Segmented label="Layout" value={layout} options={LAYOUTS} onChange={onLayout} />
 			</div>
@@ -290,13 +315,15 @@ function Card(props: { row: TaskRow; onOpen: (row: TaskRow) => void; controls: C
 		>
 			<StatusMenu taskId={task.id} taskName={task.name} status={task.status} className="-m-0.5 mt-0" />
 			<button type="button" onClick={() => props.onOpen(props.row)} className="min-w-0 flex-1 text-left">
-				<span className="line-clamp-2 text-[0.8125rem] font-medium">{task.name}</span>
+				<span className={cn('line-clamp-2 text-[0.8125rem] font-medium', task.worker_state && 'pr-5')}>
+					{task.name}
+				</span>
 				<span className="mt-2 flex flex-wrap gap-1.5">
 					<StageTag stage={stageOf(props.row)} />
 					<Chip>{props.row.projectName}</Chip>
 				</span>
 				<span className="mt-2 flex flex-wrap items-center gap-1 text-[0.6875rem] text-muted-foreground">
-					<AgentStateLabel state={agent.state} />
+					<ExecutionState row={props.row} agentState={agent.state} />
 					<span>· {updatedText(props.row)}</span>
 				</span>
 			</button>
@@ -310,8 +337,33 @@ function Card(props: { row: TaskRow; onOpen: (row: TaskRow) => void; controls: C
 	)
 }
 
+/** A worker owns one agent session, even when other sessions are opened in its task. */
+function ExecutionState({ row, agentState }: { row: TaskRow; agentState: ReturnType<typeof cardAgent>['state'] }) {
+	const worker = row.task.worker_state
+	if (!worker) return <AgentStateLabel state={agentState} />
+	const session = row.sessions.find((entry) => entry.id === row.task.worker_session_id)
+	let workerLabel: string = worker
+	if (worker === 'running' && session?.status === 'ready_for_input') workerLabel = 'completed'
+	if (worker === 'running' && session?.status === 'lost') workerLabel = 'recovering'
+	if (worker === 'running' && session?.status === 'failed') workerLabel = 'failed'
+	if (worker === 'running' && session?.status === 'interrupted') workerLabel = 'stopped'
+	const agentLabel = session ? statusLabel(session.status) : worker === 'draft' ? 'Not started' : 'Unknown'
+	return (
+		<span className="inline-flex flex-wrap items-center gap-x-2 text-muted-foreground">
+			<span data-worker-state={workerLabel}>Worker {workerLabel}</span>
+			<span data-worker-agent={session?.status ?? 'none'}>Agent · {agentLabel}</span>
+		</span>
+	)
+}
+
 /** A card's or list row's action button, with Start's blocker when it's a Start. */
 function RowAction(props: { row: TaskRow; action: CardAction; controls: CardControls; className?: string }) {
+	const { task } = props.row
+	if (task.worker_state) {
+		if (task.resource_owner_user_id !== props.controls.ownerId || task.worker_state === 'killed') return null
+		if (task.worker_state !== 'draft')
+			return <WorkerActions row={props.row} run={props.controls.controlWorker} className={props.className} />
+	}
 	return (
 		<CardActionButton
 			action={props.action}
@@ -320,6 +372,43 @@ function RowAction(props: { row: TaskRow; action: CardAction; controls: CardCont
 			onRun={(action) => props.controls.run(props.row, action)}
 			className={props.className}
 		/>
+	)
+}
+
+function WorkerActions(props: { row: TaskRow; run: CardControls['controlWorker']; className?: string }) {
+	const [pending, setPending] = useState(false)
+	const { task } = props.row
+	const paused = task.worker_state === 'paused'
+	const primary = props.row.sessions.find((entry) => entry.id === task.worker_session_id)
+	const canContinue = paused || primary?.status === 'failed' || primary?.status === 'interrupted'
+	const awaitingPause = paused && primary && ACTIVE_AGENT_STATES.has(primary.status)
+	const act = async (action: WorkerAction) => {
+		if (action === 'kill' && !window.confirm(`Kill worker "${task.name}"? It cannot be resumed.`)) return
+		setPending(true)
+		try {
+			await props.run(task.id, action)
+		} finally {
+			setPending(false)
+		}
+	}
+	return (
+		<DropdownMenu>
+			<DropdownMenuTrigger
+				className={cn('rounded bg-card p-1 text-muted-foreground hover:bg-muted', props.className)}
+				aria-label={`Worker actions for ${task.name}`}
+				disabled={pending}
+			>
+				<Ellipsis className="size-4" />
+			</DropdownMenuTrigger>
+			<DropdownMenuContent align="end">
+				<DropdownMenuItem disabled={awaitingPause} onSelect={() => void act(canContinue ? 'resume' : 'pause')}>
+					{canContinue ? 'Resume worker' : 'Pause worker'}
+				</DropdownMenuItem>
+				<DropdownMenuItem variant="destructive" onSelect={() => void act('kill')}>
+					Kill worker
+				</DropdownMenuItem>
+			</DropdownMenuContent>
+		</DropdownMenu>
 	)
 }
 
@@ -377,28 +466,43 @@ function ListRow(props: { row: TaskRow; onOpen: (row: TaskRow) => void; controls
 	const { row } = props
 	const agent = cardAgent(row)
 	return (
-		<div className="group flex h-10 w-full items-center gap-3 rounded-md px-3 text-[0.8125rem] hover:bg-accent/10">
+		<div
+			className={cn(
+				'group flex min-h-10 w-full items-center gap-3 rounded-md px-3 text-[0.8125rem] hover:bg-accent/10',
+				row.task.worker_state && 'max-md:py-1.5',
+			)}
+		>
 			<StatusMenu taskId={row.task.id} taskName={row.task.name} status={row.task.status} />
 			<button
 				type="button"
 				onClick={() => props.onOpen(row)}
-				className="flex h-full min-w-0 flex-1 items-center gap-3 text-left"
+				className={cn(
+					'flex h-full min-w-0 flex-1 items-center gap-3 text-left',
+					row.task.worker_state && 'max-md:flex-col max-md:items-stretch max-md:gap-0.5',
+				)}
 			>
 				<span className="min-w-0 flex-1 truncate">{row.task.name}</span>
 				{/* The stage tag stays at every width; below md the project chip makes room for it. */}
-				<span className="flex shrink-0 items-center gap-1.5">
+				<span className={cn('flex shrink-0 items-center gap-1.5', row.task.worker_state && 'max-md:hidden')}>
 					<StageTag stage={stageOf(row)} />
 					<span className="hidden md:contents">
 						<Chip>{row.projectName}</Chip>
 					</span>
 				</span>
-				<AgentStateLabel state={agent.state} className="shrink-0 text-xs" />
-				<span className="min-w-14 shrink-0 text-right text-xs text-muted-foreground">
+				<span className="shrink-0 text-xs">
+					<ExecutionState row={row} agentState={agent.state} />
+				</span>
+				<span
+					className={cn(
+						'min-w-14 shrink-0 text-right text-xs text-muted-foreground',
+						row.task.worker_state && 'max-md:hidden',
+					)}
+				>
 					{shortDate(row.lastActivity)}
 				</span>
 			</button>
 			{/* A fixed slot, so dates line up whether or not a row has an action. */}
-			<span className="flex w-20 shrink-0 justify-end">
+			<span className={cn('flex w-20 shrink-0 justify-end', row.task.worker_state && 'max-md:w-auto')}>
 				<RowAction row={row} action={agent.action} controls={props.controls} />
 			</span>
 		</div>

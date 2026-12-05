@@ -308,7 +308,29 @@ export const makeClaudeSessionsLive = (
 					// released once the SDK process has closed, whether the run ended or failed.
 					yield* Effect.scoped(
 						prepareClaudeRun(input, configuration).pipe(
-							Effect.flatMap((prepared) => runClaudeProcessToCompletion(prepared, onRegistered)),
+							Effect.flatMap((prepared) =>
+								runClaudeProcessToCompletion(prepared, onRegistered).pipe(
+									Effect.catchTag('MissingWorkerTranscript', () =>
+										Effect.gen(function* () {
+											if (yield* prepared.interruptState.wasInterrupted) return
+											yield* Effect.logInfo('Restoring Claude worker from its journal').pipe(
+												Effect.annotateLogs({ sessionId: prepared.session.id }),
+											)
+											yield* runClaudeProcessToCompletion(
+												{
+													...prepared,
+													recoverWorkerTranscriptId: undefined,
+													sdk: {
+														...prepared.sdk,
+														options: { ...prepared.sdk.options, resume: undefined },
+													},
+												},
+												onRegistered,
+											)
+										}),
+									),
+								),
+							),
 						),
 					).pipe(
 						Effect.catch((cause) => {

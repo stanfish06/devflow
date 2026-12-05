@@ -30,6 +30,15 @@ export const CreateEventInputSchema = z.object({
 	// Tool result fields
 	toolResultForId: toolId.optional(),
 	toolResultContent: z.string().optional(),
+	toolResultDetails: z
+		.object({
+			status: z.string(),
+			exitCode: z.number().int().optional(),
+			stdout: z.string().optional(),
+			stderr: z.string().optional(),
+			output: z.string().optional(),
+		})
+		.optional(),
 
 	// Token usage fields
 	inputTokens: z.number().int().optional(),

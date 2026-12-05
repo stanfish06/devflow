@@ -114,7 +114,7 @@ export const launchTaskDraftPersistence = Effect.fn('task_launch.persistence.lau
 						transactionId: launch.launch_transaction_id,
 					})
 				}
-				if (!existing.is_draft || existing.archived) {
+				if (!existing.is_draft || existing.archived || existing.worker_state !== null) {
 					return yield* Effect.fail(
 						new TaskLaunchConflict({ draftId: input.draftId, reason: 'task-id-in-use' }),
 					)

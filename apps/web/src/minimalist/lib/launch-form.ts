@@ -29,6 +29,7 @@ export type SaveDraftInput = ApiInputs['tasks']['saveDraft']
 
 /** What the composer opens with: a draft's snapshot, or a blank one. */
 export type LaunchFormSeed = VmSizing & {
+	githubAccountId?: DraftLaunch['githubAccountId']
 	text: string
 	target: DraftTarget | null
 	hostId: string | null
@@ -120,6 +121,7 @@ export function fromDraftLaunch(task: Task): { seed: LaunchFormSeed; error: stri
 	return {
 		seed: {
 			text: snapshot.prompt,
+			githubAccountId: snapshot.durableWorker ? snapshot.githubAccountId : undefined,
 			target: snapshot.target,
 			hostId: snapshot.hostId || null,
 			settings: snapshot.settings,
@@ -138,6 +140,8 @@ export function fromDraftLaunch(task: Task): { seed: LaunchFormSeed; error: stri
 /** The composer as a draft snapshot. The inverse of `fromDraftLaunch` for everything but the ticket, which the row keeps. */
 export function toDraftLaunch(
 	state: VmSizing & {
+		durableWorker?: boolean
+		githubAccountId?: DraftLaunch['githubAccountId']
 		text: string
 		target: DraftTarget
 		hostId: string
@@ -151,6 +155,8 @@ export function toDraftLaunch(
 ): DraftLaunch {
 	return {
 		version: state.vmCpus !== undefined || state.vmMemoryGiB !== undefined ? 2 : 1,
+		durableWorker: state.durableWorker || undefined,
+		githubAccountId: state.durableWorker ? state.githubAccountId : undefined,
 		prompt: state.text,
 		attachments: [...state.attachments],
 		target: state.target,
@@ -189,6 +195,7 @@ export function draftSaveInput(args: {
 	const flags = projectTaskAutoAdvanceFlags(workflow, worktreeTiming)
 	return {
 		id: taskId,
+		durableWorker: snapshot.durableWorker,
 		name,
 		slug: ticket?.slug ?? slugify(name, taskId.slice(-4)),
 		defaultWorkingDirectory: snapshot.target.kind === 'directory' ? snapshot.target.path : null,
@@ -221,7 +228,7 @@ export function launchInput(args: {
 	snapshot: DraftLaunch
 	ticket: Ticket | null
 	status?: TaskStatus
-	/** The account picked in the composer. A draft's snapshot doesn't keep one, so its Start uses the project's or your default. */
+	/** The account picked for immediate launch. Worker drafts keep their explicit pick in the snapshot. */
 	githubAccount?: StartTaskInput['githubAccount']
 }): StartTaskInput {
 	const { snapshot, target } = args
@@ -237,13 +244,16 @@ export function launchInput(args: {
 		attachments: snapshot.attachments,
 		settings: snapshot.settings,
 		workflow: taskSizeWorkflow(snapshot.taskSize, snapshot.smallAutoAdvance),
+		durableWorker: snapshot.durableWorker,
 		directImplementation: snapshot.taskSize === 'small',
 		vmScope,
 		vmCpus: ownVm ? snapshot.vmCpus : undefined,
 		vmMemoryGiB: ownVm ? snapshot.vmMemoryGiB : undefined,
 	}
 	if (args.status) input.status = args.status
-	if (args.githubAccount) input.githubAccount = args.githubAccount
+	if (snapshot.durableWorker && snapshot.githubAccountId !== undefined)
+		input.githubAccount = { id: snapshot.githubAccountId, explicit: true }
+	else if (args.githubAccount) input.githubAccount = args.githubAccount
 	return input
 }
 

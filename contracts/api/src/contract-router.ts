@@ -183,6 +183,7 @@ import { syncV2TaskWorkspaceSetupForHostContract } from './api/sync/v2/task-work
 import { syncV2TasksContract } from './api/sync/v2/tasks'
 import { upsertTaskUserSettingsContract } from './api/task-user-settings/upsert'
 import { archiveTaskContract } from './api/tasks/archive'
+import { controlWorkerContract } from './api/tasks/controlWorker'
 import { createTaskContract } from './api/tasks/create'
 import { createTaskDraftContract } from './api/tasks/createDraft'
 import { deleteTaskContract } from './api/tasks/delete'
@@ -377,6 +378,7 @@ export const ApiContract = {
 		create: createTaskContract,
 		createDraft: createTaskDraftContract,
 		launchDraft: launchTaskDraftContract,
+		controlWorker: controlWorkerContract,
 		saveDraft: saveTaskDraftContract,
 		update: updateTaskContract,
 		reassignOwner: reassignTaskOwnerContract,

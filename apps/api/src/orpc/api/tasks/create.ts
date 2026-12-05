@@ -6,7 +6,7 @@ import { artifacts } from '@devflow/db/tables/artifacts'
 import { sessions } from '@devflow/db/tables/sessions'
 import { tasks } from '@devflow/db/tables/tasks'
 import { ORPCError } from '@orpc/server'
-import { and, asc, eq } from 'drizzle-orm'
+import { and, asc, eq, isNull } from 'drizzle-orm'
 import type { PgDatabase } from 'drizzle-orm/pg-core'
 import type { PostgresJsQueryResultHKT } from 'drizzle-orm/postgres-js'
 import { Effect } from 'effect'
@@ -169,6 +169,7 @@ async function materializeTaskIdentity({
 				eq(tasks.organization_id, organizationId),
 				eq(tasks.resource_owner_user_id, userId),
 				eq(tasks.is_draft, true),
+				isNull(tasks.worker_state),
 			),
 		})
 		.returning()

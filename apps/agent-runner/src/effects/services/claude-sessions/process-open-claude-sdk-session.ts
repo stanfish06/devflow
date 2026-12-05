@@ -34,6 +34,7 @@ export const processOpenClaudeSdkSession = Effect.fn('claude.process_open_sdk_se
 
 	yield* processClaudeEvents({
 		session: input.prepared.session,
+		recoverWorkerTranscriptId: input.prepared.recoverWorkerTranscriptId,
 		sdkSession: input.sdkSession,
 		interruptState: input.prepared.interruptState,
 		onResult,

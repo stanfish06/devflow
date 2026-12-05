@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 
+import { WORKER_RECOVERY_PREFIX } from '@devflow/schemas/effect/session/worker-recovery'
 import { Effect } from 'effect'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 
@@ -131,7 +132,7 @@ require('node:fs').writeFileSync('launch.json', JSON.stringify({
 	}
 })
 
-function installTestAppServer(dir: string) {
+function installTestAppServer(dir: string, options: { resumeError?: string; shellCommand?: string } = {}) {
 	// Record the JSON-RPC requests and echo the user input as an assistant reply.
 	writeFileSync(
 		join(dir, 'codex'),
@@ -141,8 +142,23 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
 	if (id === undefined) return
 	require('node:fs').appendFileSync('requests.jsonl', JSON.stringify({ pid: process.pid, method, params }) + '\\n')
 	const send = (message) => console.log(JSON.stringify(message))
-	if (method === 'turn/start') {
+	if (method === 'thread/resume' && ${JSON.stringify(options.resumeError ?? '')}) {
+		send({ id, error: { code: -32600, message: ${JSON.stringify(options.resumeError ?? '')} } })
+	} else if (method === 'turn/start') {
 		send({ id, result: { turn: { id: 'turn' } } })
+		const command = ${JSON.stringify(options.shellCommand ?? '')}
+		if (command) {
+			const item = { id: 'shell-1', type: 'commandExecution', command, cwd: process.cwd() }
+			send({ method: 'item/started', params: { item } })
+			const timer = setInterval(() => {
+				if (!require('node:fs').existsSync('call-recorded')) return
+				clearInterval(timer)
+				const result = require('node:child_process').spawnSync('bash', ['-c', command], { encoding: 'utf8' })
+				send({ method: 'item/completed', params: { item: { ...item, status: result.status ? 'failed' : 'completed', exitCode: result.status, aggregatedOutput: result.stdout + result.stderr } } })
+				send({ method: 'turn/completed', params: { turn: { status: 'completed' } } })
+			}, 10)
+			return
+		}
 		send({ method: 'item/completed', params: { item: { type: 'agentMessage', text: params.input.at(-1).text } } })
 		send({ method: 'turn/completed', params: { turn: { status: 'completed' } } })
 	} else {
@@ -159,6 +175,81 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
 }
 
 describe('Codex conversation events', () => {
+	test.each([
+		{ error: 'no rollout found for thread id missing', worker: true, restores: true },
+		{ error: 'no rollout found for thread id missing', worker: false, restores: false },
+		{ error: 'authentication failed', worker: true, restores: false },
+	])(
+		'resumes worker $worker after "$error" only when a journal is available',
+		async ({ error, worker, restores }) => {
+			const dir = mkdtempSync(join(tmpdir(), 'devflow-worker-command-'))
+			try {
+				const command = 'printf hello; printf warning >&2; exit 4'
+				installTestAppServer(dir, { resumeError: error, shellCommand: command })
+				const create = vi.fn(async (input: { eventType: string }) => {
+					if (input.eventType === 'tool_call') writeFileSync(join(dir, 'call-recorded'), '')
+				})
+				const prompt = WORKER_RECOVERY_PREFIX + 'Assignment and journaled results'
+				const task = { id: 'task', sandbox: 'none', worker_session_id: worker ? 'session' : null }
+				const update = vi.fn()
+				const ctx = {
+					session: {
+						id: 'session',
+						provider: 'codex',
+						task_id: 'task',
+						working_directory: dir,
+						coding_agent_session_id: 'missing',
+						prompt,
+					},
+					interruptState: await createInterruptState(),
+					services: {
+						daemonRuntime: { runPromise: vi.fn().mockResolvedValue(null) },
+						orpc: {
+							sessions: {
+								update,
+								workflowSkill: async () => ({ skill: null, conversation: [] }),
+								events: { create },
+							},
+						},
+						collections: {
+							tasks: { get: () => task },
+							sessions: { subscribeChanges: () => ({ unsubscribe() {} }) },
+						},
+						syncService: { ensureTaskSync: async () => null },
+					},
+				} as unknown as SessionContext
+				const run = executeCodelayerSlot(ctx, 'session')
+				if (restores) await run
+				else await expect(run).rejects.toThrow(error)
+				const requests = readJsonLines(join(dir, 'requests.jsonl'))
+				expect(requests.filter((rpc) => rpc.method === 'thread/start')).toHaveLength(restores ? 1 : 0)
+				expect(requests.filter((rpc) => rpc.method === 'turn/start')).toHaveLength(restores ? 1 : 0)
+				if (restores) {
+					expect(update).toHaveBeenCalledWith({ sessionId: 'session', codingAgentSessionId: 'thread' })
+					expect(requests.find((rpc) => rpc.method === 'turn/start').params.input.at(-1).text).toBe(prompt)
+					expect(create.mock.calls.map(([event]) => event)).toMatchObject([
+						{
+							eventId: expect.any(String),
+							eventType: 'tool_call',
+							toolCallId: 'shell-1',
+							toolInputJson: { command, cwd: dir },
+						},
+						{
+							eventId: expect.any(String),
+							eventType: 'tool_result',
+							toolResultForId: 'shell-1',
+							toolResultDetails: { status: 'failed', exitCode: 4, output: 'hellowarning' },
+						},
+					])
+				}
+			} finally {
+				await closeCodexAppServer('session')
+				vi.unstubAllEnvs()
+				rmSync(dir, { recursive: true, force: true })
+			}
+		},
+	)
+
 	test.each([
 		{ thread: null, sandbox: 'none', status: 'launching' },
 		{ thread: 'existing-thread', sandbox: 'none', status: 'running' },

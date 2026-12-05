@@ -31,6 +31,30 @@ Other commands:
 | `bun run devflow vm [ls \| shell <name> \| stop <name> \| rm <name>]` | list the agent VMs, open a shell in one, stop or delete one |
 | `bun run devflow clean [--yes] [--force] [--days N] [--no-gh]` | show, then with `--yes` free, disk: worktrees (and VMs) of archived, done or merged tasks, `node_modules` of worktrees idle `N` days (default 7), logs older than 14 days. Worktrees with uncommitted or unpushed work or a running session are kept (`--force` drops the first two) |
 
+## Project workers
+
+In the minimalist sidebar, open a project's menu and choose **New worker**. You can also choose **Board → New worker** and select a project. Enter a prompt such as “Update PR #42 to address the review comments.” Select the agent, host, permissions and GitHub account as you would for a project task. **Start worker** opens its card on the board. The adjacent menu lets you **Save as draft** and start it later.
+
+The card shows the worker and its primary agent separately. Open it to read the conversation or respond to an approval. **Pause worker** requests an interrupt. After the agent acknowledges it, **Resume worker** continues the assignment on the same board card. **Kill worker** requests cancellation and permanently disables supervision for that worker. Its task, conversation and worktree remain available for inspection.
+
+Each started worker has a workerd SQLite database at `$DEVFLOW_HOME/workers/<stack>/state/devflow-supervised-task-v1/<object>.sqlite`. The default `DEVFLOW_HOME` is `~/.devflow`. The `worker_identity` table holds the board task ID. The ordered journal includes the assignment, agent messages, tool calls, and reported results. Bash entries contain the command, call ID, output and exit information supplied by the provider. Codex supplies combined output. Claude can supply separate stdout and stderr. PostgreSQL holds the board card and agent status.
+
+From the DevFlow checkout, pass the task ID from the card URL to print the SQLite file path and its ordered journal. The command opens the database read-only and works while the API is offline.
+
+```sh
+bun run scripts/inspect-worker.ts <board-task-uuid>
+```
+
+The `worker_transcript` SQLite view reassembles large payloads. Its `tool_call_id` and `tool_result_for_id` columns match commands to results.
+
+On recovery, the host reopens the native conversation when available. If the transcript is missing, the runner starts a new native conversation on the same DevFlow session using the original assignment and recent journal entries. The recovery prompt reserves space for the latest completed tool and its input. The SQLite file retains the full reported payload. If a call has no recorded result, the agent must inspect the worktree or remote operation before retrying it. A completed turn stays idle.
+
+On an existing installation, run `bun install` and `bun run devflow setup` before starting the updated stack. With the stack running, exercise the board controls and native recovery with local fixtures:
+
+```sh
+PLAYWRIGHT_BROWSERS_PATH="${DEVFLOW_HOME:-$HOME/.devflow}/browsers" bun run devflow e2e project-workers.spec.ts project-worker-journal.spec.ts
+```
+
 ## Agent VMs
 
 A project whose agents need Docker (or a whole OS) can run them in Lima VMs: Settings → Projects →

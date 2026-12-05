@@ -2,6 +2,7 @@ import { permissionsModeSchema } from '@devflow/db/tables/sessions'
 import { VmResourceQuantitySchema, VmScopeSchema } from '@devflow/schemas/zod/host/agent-sandbox'
 import z from 'zod/v4'
 
+import { LaunchGithubAccountIdSchema } from '../github-accounts/schemas'
 import { LaunchTaskDraftAttachmentInputSchema } from './launch-draft'
 
 /**
@@ -12,6 +13,8 @@ import { LaunchTaskDraftAttachmentInputSchema } from './launch-draft'
  */
 export const DraftLaunchSchema = z
 	.object({
+		durableWorker: z.boolean().optional(),
+		githubAccountId: LaunchGithubAccountIdSchema,
 		version: z.literal([1, 2]),
 		prompt: z.string(),
 		attachments: z.array(LaunchTaskDraftAttachmentInputSchema).max(50),

@@ -1,10 +1,14 @@
 import { conversationEvents } from '@devflow/db/tables/conversation-events'
 import { type SessionStatus, sessions } from '@devflow/db/tables/sessions'
+import { tasks } from '@devflow/db/tables/tasks'
 import { and, eq, sql } from 'drizzle-orm'
 import type { PgUpdateSetSource } from 'drizzle-orm/pg-core'
+import { uuidv7 } from 'uuidv7'
 
 import { getTxId } from '../../../../db/get-tx-id'
 import { canWriteTaskForSession } from '../../../../db/task-auth'
+import { workerBlocksSession } from '../../../../devflow/worker-control'
+import { syncWorkerJournal } from '../../../../devflow/worker-journal'
 import { stripNullBytes } from '../../../../lib/strip-null-bytes'
 import logger from '../../../../logger'
 import { daemonBase } from '../../../base'
@@ -56,15 +60,18 @@ export const createEventProcedure = daemonBase.sessions.events.create.handler(as
 			const [session] = await tx
 				.select({
 					id: sessions.id,
+					status: sessions.status,
 					task_id: sessions.task_id,
 					created_by: sessions.created_by,
 					resource_owner_user_id: sessions.resource_owner_user_id,
 					host_id: sessions.host_id,
+					workerSessionId: tasks.worker_session_id,
 				})
 				.from(sessions)
+				.leftJoin(tasks, eq(tasks.id, sessions.task_id))
 				.where(and(eq(sessions.id, input.sessionId), eq(sessions.organization_id, organizationId)))
 				.limit(1)
-				.for('no key update')
+				.for('no key update', { of: sessions })
 
 			if (!session) {
 				throw errors.NOT_FOUND()
@@ -80,6 +87,12 @@ export const createEventProcedure = daemonBase.sessions.events.create.handler(as
 			if (!canWrite) {
 				throw errors.FORBIDDEN()
 			}
+
+			const eventId = input.eventId ?? uuidv7()
+			const workerJournal =
+				session.task_id && session.workerSessionId === session.id
+					? await syncWorkerJournal(tx, session.task_id, session.id)
+					: undefined
 
 			// Insert the event.
 			//
@@ -98,7 +111,7 @@ export const createEventProcedure = daemonBase.sessions.events.create.handler(as
 			const [event] = await tx
 				.insert(conversationEvents)
 				.values({
-					id: input.eventId,
+					id: eventId,
 					session_id: input.sessionId,
 					organization_id: context.auth.organizationId,
 					resource_owner_user_id: session.resource_owner_user_id,
@@ -145,6 +158,12 @@ export const createEventProcedure = daemonBase.sessions.events.create.handler(as
 				}
 			}
 
+			if (workerJournal && session.task_id) {
+				// Preserve the provider strings, including NUL bytes. The API only acknowledges
+				// this event once both the SQLite journal and the PostgreSQL transaction commit.
+				await workerJournal.appendJournal(session.task_id, { ...input, eventId })
+			}
+
 			// Build session update fields. Re-read num_events inside the tx so the increment uses the
 			// freshest value; a missing row (e.g. a concurrent delete) is a real error, not a silent crash.
 			let nextNumEvents = 1
@@ -162,7 +181,11 @@ export const createEventProcedure = daemonBase.sessions.events.create.handler(as
 				last_activity_at: BigInt(Date.now()),
 				num_events: nextNumEvents,
 			}
-			if (provesActiveExecution(input.eventType, input.role)) {
+			if (
+				provesActiveExecution(input.eventType, input.role) &&
+				EVENT_REPAIRABLE_SESSION_STATUSES.includes(session.status) &&
+				!(await workerBlocksSession(tx, session.task_id, session.id))
+			) {
 				sessionUpdateFields.status = sql<SessionStatus>`CASE
 						WHEN ${sessions.status} IN (${sql.join(
 							EVENT_REPAIRABLE_SESSION_STATUSES.map((status) => sql`${status}`),

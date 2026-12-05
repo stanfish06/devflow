@@ -4,6 +4,7 @@ import { and, eq } from 'drizzle-orm'
 
 import { getTxId } from '../../../db/get-tx-id'
 import { canWriteTaskForSession } from '../../../db/task-auth'
+import { workerBlocksSession } from '../../../devflow/worker-control'
 import { stripNullBytes } from '../../../lib/strip-null-bytes'
 import logger from '../../../logger'
 import { daemonBase } from '../../base'
@@ -53,7 +54,7 @@ export const createApprovalProcedure = daemonBase.approvals.create.handler(async
 
 			// 3. Use task auth helper for permission check
 			const canWrite = await canWriteTaskForSession(tx, session, userId, organizationId)
-			if (!canWrite) {
+			if (!canWrite || (await workerBlocksSession(tx, session.task_id, sessionId))) {
 				throw errors.FORBIDDEN()
 			}
 

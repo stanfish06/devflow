@@ -14,6 +14,7 @@ import { Effect } from 'effect'
 import { getTxId } from '../../../db/get-tx-id'
 import { rejectPendingApprovals } from '../../../db/reject-pending-approvals'
 import { canWriteTaskForSession } from '../../../db/task-auth'
+import { workerBlocksSession } from '../../../devflow/worker-control'
 import { buildAttributedPrompt } from '../../../lib/session-prompt-attribution'
 import logger from '../../../logger'
 import { daemonBase } from '../../base'
@@ -125,13 +126,22 @@ export const updateSessionProcedure = daemonBase.sessions.update.handler(async (
 				})
 			}
 
+			const workerStopped =
+				input.status !== undefined && (await workerBlocksSession(tx, session.task_id, session.id))
 			// Build update object with only provided fields
 			const updateFields: Record<string, unknown> = {}
 			if (input.codingAgentSessionId !== undefined) {
 				updateFields.coding_agent_session_id = input.codingAgentSessionId
 			}
 			if (input.status !== undefined) {
-				updateFields.status = input.status
+				// A late daemon report must not re-enable a paused or killed supervisor.
+				if (workerStopped) {
+					updateFields.status = ['interrupted', 'lost', 'failed', 'ready_for_input'].includes(input.status)
+						? 'interrupted'
+						: 'interrupt_requested'
+				} else {
+					updateFields.status = input.status
+				}
 				if (input.status === 'launching' || input.status === 'running') {
 					updateFields.last_activity_at = BigInt(Date.now())
 				}
@@ -218,7 +228,7 @@ export const updateSessionProcedure = daemonBase.sessions.update.handler(async (
 						? ('interrupt' as const)
 						: null
 
-			if (drainMode) {
+			if (drainMode && !workerStopped) {
 				// Batch preference only applies in completion mode
 				let batchDelivery = true
 				if (drainMode === 'completion') {
@@ -349,7 +359,7 @@ export const updateSessionProcedure = daemonBase.sessions.update.handler(async (
 			// Query conversation events for next step extraction
 			let conversationEventsResult: ConversationEventInputWithId[] = []
 
-			if (input.status === 'ready_for_input') {
+			if (input.status === 'ready_for_input' && !workerStopped) {
 				// Fetch root messages only; next-step extraction reads the last assistant message.
 				const rawEvents = await tx
 					.select({

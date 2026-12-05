@@ -29,6 +29,8 @@ import { stripVTControlCharacters } from 'node:util'
 
 import { requestedRpiSkill } from '@devflow/schemas/effect/session/rpi-skill-request'
 import { isSessionStatusAwaitingLaunch } from '@devflow/schemas/effect/session/session-status'
+import { isWorkerRecovery } from '@devflow/schemas/effect/session/worker-recovery'
+import { eventUuid } from '@devflow/session-sdk-sessions'
 import { Effect } from 'effect'
 
 import { getWorkflowRoutingContext } from '@/agents/claudecode/hooks/workflow-routing-hook'
@@ -643,7 +645,22 @@ export async function executeCodexAppServer(
 	const warm = live.threadId !== null
 	let threadId = live.threadId ?? session.coding_agent_session_id ?? ''
 	const emit = (event: Omit<CreateEvent, 'sessionId' | 'codingAgentSessionId'>) =>
-		orpc.sessions.events.create({ ...event, sessionId: session.id, codingAgentSessionId: threadId } as CreateEvent)
+		orpc.sessions.events.create({
+			...event,
+			eventId:
+				event.toolCallId || event.toolResultForId
+					? eventUuid(
+							JSON.stringify([
+								session.id,
+								threadId,
+								event.eventType,
+								event.toolCallId ?? event.toolResultForId,
+							]),
+						)
+					: (event.eventId ?? crypto.randomUUID()),
+			sessionId: session.id,
+			codingAgentSessionId: threadId,
+		})
 
 	// Read before the thread starts; a resumed thread keeps the tools it started with, so a call can
 	// still arrive after the user turned the experiment off.
@@ -724,20 +741,38 @@ export async function executeCodexAppServer(
 	client.onExit((error) => resolveTurn({ status: 'failed', error: { message: error.message } }))
 	// Events are written in order; a chain keeps them ordered while notifications arrive.
 	let writes = Promise.resolve()
+	let writeFailure: { cause: unknown } | undefined
 	const enqueue = (write: () => Promise<unknown>) => {
 		writes = writes.then(write).then(
 			() => undefined,
-			(error: unknown) => logger.error({ sessionId: session.id, error }, 'Could not record a Codex event'),
+			(error: unknown) => {
+				writeFailure ??= { cause: error }
+				logger.error({ sessionId: session.id, error }, 'Could not record a Codex event')
+			},
 		)
 	}
+	const startedCommands = new Set<string>()
 	client.onNotification((method, params) => {
 		if (method === 'turn/completed') {
 			resolveTurn((params.turn ?? {}) as Record<string, JsonValue>)
 			return
 		}
-		if (method !== 'item/completed') return
+		if (method !== 'item/started' && method !== 'item/completed') return
 		const item = (params.item ?? {}) as Record<string, JsonValue>
 		const id = String(item.id ?? '')
+		if (item.type === 'commandExecution' && !startedCommands.has(id)) {
+			startedCommands.add(id)
+			enqueue(() =>
+				emit({
+					eventType: 'tool_call',
+					role: 'assistant',
+					toolCallId: id,
+					toolName: 'bash',
+					toolInputJson: { command: item.command, cwd: item.cwd },
+				}),
+			)
+		}
+		if (method === 'item/started') return
 		switch (item.type) {
 			case 'agentMessage':
 				if (item.text)
@@ -750,13 +785,6 @@ export async function executeCodexAppServer(
 			}
 			case 'commandExecution':
 				enqueue(async () => {
-					await emit({
-						eventType: 'tool_call',
-						role: 'assistant',
-						toolCallId: id,
-						toolName: 'bash',
-						toolInputJson: { command: item.command },
-					})
 					const output = String(item.aggregatedOutput ?? '')
 					const exit =
 						item.exitCode === null || item.exitCode === undefined ? '' : `\n[exit code ${item.exitCode}]`
@@ -765,6 +793,11 @@ export async function executeCodexAppServer(
 						role: 'user',
 						toolResultForId: id,
 						toolResultContent: `${output}${exit}`,
+						toolResultDetails: {
+							status: typeof item.status === 'string' ? item.status : 'completed',
+							exitCode: typeof item.exitCode === 'number' ? item.exitCode : undefined,
+							output,
+						},
 					})
 				})
 				// In the same ordered chain, so the turn's outcome waits for the verdict.
@@ -896,8 +929,21 @@ export async function executeCodexAppServer(
 			if (threadId) {
 				// Codex stores a thread's dynamic tools with it and restores them here; `thread/resume`
 				// has no field to add them, so a thread started without the browser stays without it.
-				await client.request('thread/resume', { threadId, ...threadSettings, excludeTurns: true })
-			} else {
+				try {
+					await client.request('thread/resume', { threadId, ...threadSettings, excludeTurns: true })
+				} catch (error) {
+					const task = session.task_id ? services.collections.tasks.get(session.task_id) : undefined
+					if (
+						!isWorkerRecovery(session, task) ||
+						!(error instanceof Error) ||
+						error.message !== `no rollout found for thread id ${threadId}`
+					)
+						throw error
+					logger.info({ sessionId: session.id, threadId }, 'Restoring Codex worker from its journal')
+					threadId = ''
+				}
+			}
+			if (!threadId) {
 				// Undefined is left out of the request.
 				const dynamicTools = browserEnabled ? toDynamicTools() : undefined
 				const started = (await client.request('thread/start', { ...threadSettings, dynamicTools })) as {
@@ -953,6 +999,12 @@ export async function executeCodexAppServer(
 		const turn = await turnDone
 		await writes
 		if (slot.wasCancelled()) return
+		if (
+			writeFailure &&
+			session.task_id &&
+			services.collections.tasks.get(session.task_id)?.worker_session_id === session.id
+		)
+			throw writeFailure.cause
 		if (!(await Effect.runPromise(interruptState.wasInterrupted))) {
 			if (turn.status === 'failed') {
 				const message = (turn.error as { message?: string } | undefined)?.message ?? 'Codex turn failed'

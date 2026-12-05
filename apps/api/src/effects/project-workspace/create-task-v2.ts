@@ -13,7 +13,7 @@ import { workspaces } from '@devflow/db/tables/workspaces'
 import type { ProjectRepositories, WorkspaceRepositories } from '@devflow/schemas/effect/project-workspace'
 import { hasRepositoryUrlCredentials } from '@devflow/schemas/effect/project-workspace'
 import { taskSandboxFor } from '@devflow/schemas/zod/host/agent-sandbox'
-import { and, eq } from 'drizzle-orm'
+import { and, eq, isNull } from 'drizzle-orm'
 import { Effect } from 'effect'
 import { hash } from 'ohash'
 
@@ -172,8 +172,24 @@ export const createTaskV2 = Effect.fn('project_workspace.create_task_v2')(functi
 				existingTask?.resource_owner_user_id === input.actor.userId &&
 				existingTask.is_draft &&
 				!existingTask.archived
+			if (existingTask?.worker_state === 'draft' && existingTask.project_id !== input.projectId) {
+				return yield* new ProjectNotFound({ projectId: input.projectId })
+			}
 			if (existingTask && !promotableDraft) {
 				const txId = yield* getTransactionId(transaction)
+				if (
+					existingTask.resource_owner_user_id === input.actor.userId &&
+					existingTask.worker_session_id &&
+					existingTask.workspace_id
+				) {
+					return {
+						result: 'already-exists' as const,
+						transactionId: txId,
+						taskId,
+						workspaceId: existingTask.workspace_id,
+						sessionId: existingTask.worker_session_id,
+					}
+				}
 				return { result: 'already-exists' as const, transactionId: txId, taskId, workspaceId, sessionId }
 			}
 
@@ -221,7 +237,12 @@ export const createTaskV2 = Effect.fn('project_workspace.create_task_v2')(functi
 				? yield* transaction.query(
 						transaction.client
 							.update(tasks)
-							.set({ ...taskValues, status: input.status ?? existingTask.status })
+							.set({
+								...taskValues,
+								status: input.status ?? existingTask.status,
+								worker_state: existingTask.worker_state === 'draft' ? 'running' : null,
+								worker_session_id: existingTask.worker_state === 'draft' ? sessionId : null,
+							})
 							.where(
 								and(
 									eq(tasks.id, taskId),
@@ -241,6 +262,7 @@ export const createTaskV2 = Effect.fn('project_workspace.create_task_v2')(functi
 								target: tasks.id,
 								set: input.status ? { ...taskValues, status: input.status } : taskValues,
 								setWhere: and(
+									isNull(tasks.worker_state),
 									eq(tasks.organization_id, input.actor.organizationId),
 									eq(tasks.resource_owner_user_id, input.actor.userId),
 									eq(tasks.is_draft, true),

@@ -17,8 +17,14 @@ export function TargetMenu({
 	onClose,
 	host,
 	target,
+	projectsOnly = false,
 	onPick,
-}: MenuProps & { host: HostView | null; target: Target | null; onPick: (target: Target) => void }) {
+}: MenuProps & {
+	host: HostView | null
+	target: Target | null
+	projectsOnly?: boolean
+	onPick: (target: Target) => void
+}) {
 	const navigate = useNavigate()
 	const projects = useProjects()
 	const typedPath = useState('')
@@ -47,13 +53,17 @@ export function TargetMenu({
 					void navigate({ to: '/settings/projects/new' })
 				}}
 			/>
-			<MenuSeparator />
-			<DirectoryItems
-				host={host}
-				selected={target?.kind === 'directory' ? target.path : null}
-				onPick={(path) => pick({ kind: 'directory', path })}
-				typedPath={typedPath}
-			/>
+			{!projectsOnly && (
+				<>
+					<MenuSeparator />
+					<DirectoryItems
+						host={host}
+						selected={target?.kind === 'directory' ? target.path : null}
+						onPick={(path) => pick({ kind: 'directory', path })}
+						typedPath={typedPath}
+					/>
+				</>
+			)}
 		</Menu>
 	)
 }

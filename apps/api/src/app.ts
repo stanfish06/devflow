@@ -7,6 +7,7 @@ import { getAuthContext, getDaemonAuthContext } from './auth/context'
 import { jwksCache } from './auth/jwks-cache'
 import { db, dbReadReplica } from './db/db'
 import { getLocalDirectory, registerLocalAuthRoutes } from './devflow/local-auth'
+import { workerSupervisorHealthy } from './devflow/worker-supervisor'
 import { appRuntime } from './effects/app-runtime'
 import { requireEnvironment } from './lib/environment'
 import { requestBodyLimit } from './lib/request-body-limit'
@@ -70,6 +71,9 @@ app.get('/', async (c) => {
 })
 
 app.get('/health', async (c) => {
+	if (!workerSupervisorHealthy()) {
+		return c.json({ status: 'unhealthy', error: 'Worker supervisor unavailable' }, 503)
+	}
 	try {
 		await db.select({ id: sessions.id }).from(sessions).limit(20)
 		await db.select({ id: tasks.id }).from(tasks).limit(20)

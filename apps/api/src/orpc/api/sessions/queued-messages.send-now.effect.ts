@@ -7,6 +7,7 @@ import { Clock, Effect } from 'effect'
 
 import { getTxId } from '../../../db/get-tx-id'
 import { isSessionActive } from '../../../db/session-statuses'
+import { workerBlocksSession } from '../../../devflow/worker-control'
 import { mapPostgresErrorToResponse } from '../../../effects/services/postgres/error-mapping'
 import { PostgresDb } from '../../../effects/services/postgres/postgres-db.service'
 import {
@@ -54,6 +55,13 @@ export const sendNowQueuedMessageEffectProcedure =
 					// no read access -> 404
 					if (!sessionToSendQueuedMessagesInto) return yield* new ORPCNotFoundError()
 
+					if (
+						yield* tx.run(() =>
+							workerBlocksSession(tx.client, sessionToSendQueuedMessagesInto.task_id, input.sessionId),
+						)
+					) {
+						return yield* new ORPCForbiddenError()
+					}
 					// Interrupt-and-send-now is prompt-level, like interrupt: the session
 					// creator, or any active Multiplayer Prompting collaborator, may deliver a
 					// queued message. Read-but-not-prompt is a 403; no read access stays a 404.

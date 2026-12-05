@@ -51,14 +51,20 @@ export class ClaudeSessionDataError extends Data.TaggedError('ClaudeSessionDataE
 	readonly cause: unknown
 }> {}
 
+export class MissingWorkerTranscript extends Data.TaggedError('MissingWorkerTranscript')<{
+	readonly sessionId: string
+}> {}
+
 export type ProcessClaudeEventsError =
 	| ClaudeSdkError
+	| MissingWorkerTranscript
 	| ClaudeSessionDataError
 	| DaemonSessionUpdateError
 	| DaemonConversationEventCreateError
 
 export interface ProcessClaudeEventsInput {
 	readonly session: Session
+	readonly recoverWorkerTranscriptId?: string
 	readonly sdkSession: ClaudeSdkSession
 	readonly interruptState: InterruptStateService
 	readonly closeInputOnResult?: boolean
@@ -336,6 +342,12 @@ const persistClaudeMessage = (input: {
 				? rawContent
 				: yield* decodeClaudeContentBlocks({ sessionId, rawBlocks: rawContent })
 		const blocks = typeof content === 'string' ? [content] : content
+		// tool_use_result is message-scoped. A batch of results only has per-block contents.
+		const singleToolResult =
+			input.message.type === 'user' &&
+			blocks.filter((block) => typeof block === 'object' && block?.type === 'tool_result').length === 1
+				? input.message.tool_use_result
+				: undefined
 		const messageId = getMessageIdFromMessage(input.message)
 		const alreadyCounted = messageId !== undefined && input.seenUsageMessageIds.has(messageId)
 		const usage = alreadyCounted ? null : getTokenUsageFromMessage(input.message)
@@ -418,6 +430,7 @@ const persistClaudeMessage = (input: {
 				outputTokens: usageAttached ? undefined : usage?.outputTokens,
 				eventId,
 				browserToolResult,
+				nativeToolResult: singleToolResult,
 			})
 			if (!eventInput) continue
 			yield* persist(eventInput)
@@ -459,6 +472,7 @@ export const processClaudeEvents = (input: ProcessClaudeEventsInput) =>
 			const usageLimits = yield* HostUsageLimits
 			const sessionId = input.session.id
 			let codingAgentSessionId = input.session.coding_agent_session_id ?? undefined
+			let firstEvent = true
 			let previousResultUsage: ClaudeResultUsage | undefined
 			let parkedOnUsageLimit = false
 			let usageLimitRelease: Fiber.Fiber<void> | undefined
@@ -539,6 +553,20 @@ export const processClaudeEvents = (input: ProcessClaudeEventsInput) =>
 				pairCompactBoundariesWithSummaries(input.sdkSession.output),
 				(event: PairedSDKMessage) =>
 					Effect.gen(function* () {
+						// A missing --resume transcript is reported before init and before any model or tool runs.
+						if (
+							firstEvent &&
+							input.recoverWorkerTranscriptId &&
+							event.type === 'result' &&
+							event.subtype === 'error_during_execution' &&
+							event.errors.length === 1 &&
+							event.errors[0] ===
+								`No conversation found with session ID: ${input.recoverWorkerTranscriptId}`
+						) {
+							yield* input.sdkSession.markCompleted
+							return yield* new MissingWorkerTranscript({ sessionId })
+						}
+						firstEvent = false
 						if (!keepsUsageLimitReleaseScheduled(event)) yield* cancelUsageLimitRelease
 						switch (event.type) {
 							case 'system':

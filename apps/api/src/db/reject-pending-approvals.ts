@@ -1,5 +1,5 @@
 import { approvals } from '@devflow/db/tables/approvals'
-import { and, eq, inArray } from 'drizzle-orm'
+import { and, eq, inArray, sql } from 'drizzle-orm'
 import type { PgDatabase } from 'drizzle-orm/pg-core'
 import type { PostgresJsQueryResultHKT } from 'drizzle-orm/postgres-js'
 
@@ -41,7 +41,8 @@ export async function rejectPendingApprovals(
 			and(
 				sessionFilter,
 				eq(approvals.organization_id, organizationId),
-				eq(approvals.host_id, hostId),
+				// Compare as text because session host IDs can include names and approval host IDs are UUIDs.
+				sql`${approvals.host_id}::text = ${hostId.toLowerCase()}`,
 				eq(approvals.status, 'pending'),
 			),
 		)

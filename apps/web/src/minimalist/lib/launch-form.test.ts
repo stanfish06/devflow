@@ -124,6 +124,19 @@ describe('a draft snapshot', () => {
 		)
 	})
 
+	it.each(['11111111-1111-4111-8111-111111111111', null, undefined])(
+		'preserves the explicit worker GitHub account %s on both reopen and board Start',
+		(githubAccountId) => {
+			const draft = snapshot({ durableWorker: true, githubAccountId })
+			const row = savedRow(draft, null)
+			const { seed } = fromDraftLaunch(row)
+			expect(seed.githubAccountId).toBe(githubAccountId)
+			const input = toStartInput(row, project, { sessionId: 'session', eventId: 'event' })
+			if (githubAccountId === undefined) expect(input.githubAccount).toBeUndefined()
+			else expect(input.githubAccount).toEqual({ id: githubAccountId, explicit: true })
+		},
+	)
+
 	it('opens blank, saying why, when a newer version saved it', () => {
 		const row = savedRow(snapshot(), null)
 		const { seed, error } = fromDraftLaunch({ ...row, draft_launch: { version: 3, prompt: 'From the future' } })

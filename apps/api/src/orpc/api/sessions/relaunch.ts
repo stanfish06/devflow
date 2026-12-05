@@ -3,6 +3,7 @@ import { and, eq } from 'drizzle-orm'
 import { Clock, Effect } from 'effect'
 
 import { getTxId } from '../../../db/get-tx-id'
+import { workerBlocksSession } from '../../../devflow/worker-control'
 import { mapPostgresErrorToResponse } from '../../../effects/services/postgres/error-mapping'
 import { PostgresDb } from '../../../effects/services/postgres/postgres-db.service'
 import {
@@ -31,13 +32,20 @@ export const relaunchSessionProcedure = effectOrpcBaseOrganizationRequired.sessi
 				// Serialize retries so a second click cannot requeue an already queued session.
 				const [session] = yield* tx.query(
 					tx.client
-						.select({ status: sessions.status, coding_agent_session_id: sessions.coding_agent_session_id })
+						.select({
+							task_id: sessions.task_id,
+							status: sessions.status,
+							coding_agent_session_id: sessions.coding_agent_session_id,
+						})
 						.from(sessions)
 						.where(and(eq(sessions.id, sessionId), eq(sessions.organization_id, organizationId)))
 						.limit(1)
 						.for('no key update'),
 				)
 				if (!session) return yield* new ORPCNotFoundError()
+				if (yield* tx.run(() => workerBlocksSession(tx.client, session.task_id, sessionId))) {
+					return yield* new ORPCBadRequestError()
+				}
 				if (
 					(session.status !== 'failed' && session.status !== 'lost') ||
 					session.coding_agent_session_id !== null

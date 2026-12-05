@@ -5,6 +5,7 @@ import { and, eq, sql } from 'drizzle-orm'
 
 import { checkHostModelSettings } from '../../../db/check-host-model-settings'
 import { getTxId } from '../../../db/get-tx-id'
+import { workerBlocksSession } from '../../../devflow/worker-control'
 import { tryEnsureSessionStreamHydrated } from '../../../effects/services/durable-streams/streams'
 import {
 	getSessionAccessControlLevelForClassicProcedure,
@@ -53,6 +54,9 @@ export const continueSessionProcedure = apiBaseOrgRequired.sessions.continue.han
 					throw errors.NOT_FOUND({ data: { message: 'Session not found' } })
 				}
 
+				if (await workerBlocksSession(tx, session.task_id, sessionId)) {
+					throw errors.BAD_REQUEST({ data: { message: 'The worker has stopped. Use its board controls.' } })
+				}
 				// Check status precondition
 				const validStatuses = ['ready_for_input', 'interrupted', 'failed', 'lost']
 				if (!validStatuses.includes(session.status)) {

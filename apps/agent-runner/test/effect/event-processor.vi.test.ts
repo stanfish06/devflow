@@ -68,6 +68,7 @@ async function processEventsWithTestStreamProducer(
 	orpc: SessionORPCClient,
 	closeInputStream?: () => void,
 	interruptState?: InterruptStateService,
+	recoverWorkerTranscriptId?: string,
 ) {
 	const TestWriterLive = Layer.succeed(DurableStreamWriter, {
 		sessionId: session.id,
@@ -97,6 +98,7 @@ async function processEventsWithTestStreamProducer(
 				yield* processClaudeEvents({
 					session,
 					sdkSession,
+					recoverWorkerTranscriptId,
 					closeInputOnResult: closeInputStream !== undefined,
 					interruptState: interruptState ?? (yield* Effect.promise(createInterruptState)),
 				})
@@ -120,6 +122,65 @@ describe('processClaudeEvents', () => {
 			success: true,
 			transactionId: `mock-txid-${Date.now()}`,
 		}))
+	})
+
+	test('signals journal recovery only for the missing worker transcript before execution', async () => {
+		const id = 'worker-native-session'
+		const missing = {
+			type: 'result',
+			subtype: 'error_during_execution',
+			errors: [`No conversation found with session ID: ${id}`],
+		}
+		const run = (events: Parameters<typeof createMockEventIterator>[0], recoveryId?: string) =>
+			processEventsWithTestStreamProducer(
+				createMockEventIterator(events),
+				createTestSession(),
+				mockOrpc as unknown as SessionORPCClient,
+				undefined,
+				undefined,
+				recoveryId,
+			)
+		await expect(run([missing], id)).rejects.toMatchObject({ _tag: 'MissingWorkerTranscript' })
+		expect(mockSessionsUpdate).not.toHaveBeenCalled()
+		await run([missing])
+		await run([{ ...missing, errors: ['Invalid API key'] }], id)
+		await run([{ type: 'system', subtype: 'init', session_id: id, model: 'local' }, missing], id)
+		expect(
+			mockSessionsUpdate.mock.calls.filter(([input]) => (input as { status: string }).status === 'failed'),
+		).toHaveLength(3)
+	})
+
+	test('retains native Bash channels, failure and stable event IDs when the SDK replays a call', async () => {
+		const events = createMockEventIterator([
+			{ type: 'system', subtype: 'init', session_id: 'native', model: 'local' },
+			{
+				type: 'assistant',
+				message: {
+					role: 'assistant',
+					content: [{ type: 'tool_use', id: 'call-1', name: 'Bash', input: { command: 'cat missing' } }],
+				},
+			},
+			{
+				type: 'user',
+				tool_use_result: { stdout: '', stderr: 'file missing', interrupted: false },
+				message: {
+					role: 'user',
+					content: [{ type: 'tool_result', tool_use_id: 'call-1', content: 'file missing', is_error: true }],
+				},
+			},
+		])
+		const session = createTestSession()
+		await processEventsWithTestStreamProducer(events, session, mockOrpc as unknown as SessionORPCClient)
+		await processEventsWithTestStreamProducer(events, session, mockOrpc as unknown as SessionORPCClient)
+		const messages = mockSessionsEventsCreate.mock.calls.map(([input]) => input)
+		expect(messages[0]).toMatchObject({ toolCallId: 'call-1', toolInputJson: { command: 'cat missing' } })
+		expect(messages[1]).toMatchObject({
+			toolResultForId: 'call-1',
+			toolResultContent: 'file missing',
+			toolResultDetails: { status: 'failed', stdout: '', stderr: 'file missing' },
+		})
+		expect(messages[0]?.eventId).not.toBe(messages[1]?.eventId)
+		expect(messages.slice(2)).toEqual(messages.slice(0, 2))
 	})
 
 	test('releases an idle publication worker when the SDK output fails', async () => {
