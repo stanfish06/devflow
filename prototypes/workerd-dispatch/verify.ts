@@ -13,7 +13,7 @@ const modes: Record<string, string> = {
   "--hosted": "hosted", "--claude --hosted": "live-hosted",
 };
 const mode = modes[flags.sort().join(" ")];
-if (!Object.hasOwn(modes, flags.join(" "))) throw new Error("Invalid verifier flags. Supported combinations: " + Object.keys(modes).filter(Boolean).join(", "));
+if (flags.some((flag) => !/^--[a-z-]+$/.test(flag)) || !Object.hasOwn(modes, flags.join(" "))) throw new Error("Invalid verifier flags. Supported combinations: " + Object.keys(modes).filter(Boolean).join(", "));
 const live = ["live-dispatch", "agent-counter", "live-hosted"].includes(mode);
 const claudeSdk = mode === "claude-sdk";
 const codex = mode === "codex" || mode === "live-codex";
@@ -24,6 +24,9 @@ const pat = process.env.DEVFLOW_PAT;
 const repo = join(import.meta.dir, "../..");
 let runnerEnv = process.env;
 
+if ((mode === "live-dispatch" || mode === "agent-counter") && ["docker", "vm"].includes(process.env.DEVFLOW_AGENT_SANDBOX ?? "")) {
+  throw new Error("This verifier runs host Bash against a loopback bridge. Use a runner with the host sandbox.");
+}
 if ((live && !hosted) || checkStack) {
   const status = Bun.spawnSync(["bun", "run", "devflow", "status"], { cwd: repo });
   const output = status.stdout.toString();
@@ -95,7 +98,7 @@ function start(label: string) {
 
 if (codex || claudeSdk) {
   const { verifyCodex } = await import("./verify-codex");
-  await verifyCodex({run, port, start, claudeSdk});
+  await verifyCodex({run, port, start, claudeSdk, live: claudeSdk || mode === "live-codex"});
   process.exit(0);
 }
 

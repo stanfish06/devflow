@@ -5,19 +5,28 @@ export class Job extends DurableObject {
 		const storage = this.ctx.storage
 		const sql = storage.sql
 		sql.exec('CREATE TABLE IF NOT EXISTS numbers(n INTEGER PRIMARY KEY)')
-		sql.exec('CREATE TABLE IF NOT EXISTS reads(last_committed INTEGER)')
+		sql.exec('CREATE TABLE IF NOT EXISTS reads(last_committed INTEGER, turn_id TEXT)')
+		if (
+			!sql
+				.exec('PRAGMA table_info(reads)')
+				.toArray()
+				.some((col) => col.name === 'turn_id')
+		)
+			sql.exec('ALTER TABLE reads ADD COLUMN turn_id TEXT')
 		const last = () => sql.exec('SELECT coalesce(max(n),0) AS n FROM numbers').one().n
 		const path = new URL(request.url).pathname
 		const route = path.split('/').at(-1)
-		const headers = { authorization: 'Bearer ' + this.env.TOKEN }
+		const headers = { authorization: 'Bearer ' + this.env.TOKEN, 'x-job-id': this.env.JOB }
 		if ((route === 'inspect' || route === 'turn') && request.headers.get('authorization') !== headers.authorization)
 			return new Response(null, { status: 401 })
 		if (request.method === 'GET' && (route === 'state' || route === 'inspect')) {
 			if (path.endsWith('/state')) {
-				sql.exec('INSERT INTO reads VALUES (?)', last())
+				if (!this.lease || request.headers.get('x-step-lease') !== this.lease)
+					return new Response(null, { status: 409 })
+				sql.exec('INSERT INTO reads(last_committed,turn_id) VALUES (?,?)', last(), this.turnId)
 				return Response.json({ last_committed: last() })
 			}
-			let thread = await storage.get('thread')
+			const thread = await storage.get('thread')
 			const candidate = thread ?? (await storage.get('candidate'))
 			let transcript = await storage.get('transcript')
 			if (candidate && !transcript && this.env.AGENT === 'claude-sdk') {
@@ -27,13 +36,12 @@ export class Job extends DurableObject {
 				})
 				if (response.ok) {
 					transcript = (await response.json()).transcript
-					thread = candidate
-					await storage.put({ thread, transcript })
 				} else if (response.status !== 404) throw new Error('Transcript lookup failed: ' + response.status)
 			}
 			return Response.json({
 				last: last(),
 				thread,
+				candidate,
 				transcript,
 				reads: sql.exec('SELECT * FROM reads').toArray(),
 			})
@@ -58,10 +66,17 @@ export class Job extends DurableObject {
 		let removeDeadline
 		try {
 			const body = await request.json().catch(() => null)
-			if (!body || typeof body.message !== 'string' || typeof body.lease !== 'string' || !body.lease)
+			if (
+				!body ||
+				typeof body.message !== 'string' ||
+				typeof body.lease !== 'string' ||
+				!body.lease ||
+				!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(body.turnId)
+			)
 				return new Response(null, { status: 400 })
 			const { message } = body
 			this.lease = body.lease
+			this.turnId = body.turnId
 			if (this.env.AGENT === 'claude-sdk') {
 				const prior = await storage.get('thread')
 				const session = prior ?? this.env.SDK_SESSION
@@ -77,7 +92,7 @@ export class Job extends DurableObject {
 					method: 'POST',
 					headers,
 					signal: AbortSignal.timeout(85000),
-					body: JSON.stringify({ session, message, resume: lookup.ok }),
+					body: JSON.stringify({ session, message, resume: lookup.ok, turnId: this.turnId }),
 				})
 				if (!response.ok) throw new Error(await response.text())
 				const result = await response.json()
@@ -135,7 +150,11 @@ export class Job extends DurableObject {
 			})
 			ws.send(JSON.stringify({ method: 'initialized' }))
 			const prior = await storage.get('thread')
-			const settings = { approvalPolicy: 'never', sandbox: 'workspace-write' }
+			const settings = {
+				approvalPolicy: 'never',
+				sandbox: 'workspace-write',
+				config: { 'shell_environment_policy.set': { DEVFLOW_COUNTER_LEASE_FILE: 'lease-' + this.turnId } },
+			}
 			const { thread } = prior
 				? await rpc('thread/resume', { threadId: prior, ...settings })
 				: await rpc('thread/start', settings)
@@ -161,7 +180,7 @@ export class Job extends DurableObject {
 export default {
 	fetch(request, env) {
 		const match = /^\/jobs\/([\w-]+)\/(inspect|state|commit|turn)$/.exec(new URL(request.url).pathname)
-		if (!match) return new Response(null, { status: 404 })
+		if (!match || match[1] !== env.JOB) return new Response(null, { status: 404 })
 		return env.JOBS.getByName(match[1]).fetch(request)
 	},
 }

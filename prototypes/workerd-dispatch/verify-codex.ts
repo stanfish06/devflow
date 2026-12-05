@@ -2,32 +2,47 @@ import { equal, ok } from 'node:assert/strict'
 import { type ChildProcess, spawn } from 'node:child_process'
 import { randomInt } from 'node:crypto'
 import { openSync, closeSync } from 'node:fs'
-import { mkdir } from 'node:fs/promises'
+import { mkdir, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 import { $ } from 'bun'
 
-type Options = { run: string; port: string; claudeSdk?: boolean; start: (label: string) => Bun.Subprocess }
+import { transcriptRecords } from './transcript-records'
+
+type Options = {
+	run: string
+	port: string
+	claudeSdk?: boolean
+	live: boolean
+	start: (label: string) => Bun.Subprocess
+}
 function messageText(content: unknown): string {
 	if (typeof content === 'string') return content
 	if (!Array.isArray(content)) return ''
 	return content.map((part) => (typeof part?.text === 'string' ? part.text : '')).join('')
 }
 
-export async function verifyCodex({ run, port, start, claudeSdk = false }: Options) {
-	const endpoint = `http://127.0.0.1:${port}/jobs/${crypto.randomUUID()}`
-	const live = claudeSdk || process.argv.includes('--live')
+export async function verifyCodex({ run, port, start, claudeSdk = false, live }: Options) {
+	const jobId = crypto.randomUUID()
+	const endpoint = `http://127.0.0.1:${port}/jobs/${jobId}`
 	const agentName = claudeSdk ? 'Claude SDK' : 'Codex'
 	const home = join(run, 'codex-home')
 	if (!live) await mkdir(home)
 	const script = join(run, 'count.sh')
-	const leaseFile = join(run, 'commit-lease')
+	const readState = join(run, 'read-state.sh')
+	await Bun.write(
+		readState,
+		`set -eu
+lease=$(< "$DEVFLOW_COUNTER_LEASE_FILE")
+curl -H @- -fsS --max-time 2 "$1/state" <<< "X-Step-Lease: $lease"
+`,
+	)
 	await Bun.write(
 		script,
 		`set -eu
 [[ $# == 2 && $1 =~ ^([1-9][0-9]?|100)$ ]] || exit 2
-lease=$(< ${$.escape(leaseFile)})
+lease=$(< "$DEVFLOW_COUNTER_LEASE_FILE")
 for ((i=10#$1;i<=100;i++)); do
   curl -H @- -fsS --max-time 2 -X PUT -d "$i" "$2/commit" <<< "X-Step-Lease: $lease"
   echo
@@ -39,8 +54,31 @@ done
 	const token = crypto.randomUUID()
 	const session = crypto.randomUUID()
 	const headers = { authorization: 'Bearer ' + token }
-	const initial = `Count from 1 through 100. Check ${endpoint}/state with curl, then run bash ${$.escape(script)} START ${endpoint} using the next number. On interruption wait for resume.`
+	const initial = `Count from 1 through 100. Check state with bash ${$.escape(readState)} ${endpoint}, then run bash ${$.escape(script)} START ${endpoint} using the next number. On interruption wait for resume.`
 	let restoredInput = false
+	const firstTurn = crypto.randomUUID()
+	// Dispatch a first-turn shell now, then release it after the recovered agent reads its checkpoint.
+	const delayed = live
+		? undefined
+		: Bun.spawn(
+				[
+					'bash',
+					'-ec',
+					`read -r next
+lease=$(< "$DEVFLOW_COUNTER_LEASE_FILE")
+curl -sS --max-time 2 -H @- -o /dev/null -w '%{http_code}' -X PUT -d "$next" "$1/commit" <<< "X-Step-Lease: $lease"`,
+					'delayed-commit',
+					endpoint,
+				],
+				{
+					cwd: run,
+					env: { ...process.env, DEVFLOW_COUNTER_LEASE_FILE: join(run, 'lease-' + firstTurn) },
+					stdin: 'pipe',
+					stdout: 'pipe',
+					stderr: 'pipe',
+				},
+			)
+	let staleRejected = false
 	// A local Responses API fixture substitutes for inference only. Codex executes the shell tool.
 	let server:
 		| {
@@ -50,6 +88,8 @@ done
 				kill(signal?: NodeJS.Signals): unknown
 		  }
 		| undefined
+	let spawnError: Error | undefined
+	let failed = false
 	let worker: Bun.Subprocess | undefined
 	let provider: ReturnType<typeof Bun.serve> | undefined
 	try {
@@ -71,11 +111,18 @@ done
 						const state =
 							latest.type === 'function_call_output' &&
 							String(latest.output).match(/"last_committed"\s*:\s*(\d+)/)
+						if (resumed && state && delayed && !staleRejected) {
+							delayed.stdin.write(String(Number(state[1]) + 1) + '\n')
+							delayed.stdin.end()
+							equal(await delayed.exited, 0)
+							equal(await new Response(delayed.stdout).text(), '409', 'Previous turn used the new lease')
+							staleRejected = true
+						}
 						const command = state
 							? `bash ${$.escape(script)} ${Number(state[1]) + 1} ${endpoint}`
 							: latest.type === 'function_call_output'
 								? null
-								: `curl -fsS ${endpoint}/state`
+								: `bash ${$.escape(readState)} ${endpoint}`
 						const id = crypto.randomUUID()
 						const item = command
 							? {
@@ -126,7 +173,7 @@ done
 				.replace('RUNNER_PORT', String(rpcPort))
 				.replace(
 					'bindings = [',
-					`bindings = [(name = "TOKEN", text = "${token}"), (name = "SDK_SESSION", text = "${session}"), (name = "AGENT", text = "${claudeSdk ? 'claude-sdk' : 'codex'}"),`,
+					`bindings = [(name = "JOB", text = "${jobId}"), (name = "TOKEN", text = "${token}"), (name = "SDK_SESSION", text = "${session}"), (name = "AGENT", text = "${claudeSdk ? 'claude-sdk' : 'codex'}"),`,
 				),
 		)
 		// The managed daemon may be newer than the standalone CLI on PATH.
@@ -143,16 +190,24 @@ done
 				try {
 					proc = spawn(process.execPath, [join(import.meta.dir, 'claude-sdk-host.ts'), String(rpcPort)], {
 						cwd: run,
-						env: { ...process.env, PROTOTYPE_SDK_SESSION: session, PROTOTYPE_TOKEN: token },
+						env: {
+							...process.env,
+							PROTOTYPE_SDK_SESSION: session,
+							PROTOTYPE_TOKEN: token,
+							PROTOTYPE_JOB: jobId,
+						},
 						detached: true,
 						stdio: ['ignore', log, log],
 					})
 				} finally {
 					closeSync(log)
 				}
-				const exited = new Promise<void>((resolve, reject) => {
+				const exited = new Promise<void>((resolve) => {
 					proc.once('exit', () => resolve())
-					proc.once('error', reject)
+					proc.once('error', (error) => {
+						spawnError = error
+						resolve()
+					})
 				})
 				return {
 					get exitCode() {
@@ -195,7 +250,14 @@ done
 		}
 		async function ready() {
 			for (let i = 0; i < 100; i++) {
-				if (server?.exitCode !== null || worker?.exitCode !== null) throw new Error('Startup failed: ' + run)
+				if (spawnError) throw spawnError
+				if (
+					server?.exitCode !== null ||
+					server?.signalCode !== null ||
+					worker?.exitCode !== null ||
+					worker?.signalCode !== null
+				)
+					throw new Error('Startup failed: ' + run)
 				try {
 					const s = await Bun.connect({
 						hostname: '127.0.0.1',
@@ -210,13 +272,12 @@ done
 			}
 			throw new Error('Startup timeout')
 		}
-		async function turn(message: string) {
-			const lease = crypto.randomUUID()
-			await Bun.write(leaseFile, lease)
+		async function turn(message: string, turnId: string, lease: string) {
+			await writeFile(join(run, 'lease-' + turnId), lease, { flag: 'wx', mode: 0o600 })
 			const response = await fetch(endpoint + '/turn', {
 				headers,
 				method: 'POST',
-				body: JSON.stringify({ message, lease }),
+				body: JSON.stringify({ message, lease, turnId }),
 				signal: AbortSignal.timeout(90000),
 			})
 			if (!response.ok) throw new Error(await response.text())
@@ -225,7 +286,7 @@ done
 		await ready()
 		let ended = false,
 			reason = ''
-		const first = turn(initial)
+		const first = turn(initial, firstTurn, crypto.randomUUID())
 			.catch((e) => {
 				reason = String(e)
 			})
@@ -274,28 +335,30 @@ done
 		worker = start('second')
 		const before = await ready()
 		await Bun.write(join(run, 'before-resume.json'), JSON.stringify(before, null, 2))
-		const result = await turn('resume')
-		equal(result.thread, before.thread)
+		const secondTurn = crypto.randomUUID()
+		const result = await turn('resume', secondTurn, crypto.randomUUID())
+		equal(result.thread, before.thread ?? before.candidate)
 		const after = await inspect()
 		equal(after.last, 100)
-		if (!live) ok(restoredInput, 'Native Codex must restore the first instruction into model input')
+		if (!live) {
+			ok(restoredInput, 'Native Codex must restore the first instruction into model input')
+			ok(staleRejected, 'The delayed first-turn shell must fail to commit the next valid number')
+		}
 		ok(
 			after.reads
 				.slice(before.reads.length)
-				.some((read: { last_committed: number }) => read.last_committed === before.last),
+				.some(
+					(read: { last_committed: number; turn_id: string }) =>
+						read.turn_id === secondTurn && read.last_committed === before.last,
+				),
 		)
 		await Bun.write(join(run, 'after-resume.json'), JSON.stringify(after, null, 2))
 		const transcript = await Bun.file(after.transcript).text()
-		const messages = transcript
-			.trim()
-			.split('\n')
-			.map((line) => JSON.parse(line))
-			.flatMap((row) => {
-				if (row.type === 'user') return [messageText(row.message?.content)]
-				if (row.type === 'response_item' && row.payload?.role === 'user')
-					return [messageText(row.payload.content)]
-				return []
-			})
+		const messages = [...transcriptRecords(transcript)].flatMap((row) => {
+			if (row.type === 'user' && !row.isMeta) return [messageText(row.message?.content)]
+			if (row.type === 'response_item' && row.payload?.role === 'user') return [messageText(row.payload.content)]
+			return []
+		})
 		ok(
 			messages.some((text) => text.includes(initial)),
 			'Missing original task from native transcript',
@@ -307,9 +370,19 @@ done
 			console.log(evidence.stdout.toString().trimEnd())
 		}
 		console.log(`Reopened native ${agentName} session ${result.thread}; state read ${before.last}; finished 100.`)
+	} catch (error) {
+		failed = true
+		throw error
 	} finally {
-		for (const proc of [server, worker]) if (proc && proc.exitCode === null && proc.signalCode === null) proc.kill()
-		await Promise.all([server?.exited, worker?.exited])
-		await provider?.stop(true)
+		const cleanup = await Promise.allSettled([
+			provider?.stop(true),
+			...[server, worker, delayed].map(async (proc) => {
+				if (!proc) return
+				if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL')
+				await proc.exited
+			}),
+		])
+		const failure = cleanup.find((outcome) => outcome.status === 'rejected')
+		if (failure && !failed) throw failure.reason
 	}
 }

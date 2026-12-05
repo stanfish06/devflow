@@ -15,7 +15,9 @@ const sessionId = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i
 
 const owned = process.env.PROTOTYPE_SDK_SESSION
 const token = process.env.PROTOTYPE_TOKEN
-if (!owned || !sessionId.test(owned) || !token) throw new Error('Missing run-specific SDK session or host token')
+const jobId = process.env.PROTOTYPE_JOB
+if (!owned || !sessionId.test(owned) || !token || !jobId || !sessionId.test(jobId))
+	throw new Error('Missing run-specific SDK session or host token')
 
 Bun.serve({
 	hostname: '127.0.0.1',
@@ -23,6 +25,7 @@ Bun.serve({
 	idleTimeout: 150,
 	async fetch(request) {
 		if (request.headers.get('authorization') !== 'Bearer ' + token) return new Response(null, { status: 401 })
+		if (request.headers.get('x-job-id') !== jobId) return new Response(null, { status: 404 })
 		const path = new URL(request.url).pathname
 		if (request.method === 'GET' && path.startsWith('/transcripts/')) {
 			const id = path.slice('/transcripts/'.length)
@@ -37,8 +40,14 @@ Bun.serve({
 		if (request.method !== 'POST' || path !== '/turn') return new Response(null, { status: 404 })
 		const body = await request.json().catch(() => null)
 		if (!body || typeof body !== 'object') return new Response('Invalid SDK turn', { status: 400 })
-		const { session, message, resume } = body
-		if (typeof message !== 'string' || session !== owned || typeof resume !== 'boolean') {
+		const { session, message, resume, turnId } = body
+		if (
+			typeof message !== 'string' ||
+			session !== owned ||
+			typeof resume !== 'boolean' ||
+			typeof turnId !== 'string' ||
+			!sessionId.test(turnId)
+		) {
 			return new Response('Invalid SDK turn', { status: 400 })
 		}
 		const abortController = new AbortController()
@@ -49,6 +58,11 @@ Bun.serve({
 			options: {
 				abortController,
 				cwd: process.cwd(),
+				env: {
+					...process.env,
+					DEVFLOW_COUNTER_LEASE_FILE: join(process.cwd(), 'lease-' + turnId),
+					PROTOTYPE_TOKEN: undefined,
+				},
 				model: process.env.DEVFLOW_CLAUDE_MODEL ?? 'haiku',
 				pathToClaudeCodeExecutable: executable,
 				resume: resume ? session : undefined,

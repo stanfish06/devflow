@@ -12,11 +12,23 @@ export class Job extends DurableObject {
 		this.sql = ctx.storage.sql
 		this.sql.exec('CREATE TABLE IF NOT EXISTS transcript (seq INTEGER PRIMARY KEY, role TEXT, body TEXT)')
 		this.sql.exec('CREATE TABLE IF NOT EXISTS numbers (n INTEGER PRIMARY KEY, call_id TEXT NOT NULL)')
-		this.sql.exec('CREATE TABLE IF NOT EXISTS pending (call_id TEXT PRIMARY KEY)')
+		this.sql.exec('CREATE TABLE IF NOT EXISTS pending (call_id TEXT PRIMARY KEY, start_n INTEGER, end_n INTEGER)')
+		if (
+			!this.sql
+				.exec('PRAGMA table_info(pending)')
+				.toArray()
+				.some((field) => field.name === 'end_n')
+		) {
+			this.sql.exec('ALTER TABLE pending ADD COLUMN start_n INTEGER')
+			this.sql.exec('ALTER TABLE pending ADD COLUMN end_n INTEGER')
+		}
 		this.busy = false
 		ctx.storage.transactionSync(() => {
-			for (const { call_id } of this.sql.exec('SELECT call_id FROM pending').toArray()) {
-				this.append('tool', { call_id, status: 'interrupted' })
+			for (const call of this.sql.exec('SELECT * FROM pending').toArray()) {
+				this.append('tool', {
+					call_id: call.call_id,
+					status: this.rangeComplete(call) ? 'completed' : 'interrupted',
+				})
 			}
 			this.sql.exec('DELETE FROM pending')
 		})
@@ -37,6 +49,41 @@ export class Job extends DurableObject {
 		return this.sql.exec('SELECT coalesce(max(n),0) AS n FROM numbers').one().n
 	}
 
+	rangeComplete({ call_id, start_n, end_n }) {
+		const { total } = this.sql
+			.exec(
+				'SELECT count(*) AS total FROM numbers WHERE call_id=? AND n BETWEEN ? AND ?',
+				call_id,
+				start_n,
+				end_n,
+			)
+			.one()
+		return Number.isSafeInteger(start_n) && Number.isSafeInteger(end_n) && total === end_n - start_n + 1
+	}
+
+	async reconcile(job, call) {
+		const { call_id, start_n, end_n } = call
+		for (let attempt = 0; attempt < 2; attempt++) {
+			let response
+			try {
+				response = await this.env.RUNNER.fetch('http://host/count', {
+					method: 'POST',
+					headers: { authorization: 'Bearer ' + this.env.TOKEN },
+					body: JSON.stringify({ job, call_id, start: start_n, end: end_n }),
+				})
+			} catch {
+				if (!this.rangeComplete(call)) continue
+			}
+			const status = this.rangeComplete(call) ? 'completed' : response?.ok ? 'interrupted' : 'failed'
+			this.ctx.storage.transactionSync(() => {
+				this.append('tool', { call_id, status })
+				this.sql.exec('DELETE FROM pending WHERE call_id=?', call_id)
+			})
+			return true
+		}
+		return false
+	}
+
 	async fetch(request) {
 		const url = new URL(request.url)
 		if (request.headers.get('authorization') !== 'Bearer ' + this.env.TOKEN)
@@ -55,7 +102,9 @@ export class Job extends DurableObject {
 		if (route === 'commit' && request.method === 'PUT') {
 			const n = Number(await request.text())
 			if (
-				!this.sql.exec('SELECT 1 FROM pending WHERE call_id=?', call).toArray().length ||
+				!this.sql
+					.exec('SELECT 1 FROM pending WHERE call_id=? AND ? BETWEEN start_n AND end_n', call, n)
+					.toArray().length ||
 				!Number.isSafeInteger(n) ||
 				n !== this.last() + 1
 			)
@@ -68,6 +117,10 @@ export class Job extends DurableObject {
 		if (this.busy) return new Response(null, { status: 409 })
 		this.busy = true
 		try {
+			for (const call of this.sql.exec('SELECT * FROM pending').toArray()) {
+				if (!(await this.reconcile(job, call)))
+					return new Response('Count acknowledgement pending', { status: 503 })
+			}
 			this.append('user', message)
 			for (let step = 0; step < 6; step++) {
 				const reply = await this.env.RUNNER.fetch('http://host/model', {
@@ -78,9 +131,20 @@ export class Job extends DurableObject {
 				if (!reply.ok) throw new Error(await reply.text())
 				const action = await reply.json()
 				const call_id = crypto.randomUUID()
+				const validRange =
+					action.start === this.last() + 1 &&
+					Number.isSafeInteger(action.end) &&
+					action.start <= action.end &&
+					action.end <= 10000
 				this.ctx.storage.transactionSync(() => {
 					this.append('assistant', { ...action, call_id })
-					if (action.tool === 'count') this.sql.exec('INSERT INTO pending VALUES (?)', call_id)
+					if (action.tool === 'count' && validRange)
+						this.sql.exec(
+							'INSERT INTO pending(call_id,start_n,end_n) VALUES (?,?,?)',
+							call_id,
+							action.start,
+							action.end,
+						)
 				})
 				if (action.tool === 'finish') return Response.json({ last: this.last() })
 				if (action.tool === 'read_state') {
@@ -88,28 +152,12 @@ export class Job extends DurableObject {
 					continue
 				}
 				if (action.tool !== 'count') throw new Error('Unknown tool')
-				let status = 'invalid range'
-				if (
-					action.start === this.last() + 1 &&
-					Number.isSafeInteger(action.end) &&
-					action.start <= action.end &&
-					action.end <= 10000
-				) {
-					try {
-						const response = await this.env.RUNNER.fetch('http://host/count', {
-							method: 'POST',
-							headers: { authorization: 'Bearer ' + this.env.TOKEN },
-							body: JSON.stringify({ job, call_id, start: action.start, end: action.end }),
-						})
-						status = response.ok ? 'completed' : 'failed'
-					} catch {
-						status = 'interrupted'
-					}
+				if (!validRange) {
+					this.append('tool', { call_id, status: 'invalid range' })
+					continue
 				}
-				this.ctx.storage.transactionSync(() => {
-					this.append('tool', { call_id, status })
-					this.sql.exec('DELETE FROM pending WHERE call_id=?', call_id)
-				})
+				if (!(await this.reconcile(job, { call_id, start_n: action.start, end_n: action.end })))
+					return new Response('Count acknowledgement pending', { status: 503 })
 			}
 			throw new Error('Exceeded model decision limit')
 		} finally {

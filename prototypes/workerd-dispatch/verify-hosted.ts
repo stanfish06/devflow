@@ -19,6 +19,7 @@ export async function verifyHosted({ run, port, live, start }: Options) {
 	const token = crypto.randomUUID()
 	const headers = { Authorization: 'Bearer ' + token }
 	function host() {
+		const counts = new Map<string, { start: number; end: number; exited: Promise<number> }>()
 		return Bun.serve({
 			hostname: '127.0.0.1',
 			port: 0,
@@ -43,6 +44,12 @@ export async function verifyHosted({ run, port, live, start }: Options) {
 						body.end > 10000
 					)
 						return new Response(null, { status: 400 })
+					const prior = counts.get(body.call_id)
+					if (prior) {
+						if (prior.start !== body.start || prior.end !== body.end)
+							return new Response(null, { status: 409 })
+						return new Response(null, { status: (await prior.exited) === 0 ? 200 : 502 })
+					}
 					const counter = Bun.spawn(
 						[
 							'bash',
@@ -63,6 +70,7 @@ export async function verifyHosted({ run, port, live, start }: Options) {
 							stderr: Bun.file(join(run, body.call_id + '.stderr')),
 						},
 					)
+					counts.set(body.call_id, { start: body.start, end: body.end, exited: counter.exited })
 					child = counter
 					processes.add(counter)
 					const childCode = await counter.exited
@@ -73,7 +81,8 @@ export async function verifyHosted({ run, port, live, start }: Options) {
 				const history: Entry[] = body.history
 				if (!live) {
 					const last = history.at(-1)
-					if (last?.role === 'user') return Response.json({ tool: 'read_state' })
+					if (last?.role === 'user' || (last?.role === 'tool' && last.content.status === 'interrupted'))
+						return Response.json({ tool: 'read_state' })
 					if (last?.role === 'tool' && last.content.status === 'completed')
 						return Response.json({ tool: 'finish' })
 					if (last?.role !== 'tool' || typeof last.content.last_committed !== 'number')
