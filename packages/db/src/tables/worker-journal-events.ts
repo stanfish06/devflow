@@ -1,4 +1,3 @@
-import { sql } from 'drizzle-orm'
 import { index, pgTable, text, timestamp, uuid } from 'drizzle-orm/pg-core'
 
 import { conversationEvents } from './conversation-events'
@@ -14,13 +13,9 @@ export const workerJournalEvents = pgTable(
 		session_id: uuid()
 			.notNull()
 			.references(() => sessions.id, { onDelete: 'cascade' }),
-		// JSON text preserves escaped NULs, which PostgreSQL jsonb cannot represent.
-		payload: text().notNull(),
+		// Native JSON text preserves escaped NULs. API-authored events are already complete in conversation_events.
+		payload: text(),
 		delivered_at: timestamp({ withTimezone: true }),
 	},
-	(t) => [
-		index('worker_journal_pending_idx')
-			.on(t.session_id)
-			.where(sql`${t.delivered_at} IS NULL`),
-	],
+	(t) => [index('worker_journal_session_delivery_idx').on(t.session_id, t.delivered_at)],
 )

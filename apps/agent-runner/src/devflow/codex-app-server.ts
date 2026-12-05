@@ -70,6 +70,7 @@ import { syncShellCreatedArtifacts } from '@/lib/artifact-sync-utils'
 import { normalizePath } from '@/lib/utils'
 import { isInGitWorktree } from '@/lib/workspace/detect-worktree'
 import logger from '@/logger'
+import { WorkerRunId, workerRunContext } from '@/orpc/worker-run'
 import { ensureRpiPluginOnDisk } from '@/plugins/ensure-plugin'
 
 import { codexWorkerTool, codexWorkerToolSpecs } from './codex-worker-tools'
@@ -187,8 +188,8 @@ export class AppServerClient {
 		})
 	}
 
-	onNotification(handler: (method: string, params: Record<string, JsonValue>) => void): void {
-		this.notificationHandler = handler
+	onNotification(generation: string, handler: (method: string, params: Record<string, JsonValue>) => void): void {
+		this.notificationHandler = (method, params) => workerRunContext.run(generation, handler, method, params)
 	}
 
 	onExit(handler: (error: Error) => void): void {
@@ -203,8 +204,11 @@ export class AppServerClient {
 		this.requestHandler = null
 	}
 
-	onRequest(handler: (method: string, params: Record<string, JsonValue>) => Promise<JsonValue>): void {
-		this.requestHandler = handler
+	onRequest(
+		generation: string,
+		handler: (method: string, params: Record<string, JsonValue>) => Promise<JsonValue>,
+	): void {
+		this.requestHandler = (method, params) => workerRunContext.run(generation, handler, method, params)
 	}
 
 	request(method: string, params: Record<string, JsonValue>): Promise<RpcMessage['result']> {
@@ -623,7 +627,9 @@ export async function executeCodexAppServer(
 	const sandboxTask = session.task_id
 		? await waitForTaskSandbox((id) => services.collections.tasks.get(id), session.task_id)
 		: null
-	const projectId = session.task_id ? services.collections.tasks.get(session.task_id)?.project_id : null
+	const taskRecord = session.task_id ? services.collections.tasks.get(session.task_id) : undefined
+	const projectTools = Boolean(session.worker_run_id || taskRecord?.project_id)
+	const generation = session.worker_run_id ?? session.id
 	const sandbox = sessionSandbox(sandboxTask)
 	const inVm = isVmSandbox(sandbox)
 	const continuing = resumeSessionId !== undefined
@@ -705,14 +711,14 @@ export async function executeCodexAppServer(
 
 	// Approvals go through devflow's approval rows, so the UI's approval card works unchanged.
 	const abort = new AbortController()
-	client.onRequest(async (method, params) => {
+	client.onRequest(generation, async (method, params) => {
 		const itemId = String(params.itemId ?? '')
 		// Every browser tool is allowed, so its calls never ask for approval.
 		if (method === 'item/tool/call') {
 			if (isCodexBrowserTool(params.tool)) return callBrowserTool(params.tool, params.arguments)
 			const spec = codexWorkerTool(params.tool)
 			if (spec) {
-				if (!projectId) return codexToolFailure('Worker tools require a project task.')
+				if (!projectTools) return codexToolFailure('Worker tools require a project task.')
 				const callId = params.callId
 				if (typeof callId !== 'string' || !callId)
 					return codexToolFailure('Worker request is missing its native call ID.')
@@ -738,7 +744,7 @@ export async function executeCodexAppServer(
 								cwd,
 								signal: abort.signal,
 								toolUseID: callId,
-							}),
+							}).pipe(Effect.provideService(WorkerRunId, generation)),
 						)
 						if (approval.behavior === 'deny') throw new Error(approval.message)
 					}
@@ -769,7 +775,7 @@ export async function executeCodexAppServer(
 					cwd,
 					signal: abort.signal,
 					toolUseID: itemId,
-				}),
+				}).pipe(Effect.provideService(WorkerRunId, generation)),
 			)
 			return { decision: result.behavior === 'allow' ? 'accept' : 'decline' }
 		}
@@ -782,7 +788,7 @@ export async function executeCodexAppServer(
 					cwd,
 					signal: abort.signal,
 					toolUseID: itemId,
-				}),
+				}).pipe(Effect.provideService(WorkerRunId, generation)),
 			)
 			return { decision: result.behavior === 'allow' ? 'accept' : 'decline' }
 		}
@@ -825,7 +831,7 @@ export async function executeCodexAppServer(
 		startedCommands.set(id, write)
 		return write
 	}
-	client.onNotification((method, params) => {
+	client.onNotification(generation, (method, params) => {
 		if (method === 'turn/completed') {
 			resolveTurn((params.turn ?? {}) as Record<string, JsonValue>)
 			return
@@ -964,6 +970,7 @@ export async function executeCodexAppServer(
 		if (slot.wasCancelled()) return
 		unsubscribeInterrupt = subscribeToSessionInterrupt({
 			sessionId: session.id,
+			workerRunId: session.worker_run_id,
 			interruptState,
 			eventIterator: { interrupt: interruptTurn },
 			closeInputStream: undefined,
@@ -1000,13 +1007,14 @@ export async function executeCodexAppServer(
 				} catch (error) {
 					const task = session.task_id ? services.collections.tasks.get(session.task_id) : undefined
 					if (
-						task?.worker_session_id !== session.id ||
+						(!session.worker_run_id && task?.worker_session_id !== session.id) ||
 						!(error instanceof Error) ||
 						error.message !== `no rollout found for thread id ${threadId}`
 					)
 						throw error
 					prompt = (await orpc.workers.recoveryContext({ sessionId: session.id })).prompt
-					if (await Effect.runPromise(interruptState.wasInterrupted)) return
+					if (await Effect.runPromise(interruptState.wasInterrupted))
+						throw new Error('Codex worker recovery was interrupted')
 					logger.info({ sessionId: session.id, threadId }, 'Restoring Codex worker from its journal')
 					threadId = ''
 				}
@@ -1014,7 +1022,7 @@ export async function executeCodexAppServer(
 			if (!threadId) {
 				// Undefined is left out of the request.
 				const dynamicTools = browserEnabled ? toDynamicTools() : []
-				if (projectId) dynamicTools.push(...codexWorkerToolSpecs())
+				if (projectTools) dynamicTools.push(...codexWorkerToolSpecs())
 				const started = (await client.request('thread/start', {
 					...threadSettings,
 					dynamicTools: dynamicTools.length ? dynamicTools : undefined,
@@ -1073,8 +1081,8 @@ export async function executeCodexAppServer(
 		if (slot.wasCancelled()) return
 		if (
 			writeFailure &&
-			session.task_id &&
-			services.collections.tasks.get(session.task_id)?.worker_session_id === session.id
+			(session.worker_run_id ||
+				(session.task_id && services.collections.tasks.get(session.task_id)?.worker_session_id === session.id))
 		)
 			throw writeFailure.cause
 		if (!(await Effect.runPromise(interruptState.wasInterrupted))) {

@@ -1,6 +1,8 @@
 import { Effect } from 'effect'
 import { describe, expect, it, vi } from 'vitest'
 
+import { WorkerRunId, workerRunContext } from '@/orpc/worker-run'
+
 import { DaemonApiLive } from '../../src/effects/services/daemon-api/daemon-api.layer'
 import { DaemonApi } from '../../src/effects/services/daemon-api/daemon-api.service'
 import { createMockORPCClient } from '../mocks/orpc-client.mock'
@@ -43,6 +45,24 @@ describe('DaemonApi', () => {
 		const [first, second] = create.mock.calls
 		expect(first![0].eventId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7/)
 		expect(first![0]).toEqual(second![0])
+	})
+
+	it('uses the captured worker generation for approval creation outside the launch context', async () => {
+		const gen = crypto.randomUUID()
+		const create = vi.fn(async () => ({ approvalId: workerRunContext.getStore() }))
+		const client = createMockORPCClient({ approvals: { create } })
+		const result = await workerRunContext.run('unrelated', () =>
+			Effect.runPromise(
+				Effect.gen(function* () {
+					return yield* (yield* DaemonApi).createApproval({
+						sessionId: crypto.randomUUID(),
+						toolName: 'Bash',
+						toolInput: { command: 'pwd' },
+					})
+				}).pipe(Effect.provideService(WorkerRunId, gen), Effect.provide(DaemonApiLive(client))),
+			),
+		)
+		expect(result.approvalId).toBe(gen)
 	})
 
 	it('passes the server conflict message and code through the worker effect', async () => {

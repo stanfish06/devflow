@@ -200,11 +200,14 @@ export function BoardPage({ layout, onLayout }: { layout: BoardLayout; onLayout:
 	const { recent: rows, isReady } = useTaskTree(false, scope)
 	const navigate = useNavigate()
 	const { closeSidebarOnNarrow } = useUi()
-	const onOpen = ({ task }: TaskRow) => {
+	const onOpen = ({ task, sessions }: TaskRow) => {
 		closeSidebarOnNarrow()
 		// A draft has no thread yet: it opens in the composer it was written in, to edit or Start.
 		if (task.is_draft) void navigate({ to: '/', search: { task: task.id } })
-		else if (task.worker_session_id)
+		else if (
+			task.worker_session_id &&
+			sessions.some((session) => session.id === task.worker_session_id && !session.archived)
+		)
 			void navigate({
 				to: '/tasks/$taskId',
 				params: { taskId: task.id },

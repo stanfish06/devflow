@@ -31,6 +31,7 @@ import { DraftMark } from '@/minimalist/components/TaskItem'
 import { TASK_STATUS_META } from '@/minimalist/components/TaskStatusIcon'
 import { WiredTaskNavigation } from '@/minimalist/components/WiredTaskNavigation'
 import { withAttachments } from '@/minimalist/lib/attachments'
+import { useStoredTarget } from '@/minimalist/lib/comment-drafts'
 import {
 	DAEMON_START_COMMAND,
 	useHosts,
@@ -51,6 +52,7 @@ import {
 	resolveGithubAccount,
 	useGithubAccounts,
 } from '@/minimalist/lib/github-accounts'
+import type { StartTaskInput } from '@/minimalist/lib/launch'
 import {
 	defaultTarget,
 	ensureRepositorySources,
@@ -142,11 +144,23 @@ function LaunchPage({
 	const durableWorker = mode === 'new' ? Boolean(worker) : openedWorkerDraft
 	// A draft opens with what it saved, read once: later syncs of the row never overwrite the editor.
 	const [opened] = useState(() => (mode === 'draft' && existing.task ? fromDraftLaunch(existing.task) : null))
-	const [ids] = useState(() => ({
-		taskId: mode === 'draft' && existing.task ? existing.task.id : uuidv7(),
-		sessionId: uuidv7(),
-		eventId: uuidv7(),
-	}))
+	const [pendingWorker, setPendingWorker] = useStoredTarget<StartTaskInput['ids']>(
+		`devflow:worker-launch:${existingTaskId ?? projectId ?? 'board'}`,
+	)
+	const [ids] = useState(() => {
+		if (
+			durableWorker &&
+			typeof pendingWorker?.taskId === 'string' &&
+			typeof pendingWorker?.sessionId === 'string' &&
+			typeof pendingWorker?.eventId === 'string'
+		)
+			return pendingWorker
+		return {
+			taskId: mode === 'draft' && existing.task ? existing.task.id : uuidv7(),
+			sessionId: uuidv7(),
+			eventId: uuidv7(),
+		}
+	})
 	const form = useLaunchForm({
 		seed: opened?.seed ?? null,
 		textKey: durableWorker ? `new-worker:${projectId ?? 'board'}` : newTaskDraftKey(existingTaskId),
@@ -389,6 +403,8 @@ function LaunchPage({
 			if (!workspace || !snapshot) throw new Error('project not loaded')
 			// A draft starts in place, with what's on screen, and keeps its column; a new task takes
 			// the column it was created from, and the account picked for it.
+			// Keep the request IDs if the server commits but the browser loses the reply.
+			if (durableWorker) setPendingWorker(ids)
 			await startTask(
 				api,
 				launchInput({
@@ -400,6 +416,7 @@ function LaunchPage({
 					githubAccount: mode === 'new' ? { id: pickOf(account), explicit: accountPick !== null } : undefined,
 				}),
 			)
+			if (durableWorker) setPendingWorker(null)
 			if (mode === 'new') {
 				rememberSettings(settings)
 				form.setText('')
@@ -437,6 +454,7 @@ function LaunchPage({
 		setLaunching(true)
 		try {
 			const saved = await saveNewDraft(snapshot)
+			if (durableWorker) setPendingWorker(null)
 			// Wait for the row, so the board shows the card and the draft opens straight away.
 			await confirmTx.tasks(saved.transactionId).catch(() => null)
 			form.setText('')

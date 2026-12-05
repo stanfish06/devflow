@@ -130,7 +130,7 @@ export const DaemonApiLive = (client: ORPCClient) =>
 			),
 		createApproval: (input) =>
 			reportDaemonApiFailure(
-				Effect.tryPromise({
+				workerRunRequest({
 					try: (signal) => client.approvals.create(input, { signal }),
 					catch: (cause) => new DaemonApprovalCreateError({ cause }),
 				}),

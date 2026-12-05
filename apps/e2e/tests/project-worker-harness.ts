@@ -5,6 +5,10 @@ import { chooseModel } from './helpers'
 import { connectToStack } from './stack-database'
 import { nativeFixture, type FixtureModel } from './worker-native-fixture'
 
+function fields(value: unknown): Record<string, unknown> {
+	return value && typeof value === 'object' && !Array.isArray(value) ? Object.fromEntries(Object.entries(value)) : {}
+}
+
 export type BoardWorker = {
 	client: Client
 	fixture: Awaited<ReturnType<typeof nativeFixture>>
@@ -28,7 +32,7 @@ export async function withProjectWorker(
 	const cleanup: Array<() => Promise<unknown> | void> = [() => client.end()]
 	let failure: { error: unknown } | undefined
 	try {
-		const fixture = await nativeFixture(config.userId, config.organizationId, model)
+		const fixture = await nativeFixture(config, model)
 		cleanup.push(() => fixture.close())
 		const project = 'Journal ' + fixture.hostId.slice(0, 8)
 		const {
@@ -41,7 +45,8 @@ export async function withProjectWorker(
 		const scope: { taskId?: string; sessionId?: string } = {}
 		page.on('pageerror', (e) => pageErrors.push(e.message))
 		const fixtureTask = async (id: string) => {
-			if (!id || (scope.taskId && scope.taskId !== id)) return false
+			if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id) || (scope.taskId && scope.taskId !== id))
+				return false
 			const existing = await client.query('SELECT project_id FROM tasks WHERE id=$1', [id])
 			return existing.rowCount === 0 || existing.rows[0]?.project_id === projectId
 		}
@@ -56,7 +61,18 @@ export async function withProjectWorker(
 		}
 		await page.route(/\/rpc\/api\/v1\/(tasks|sessions)\//, async (route) => {
 			const path = new URL(route.request().url()).pathname.split('/rpc/api/v1/')[1]
-			const input = route.request().postDataJSON()
+			const block = (reason: string) => {
+				const message = 'Blocked fixture request to ' + path + ' (' + reason + ')'
+				launchErrors.push(message)
+				console.error(message)
+				return route.abort()
+			}
+			let input: Record<string, unknown>
+			try {
+				input = fields(route.request().postDataJSON() as unknown)
+			} catch {
+				return block('invalid JSON')
+			}
 			let allowed = false
 			switch (path) {
 				case 'tasks/list':
@@ -65,43 +81,53 @@ export async function withProjectWorker(
 					allowed = true
 					break
 				case 'tasks/saveDraft': {
-					const draft = input.draftLaunch
+					const draft = fields(input.draftLaunch)
+					const settings = fields(draft.settings)
+					const id = typeof input.id === 'string' ? input.id : ''
 					allowed =
 						launch === 'draft' &&
 						input.durableWorker === true &&
-						draft?.target?.projectId === projectId &&
+						fields(draft.target).projectId === projectId &&
 						draft.hostId === fixture.hostId &&
-						draft.settings.agent === 'codelayer' &&
-						draft.settings.permissionsMode === 'bypass' &&
+						settings.agent === 'codelayer' &&
+						settings.permissionsMode === 'bypass' &&
 						draft.prompt === fixture.prompt &&
-						(await fixtureTask(input.id)) &&
+						(await fixtureTask(id)) &&
 						(await localAccount(draft.githubAccountId))
-					if (allowed) scope.taskId = input.id
+					if (allowed) scope.taskId = id
 					break
 				}
 				case 'tasks/v2/create': {
-					const first = input.firstSession
+					const first = fields(input.firstSession)
+					const repository =
+						Array.isArray(input.repositories) && input.repositories.length === 1
+							? fields(input.repositories[0])
+							: {}
+					const taskId = typeof input.taskId === 'string' ? input.taskId : ''
+					const sessionId = typeof first.id === 'string' ? first.id : ''
 					allowed =
 						input.projectId === projectId &&
 						input.durableWorker === true &&
-						input.workspaceId === input.taskId &&
-						input.repositories?.length === 1 &&
-						input.repositories[0].repositoryIdentity === fixture.identity &&
-						input.repositories[0].remoteUrl === fixture.remote &&
-						input.repositories[0].autoPushBranch === false &&
-						first?.hostId === fixture.hostId &&
-						first.id === input.sessionId &&
+						input.workspaceId === taskId &&
+						repository.repositoryIdentity === fixture.identity &&
+						repository.remoteUrl === fixture.remote &&
+						repository.autoPushBranch === false &&
+						first.hostId === fixture.hostId &&
+						sessionId !== '' &&
+						sessionId === input.sessionId &&
 						first.codingAgent === 'codelayer' &&
 						first.provider === 'codex' &&
 						first.permissionsMode === 'bypass' &&
 						first.intent === 'unknown' &&
-						first.title &&
+						typeof first.title === 'string' &&
+						first.title.length > 0 &&
+						typeof first.text === 'string' &&
 						first.text.includes(fixture.prompt) &&
-						(await fixtureTask(input.taskId)) &&
+						(await fixtureTask(taskId)) &&
 						(await localAccount(input.githubAccountId))
 					if (allowed) {
-						scope.taskId = input.taskId
-						scope.sessionId = first.id
+						scope.taskId = taskId
+						scope.sessionId = sessionId
 					}
 					break
 				}
@@ -113,10 +139,7 @@ export async function withProjectWorker(
 					break
 			}
 			if (allowed) await route.continue()
-			else {
-				launchErrors.push('Blocked unexpected fixture request to ' + path)
-				await route.abort()
-			}
+			else await block('unexpected operation, target or payload')
 		})
 		await page.route('**/rpc/api/v1/ai/**', (route) => route.abort())
 		// Each cleanup runs even if an earlier one fails, including when setup itself fails.

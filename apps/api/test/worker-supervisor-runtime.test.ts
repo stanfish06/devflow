@@ -18,6 +18,7 @@ test('workerd reopens a task alarm and enforces its saved recovery cooldown afte
 	let runtime: Awaited<ReturnType<typeof startWorkerRuntime>> | undefined
 	try {
 		runtime = await startWorkerRuntime(directory, first, 100)
+		await expect(startWorkerRuntime(directory, second, 100)).rejects.toThrow('Worker supervisor process exited')
 		await Promise.all([runtime.enroll(id), runtime.enroll(id)])
 		await vi.waitFor(() => expect(first).toHaveBeenCalledWith(id, 'cooldown'))
 		expect(first.mock.calls.filter(([, policy]) => policy === 'recover')).toHaveLength(1)

@@ -8,11 +8,13 @@ import { conversationEvents } from '@devflow/db/tables/conversation-events'
 import { onlineHosts } from '@devflow/db/tables/online-hosts'
 import { organizations } from '@devflow/db/tables/organizations'
 import { projects } from '@devflow/db/tables/projects'
+import { queuedMessages } from '@devflow/db/tables/queued-messages'
 import { repositoryLocationsForUserForHost } from '@devflow/db/tables/repository-locations-for-user-for-host'
 import { sessions } from '@devflow/db/tables/sessions'
 import { taskLaunches } from '@devflow/db/tables/task-launches'
 import { tasks } from '@devflow/db/tables/tasks'
 import { userSettings } from '@devflow/db/tables/user-settings'
+import { workerJournalEvents } from '@devflow/db/tables/worker-journal-events'
 import { workspaceLocationsForUserForHost } from '@devflow/db/tables/workspace-locations-for-user-for-host'
 import { workspaceRepositoryStatusForUserForHost } from '@devflow/db/tables/workspace-repository-status-for-user-for-host'
 import { workspaces } from '@devflow/db/tables/workspaces'
@@ -22,7 +24,7 @@ import { eq } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { Effect, Layer } from 'effect'
 import { uuidv7 } from 'uuidv7'
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest'
 import type z from 'zod/v4'
 
 import { recoverLostWorker } from '../../src/devflow/worker-control'
@@ -32,6 +34,7 @@ import {
 	type GenerateSessionTitleInput,
 	SessionTitleGeneration,
 } from '../../src/effects/services/session-title-generation/session-title-generation.service'
+import { forkSessionProcedure } from '../../src/orpc/api/sessions/fork'
 import { controlWorkerProcedure } from '../../src/orpc/api/tasks/controlWorker'
 import { saveTaskDraftProcedure as liveSaveTaskDraft } from '../../src/orpc/api/tasks/saveDraft'
 import { createTaskV2Procedure as liveCreateTaskV2 } from '../../src/orpc/api/tasks/v2/create.effect'
@@ -43,6 +46,47 @@ import { requireExternalTestServices } from '../utils/external-test-services'
 import { createTestDb } from '../utils/test-db'
 
 await requireExternalTestServices()
+
+function boardDraft(actor: { projectId: string; hostId: string }, taskId: string, durableWorker: boolean) {
+	return {
+		id: taskId,
+		name: 'Board draft',
+		durableWorker,
+		slug: null,
+		defaultWorkingDirectory: null,
+		ticketId: null,
+		ticketDescription: null,
+		ticketProvider: null,
+		githubConnectionId: null,
+		ticketRepositoryId: null,
+		ticketRepositoryFullName: null,
+		workflowType: 'oneshot',
+		worktreeTiming: 'now',
+		autoAdvanceQuestionsToResearch: false,
+		autoAdvanceResearchToDesign: false,
+		autoAdvancePlanToWorktree: false,
+		autoAdvanceWorktreeToImplementation: false,
+		autoAdvanceImplementationToPr: false,
+		status: 'todo',
+		draftLaunch: {
+			version: 2,
+			prompt: 'Add retries',
+			attachments: [],
+			target: { kind: 'project', projectId: actor.projectId },
+			hostId: actor.hostId,
+			settings: {
+				agent: 'claude',
+				model: 'opus',
+				effort: null,
+				fastMode: false,
+				permissionsMode: 'default',
+			},
+			taskSize: 'unknown',
+			smallAutoAdvance: true,
+			vmMemoryGiB: 24,
+		},
+	} satisfies z.input<typeof SaveTaskDraftInputSchema>
+}
 
 const repository = {
 	remoteUrl: 'git@github.com:devflow/syncopate.git',
@@ -192,6 +236,171 @@ describe('tasks v2 create', () => {
 		model: 'opus',
 		permissionsMode: 'default' as const,
 	}
+
+	test('orders worker outputs and queued prompts across daemon writes, journal delivery and a conversation fork', async () => {
+		const actor = await setupActor()
+		const taskId = uuidv7(),
+			queuedId = uuidv7(),
+			outputId = uuidv7()
+		await call(
+			createTaskV2,
+			{
+				taskId,
+				workspaceId: uuidv7(),
+				projectId: actor.projectId,
+				name: 'Ordered worker',
+				slug: 'ordered-worker',
+				repositories: [repository],
+				durableWorker: true,
+				firstSession: { ...firstSession, hostId: actor.hostId },
+			},
+			{ context: actor.context },
+		)
+		const [session] = await db
+			.update(sessions)
+			.set({ status: 'running', coding_agent_session_id: 'local-conversation' })
+			.where(eq(sessions.task_id, taskId))
+			.returning()
+		if (!session) throw new Error('Missing worker session')
+		const daemon = {
+			context: {
+				...createMockDaemonContext({
+					auth: createMockDaemonAuth({
+						organizationId: actor.organizationId,
+						userId: actor.userId,
+						hostId: actor.hostId,
+					}),
+					services,
+				}),
+				headers: new Headers({ 'x-devflow-worker-run': session.worker_run_id ?? session.id }),
+			},
+		}
+		// Place the persisted clock ahead of wall time, as can happen after a burst or a clock correction.
+		await db
+			.update(conversationEvents)
+			.set({ created_at: BigInt(Date.now() + 30000) })
+			.where(eq(conversationEvents.session_id, session.id))
+		await call(
+			createEventProcedure,
+			{
+				sessionId: session.id,
+				eventId: outputId,
+				codingAgentEventId: 'native-output',
+				codingAgentSessionId: 'local-conversation',
+				eventType: 'message',
+				role: 'assistant',
+				content: 'local output',
+			},
+			daemon,
+		)
+		await db.insert(queuedMessages).values({
+			id: queuedId,
+			session_id: session.id,
+			task_id: taskId,
+			organization_id: actor.organizationId,
+			resource_owner_user_id: actor.userId,
+			user_id: actor.userId,
+			content: 'next task',
+		})
+		await call(updateSessionProcedure, { sessionId: session.id, status: 'ready_for_input' }, daemon)
+		const ordered = await db
+			.select()
+			.from(conversationEvents)
+			.where(eq(conversationEvents.session_id, session.id))
+			.orderBy(conversationEvents.created_at, conversationEvents.id)
+		expect(ordered.map((row) => row.content)).toEqual([firstSession.text, 'local output', 'next task'])
+		expect(ordered[2]!.created_at).toBeGreaterThan(ordered[1]!.created_at)
+		expect(
+			await db.select().from(workerJournalEvents).where(eq(workerJournalEvents.event_id, queuedId)),
+		).toMatchObject([{ payload: null, delivered_at: null }])
+		await flushPendingWorkerJournals(db)
+		expect((await journal.readJournal(taskId)).map(({ event }) => event.content)).toEqual([
+			firstSession.text,
+			'local output',
+			'next task',
+		])
+		const fork = await call(
+			forkSessionProcedure,
+			{
+				sourceSessionId: session.id,
+				forkAtEventId: queuedId,
+				text: 'alternate task',
+				title: 'Fork',
+				archiveSource: false,
+			},
+			{ context: actor.context },
+		)
+		expect(
+			(await db.select().from(conversationEvents).where(eq(conversationEvents.session_id, fork.session.id))).map(
+				(row) => row.content,
+			),
+		).toContain('local output')
+		const concurrent = await Promise.all(
+			Array.from({ length: 4 }, (_, index) =>
+				db
+					.insert(conversationEvents)
+					.values({
+						task_id: taskId,
+						session_id: session.id,
+						organization_id: actor.organizationId,
+						resource_owner_user_id: actor.userId,
+						event_type: 'message',
+						role: 'assistant',
+						content: `concurrent message ${index}`,
+						created_at: 1n,
+					})
+					.returning({ time: conversationEvents.created_at }),
+			),
+		)
+		const times = concurrent
+			.flat()
+			.map((row) => row.time)
+			.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+		expect(times).toEqual([1n, 2n, 3n, 4n].map((offset) => ordered[2]!.created_at + offset))
+		await flushPendingWorkerJournals(db)
+	})
+
+	test('rotates past failed journal deliveries so another worker can recover its events', async () => {
+		const actor = await setupActor()
+		const blocked = new Set<string>()
+		const getMissing = journal.missingJournalEvents.bind(journal)
+		const check = vi.spyOn(journal, 'missingJournalEvents').mockImplementation((id, eventIds) => {
+			if (blocked.has(id)) return Promise.reject(new Error('worker unavailable'))
+			return getMissing(id, eventIds)
+		})
+		const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
+		try {
+			let lastTask = ''
+			for (let i = 0; i < 9; i++) {
+				lastTask = uuidv7()
+				await call(
+					createTaskV2,
+					{
+						taskId: lastTask,
+						workspaceId: uuidv7(),
+						projectId: actor.projectId,
+						name: `Journal delivery ${i}`,
+						slug: `journal-delivery-${i}`,
+						repositories: [repository],
+						durableWorker: true,
+						firstSession: { ...firstSession, hostId: actor.hostId },
+					},
+					{ context: actor.context },
+				)
+				if (i < 8) blocked.add(lastTask)
+			}
+			setWorkerJournalRuntime(journal)
+			await flushPendingWorkerJournals(db)
+			expect(await journal.readJournal(lastTask)).toHaveLength(0)
+			await flushPendingWorkerJournals(db)
+			expect((await journal.readJournal(lastTask)).map((row) => row.event.content)).toEqual([firstSession.text])
+			expect(warning).toHaveBeenCalledTimes(8)
+		} finally {
+			check.mockRestore()
+			warning.mockRestore()
+			await flushPendingWorkerJournals(db)
+		}
+	})
 
 	test('atomically creates workspace, task, session, and repository status rows', async () => {
 		const actor = await setupActor()
@@ -571,44 +780,7 @@ describe('tasks v2 create', () => {
 		const actor = await setupActor()
 		await db.update(projects).set({ sandbox: 'vm' }).where(eq(projects.id, actor.projectId))
 		const taskId = uuidv7()
-		const draft = {
-			id: taskId,
-			name: 'Board draft',
-			durableWorker,
-			slug: null,
-			defaultWorkingDirectory: null,
-			ticketId: null,
-			ticketDescription: null,
-			ticketProvider: null,
-			githubConnectionId: null,
-			ticketRepositoryId: null,
-			ticketRepositoryFullName: null,
-			workflowType: 'oneshot',
-			worktreeTiming: 'now',
-			autoAdvanceQuestionsToResearch: false,
-			autoAdvanceResearchToDesign: false,
-			autoAdvancePlanToWorktree: false,
-			autoAdvanceWorktreeToImplementation: false,
-			autoAdvanceImplementationToPr: false,
-			status: 'todo',
-			draftLaunch: {
-				version: 2,
-				prompt: 'Add retries',
-				attachments: [],
-				target: { kind: 'project', projectId: actor.projectId },
-				hostId: actor.hostId,
-				settings: {
-					agent: 'claude',
-					model: 'opus',
-					effort: null,
-					fastMode: false,
-					permissionsMode: 'default',
-				},
-				taskSize: 'unknown',
-				smallAutoAdvance: true,
-				vmMemoryGiB: 24,
-			},
-		} satisfies z.input<typeof SaveTaskDraftInputSchema>
+		const draft = boardDraft(actor, taskId, durableWorker)
 		const saved = await call(saveTaskDraft, draft, { context: actor.context })
 		if (saved.result !== 'saved') throw new Error('Expected the draft to save')
 		expect(saved.task.draft_launch).toMatchObject({ version: 2, vmMemoryGiB: 24 })
@@ -775,7 +947,8 @@ describe('tasks v2 create', () => {
 			status: 'resuming',
 			coding_agent_session_id: 'native-conversation',
 			num_events: 4,
-			prompt: expect.stringContaining(JSON.stringify(output).slice(1, -1)),
+			prompt: firstSession.text,
+			worker_recovery_run_id: (await state())?.worker_run_id,
 		})
 		await db.update(sessions).set({ status: 'lost' }).where(eq(sessions.id, sessionId))
 		expect(await recoverLostWorker(db, taskId, 'cooldown')).toBe('watching')
@@ -793,10 +966,12 @@ describe('tasks v2 create', () => {
 			await db.select().from(conversationEvents).where(eq(conversationEvents.session_id, sessionId)),
 		).toHaveLength(5)
 		await db.update(sessions).set({ status: 'lost' }).where(eq(sessions.id, sessionId))
+		await db.update(projects).set({ archived: true }).where(eq(projects.id, actor.projectId))
 		expect(await recoverLostWorker(db, taskId, 'recover', receipts[outcomes.indexOf('recovered')])).toBe(
 			'recovered',
 		)
 		expect(await state()).toMatchObject({ status: 'lost' })
+		await db.update(projects).set({ archived: false }).where(eq(projects.id, actor.projectId))
 		expect(await recoverLostWorker(db, taskId, 'exhausted')).toBe('inactive')
 		expect(await state()).toMatchObject({ status: 'failed' })
 		await control('resume')
@@ -867,6 +1042,45 @@ describe('tasks v2 create', () => {
 		expect(scheduledTitleGenerations).toEqual([])
 	})
 
+	test('racing a draft save and two worker launches creates one workspace and returns its stored session', async () => {
+		const actor = await setupActor()
+		const taskId = uuidv7()
+		const input = {
+			taskId,
+			projectId: actor.projectId,
+			name: 'Concurrent worker',
+			slug: 'concurrent-worker',
+			durableWorker: true,
+			repositories: [repository],
+			firstSession: { ...firstSession, hostId: actor.hostId, intent: 'unknown' as const },
+		}
+		const create = () =>
+			call(createTaskV2, { ...input, workspaceId: uuidv7(), sessionId: uuidv7() }, { context: actor.context })
+		const [saved, first, second] = await Promise.all([
+			call(saveTaskDraft, boardDraft(actor, taskId, false), { context: actor.context }),
+			create(),
+			create(),
+		])
+		expect(['saved', 'draft-id-unavailable']).toContain(saved.result)
+		expect([first.result, second.result].sort()).toEqual(['already-exists', 'created'])
+		expect(first.sessionId).toBe(second.sessionId)
+		expect(first.workspaceId).toBe(second.workspaceId)
+		expect(await db.select().from(tasks).where(eq(tasks.id, taskId))).toMatchObject([
+			{ is_draft: false, worker_state: 'running', worker_session_id: first.sessionId },
+		])
+		expect(await db.select().from(workspaces).where(eq(workspaces.project_id, actor.projectId))).toHaveLength(1)
+		expect(await db.select().from(sessions).where(eq(sessions.task_id, taskId))).toHaveLength(1)
+		const unavailable = { code: 'PROJECT_NOT_FOUND' }
+		await db.update(sessions).set({ archived: true }).where(eq(sessions.id, first.sessionId))
+		await expect(create()).rejects.toMatchObject(unavailable)
+		await db.update(sessions).set({ archived: false }).where(eq(sessions.id, first.sessionId))
+		await db.update(workspaces).set({ archived: true }).where(eq(workspaces.id, first.workspaceId))
+		await expect(create()).rejects.toMatchObject(unavailable)
+		await db.update(workspaces).set({ archived: false }).where(eq(workspaces.id, first.workspaceId))
+		await db.update(tasks).set({ archived: true }).where(eq(tasks.id, taskId))
+		await expect(create()).rejects.toMatchObject(unavailable)
+	})
+
 	test('returns already-exists on replay with the same stable IDs', async () => {
 		const actor = await setupActor()
 		const taskId = uuidv7()
@@ -884,6 +1098,11 @@ describe('tasks v2 create', () => {
 		const first = await call(createTaskV2, input, { context: actor.context })
 		expect(first.result).toBe('created')
 
+		await expect(
+			call(createTaskV2, { ...input, durableWorker: true }, { context: actor.context }),
+		).rejects.toMatchObject({
+			code: 'PROJECT_NOT_FOUND',
+		})
 		const second = await call(
 			createTaskV2,
 			{ ...input, firstSession: { ...input.firstSession, text: 'How does the launcher work?' } },

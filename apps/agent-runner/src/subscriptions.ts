@@ -33,6 +33,7 @@ import { describeUnknownError } from '@/lib/safe-error-display'
 import { normalizePath } from '@/lib/utils'
 import { workspaceSetupStateAllowsSessionLaunch } from '@/lib/workspace/ledger'
 import logger from '@/logger'
+import { workerRunContext } from '@/orpc/worker-run'
 
 type CollectionRow<Name extends keyof DaemonServices['collections']> =
 	DaemonServices['collections'][Name]['toArray'][number]
@@ -52,30 +53,39 @@ function extractCauseFailure<E>(cause: Cause.Cause<E>): unknown {
 	return defect?.defect ?? cause
 }
 
+type SessionRunIdentity = Pick<SessionChangeMessage['value'], 'id' | 'worker_run_id'>
+
 /** Contain a run's failure: log, report, and mark the session failed. Interruption is silent. */
 const reportSessionRunFailure =
-	(services: DaemonServices, sessionId: string) =>
+	(services: DaemonServices, session: SessionRunIdentity) =>
 	<E>(run: Effect.Effect<void, E>): Effect.Effect<void> =>
 		run.pipe(
 			Effect.catchCause((cause) =>
 				Cause.hasInterrupts(cause)
 					? Effect.void
-					: Effect.promise(() => handleSessionFailure(services, sessionId, extractCauseFailure(cause))),
+					: Effect.promise(() =>
+							workerRunContext.run(session.worker_run_id ?? session.id, () =>
+								handleSessionFailure(services, session.id, extractCauseFailure(cause)),
+							),
+						),
 			),
 		)
 
 /** Fork a legacy session run into the ambient scope unless the session already has one in flight. */
-export const forkSessionRun = <E>(services: DaemonServices, sessionId: string, run: Effect.Effect<void, E>) =>
+export const forkSessionRun = <E>(services: DaemonServices, session: SessionRunIdentity, run: Effect.Effect<void, E>) =>
 	Effect.gen(function* () {
 		const registry = yield* SessionRunRegistry
 		yield* registry.forkExclusiveSessionRun({
-			sessionId,
-			run: run.pipe(reportSessionRunFailure(services, sessionId)),
+			sessionId: session.id,
+			run: run.pipe(reportSessionRunFailure(services, session)),
 		})
 	})
 
-const forkSessionContinuation = <E>(services: DaemonServices, sessionId: string, run: Effect.Effect<void, E>) =>
-	run.pipe(reportSessionRunFailure(services, sessionId), Effect.forkScoped, Effect.asVoid)
+const forkSessionContinuation = <E>(
+	services: DaemonServices,
+	session: SessionRunIdentity,
+	run: Effect.Effect<void, E>,
+) => run.pipe(reportSessionRunFailure(services, session), Effect.forkScoped, Effect.asVoid)
 
 const CauseCarrier = Schema.Struct({ cause: Schema.Unknown })
 
@@ -116,7 +126,9 @@ export const launchWorkspaceSession = (row: WorkspaceLaunchRow, services: Daemon
 		if (!workspaceSetupStateAllowsSessionLaunch(workspaceSetupState, workspaceSpec)) {
 			if (session.status === 'ready_for_launch') {
 				yield* Effect.promise(() =>
-					services.orpc.sessions.update({ sessionId: session.id, status: 'waiting_for_workspace' }),
+					workerRunContext.run(session.worker_run_id ?? session.id, () =>
+						services.orpc.sessions.update({ sessionId: session.id, status: 'waiting_for_workspace' }),
+					),
 				)
 			}
 			return
@@ -220,13 +232,13 @@ export const processSessionChange = (
 		if (shouldLaunchSession(change))
 			yield* forkSessionRun(
 				services,
-				session.id,
+				session,
 				Effect.promise(() => handleLaunchSession(change, services)),
 			)
 		else if (shouldContinueSession(change))
 			yield* forkSessionContinuation(
 				services,
-				session.id,
+				session,
 				Effect.promise(() => handleContinueSession(change, services)),
 			)
 	}).pipe(
@@ -274,7 +286,7 @@ export const processTaskChange = (
 			if (!('workspace_spec' in task) || task.workspace_spec == null) {
 				yield* forkSessionRun(
 					services,
-					session.id,
+					session,
 					Effect.promise(() => handleLaunchSession({ type: 'update', value: session }, services)),
 				)
 				continue
@@ -285,7 +297,7 @@ export const processTaskChange = (
 			if (workspaceSetup === undefined) continue
 			yield* forkSessionRun(
 				services,
-				session.id,
+				session,
 				launchWorkspaceSession({ session, task, workspaceSetup }, services),
 			)
 		}
@@ -316,7 +328,7 @@ export const processWorkspaceSessionChange = (row: WorkspaceSetupSession, servic
 		if (task === undefined) return
 		yield* forkSessionRun(
 			services,
-			session.id,
+			session,
 			launchWorkspaceSession({ session, task, workspaceSetup: row.workspaceSetup }, services),
 		)
 	}).pipe(
@@ -440,7 +452,7 @@ export const makeLegacySessionLaunchExecutorLive = (services: DaemonServices) =>
 		SessionLaunchExecutor.of({
 			executeSessionLaunch: ({ session }) =>
 				Effect.promise(() => handleLaunchSession({ type: 'update', value: session }, services)).pipe(
-					reportSessionRunFailure(services, session.id),
+					reportSessionRunFailure(services, session),
 					Effect.withSpan('session_launch_executor.execute_session_launch', {
 						attributes: { session_id: session.id },
 					}),

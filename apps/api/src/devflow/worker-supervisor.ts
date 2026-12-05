@@ -17,9 +17,10 @@ import { startWorkerRuntime } from './worker-supervisor-runtime'
 
 const scanIntervalMs = 5_000
 let healthyUntil = 0
+let healthRuntime: Awaited<ReturnType<typeof startWorkerRuntime>> | undefined
 
 export function workerSupervisorHealthy() {
-	return Date.now() < healthyUntil
+	return healthRuntime?.running === true && Date.now() < healthyUntil
 }
 
 export function startWorkerSupervisor() {
@@ -33,6 +34,7 @@ export function startWorkerSupervisor() {
 	async function scan() {
 		try {
 			if (!runtime?.running) {
+				healthyUntil = 0
 				directory ??= await resolveWorkerStateDirectory(
 					join(process.env.DEVFLOW_HOME ?? join(homedir(), '.devflow'), 'workers'),
 					requireEnvironment('DATABASE_URL'),
@@ -46,10 +48,13 @@ export function startWorkerSupervisor() {
 						if (runtime?.running && !stopped) scripts.dispatch(id, runtime)
 					},
 				)
+				healthRuntime = runtime
 				setWorkerJournalRuntime(runtime)
 			}
 			await Promise.all([flushPendingWorkerScripts(db), flushPendingWorkerJournals(db)])
 			let cursor: string | undefined
+			let eligible = false
+			let enrolled = false
 			// Keyset pagination bounds query size and allows later-created workers to join on the next scan.
 			do {
 				const batch: { id: string }[] = await db
@@ -68,17 +73,21 @@ export function startWorkerSupervisor() {
 					.orderBy(tasks.id)
 					.limit(100)
 				const current = runtime
+				if (batch.length > 0) eligible = true
 				for (let i = 0; i < batch.length && !stopped; i += 8) {
 					// A single unavailable worker must not block enrollment of the other projects.
 					const results = await Promise.allSettled(batch.slice(i, i + 8).map(({ id }) => current.enroll(id)))
 					for (const result of results) {
 						if (result.status === 'rejected') console.error('Worker enrollment failed', result.reason)
+						else if (current.running) {
+							enrolled = true
+							healthyUntil = Date.now() + 3 * scanIntervalMs
+						}
 					}
-					healthyUntil = Date.now() + 3 * scanIntervalMs
 				}
 				cursor = batch.length === 100 ? batch.at(-1)?.id : undefined
 			} while (cursor && !stopped)
-			healthyUntil = Date.now() + 3 * scanIntervalMs
+			healthyUntil = runtime.running && (!eligible || enrolled) ? Date.now() + 3 * scanIntervalMs : 0
 		} catch (error) {
 			healthyUntil = 0
 			console.error('Worker supervisor unavailable', error)
@@ -98,6 +107,7 @@ export function startWorkerSupervisor() {
 		await scripts.stop()
 		setWorkerJournalRuntime(undefined)
 		await runtime?.stop()
+		healthRuntime = undefined
 		healthyUntil = 0
 	}
 }

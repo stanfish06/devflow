@@ -26,7 +26,7 @@ import { isSessionActive } from '../db/session-statuses'
 import { projectReadableByActor } from '../effects/project-workspace/project-authorization'
 import { ensureWorkspacePlacementWithExecutor } from '../effects/project-workspace/workspace-placement'
 import { makeEffectPostgresDbService, type PostgresDbClient } from '../effects/services/postgres/postgres-db.service'
-import { workerRecoveryPrompt, workerRuntime } from './worker-journal'
+import { workerRuntime } from './worker-journal'
 import { checkWorkerRun } from './worker-run'
 import {
 	compactScriptValues,
@@ -257,12 +257,6 @@ async function spawnChild(db: PostgresDbClient, actor: Actor, parent: Parent, pr
 async function sendPrompt(db: PostgresDbClient, session: Session, task: Task, prompt: string) {
 	const eventId = uuidv7()
 	if (session.status === 'ready_for_input') {
-		// A runner with a native ID requests the journal only if that transcript has gone missing.
-		const nextPrompt = session.coding_agent_session_id
-			? prompt
-			: (await workerRecoveryPrompt(db, task.id, session.id)).prompt +
-				'\nNext instruction from the parent task:\n' +
-				prompt
 		await db.insert(conversationEvents).values({
 			id: eventId,
 			session_id: session.id,
@@ -277,8 +271,8 @@ async function sendPrompt(db: PostgresDbClient, session: Session, task: Task, pr
 		await db
 			.update(sessions)
 			.set({
-				status: session.coding_agent_session_id ? 'resuming' : 'ready_for_launch',
-				prompt: nextPrompt,
+				status: 'resuming',
+				prompt,
 				error_message: null,
 				error_reason: null,
 				num_events: sql`${sessions.num_events} + 1`,
@@ -362,7 +356,8 @@ export async function orchestrateWorker(
 				next: rows.length > 50 ? page.at(-1)?.workerId : null,
 			}
 		}
-		const workerId = ('workerId' in action && action.workerId) || parent.task.id
+		const requestedWorkerId = 'workerId' in action ? action.workerId : undefined
+		const workerId = requestedWorkerId?.toLowerCase() ?? parent.task.id
 		const target = workerId === parent.task.id ? parent : await child(tx, parent, workerId)
 		if (action.kind === 'status') {
 			const scripts = await inspectOrchestratedScripts(tx, workerId, action)
@@ -389,11 +384,17 @@ export async function orchestrateWorker(
 				scripts: scriptResponse.parse(scripts),
 			}
 		}
-		const digest = hash(
-			action.kind === 'run_script'
-				? { ...action, workerId, input: action.input ?? null, onInterrupt: action.onInterrupt ?? 'pause' }
-				: action,
-		)
+		const requestHash = (targetId: string) => {
+			if (action.kind === 'run_script')
+				return hash({
+					...action,
+					workerId: targetId,
+					input: action.input ?? null,
+					onInterrupt: action.onInterrupt ?? 'pause',
+				})
+			return hash(action.kind === 'prompt' ? { ...action, workerId: targetId } : action)
+		}
+		const digest = requestHash(workerId)
 		const [existing] = !('key' in action)
 			? []
 			: await tx
@@ -401,8 +402,23 @@ export async function orchestrateWorker(
 					.from(commands)
 					.where(and(eq(commands.parent_task_id, parent.task.id), eq(commands.request_key, action.key)))
 		if (existing) {
-			if (existing.request_hash !== digest && existing.request_hash !== hash(action))
-				throw conflict('This key was used with different arguments.')
+			if (existing.request_hash !== digest) {
+				if (
+					existing.request_hash !== hash(action) &&
+					!(requestedWorkerId && existing.request_hash === requestHash(requestedWorkerId))
+				)
+					throw conflict('This key was used with different arguments.')
+				// Upgrade an exact retry of a pre-canonicalization receipt under the parent lock.
+				await tx
+					.update(commands)
+					.set({ request_hash: digest })
+					.where(
+						and(
+							eq(commands.parent_task_id, parent.task.id),
+							eq(commands.request_key, existing.request_key),
+						),
+					)
+			}
 			if (action.kind === 'run_script') return { workerId: existing.worker_id, jobId: existing.result_id }
 			if (action.kind === 'spawn') {
 				// A deleted child leaves its receipt in place so a retry cannot recreate its assignment.
@@ -476,7 +492,12 @@ export async function orchestrateWorker(
 	if (action.kind === 'run_script' && result.jobId) {
 		const job = await deliverWorkerScript(db, result.workerId, result.jobId)
 		if (!job) throw new ORPCError('NOT_FOUND')
-		return { ...result, scripts: scriptResponse.parse(compactScriptValues(job, ['state', 'result'])) }
+		// Outbox acknowledgements survive access changes. Recheck the caller before disclosing SQLite data.
+		return db.transaction(async (tx) => {
+			const parent = await authorizedParent(tx, actor, sessionId)
+			if (result.workerId !== parent.task.id) await child(tx, parent, result.workerId)
+			return { ...result, scripts: scriptResponse.parse(compactScriptValues(job, ['state', 'result'])) }
+		})
 	}
 	return result
 }

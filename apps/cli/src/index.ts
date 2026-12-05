@@ -60,6 +60,8 @@ automation
 	.option('--inactivity <duration>', 'Inactivity window, for example 2m', '2m')
 	.option('--on-failure <mode>', 'Failure mode: inactivity or stop', 'inactivity')
 	.action(async (options) => {
+		// Commander has captured the token. Child agents inherit the process environment.
+		delete process.env.DEVFLOW_PAT
 		const envName = getEnv()
 		const envConfig = resolveEnvironmentConfig(envName)
 		const exitCode = await automationRunCommand(envName, envConfig, options)

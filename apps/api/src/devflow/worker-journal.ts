@@ -3,7 +3,7 @@ import { conversationEvents } from '@devflow/db/tables/conversation-events'
 import { sessions } from '@devflow/db/tables/sessions'
 import { workerJournalEvents } from '@devflow/db/tables/worker-journal-events'
 import { WORKER_RECOVERY_PREFIX } from '@devflow/schemas/effect/session/worker-recovery'
-import { and, eq, inArray, isNull, sql } from 'drizzle-orm'
+import { and, eq, gt, inArray, isNull, isNotNull, sql } from 'drizzle-orm'
 
 import type { PostgresDbClient } from '../effects/services/postgres/postgres-db.service'
 import type { startWorkerRuntime, WorkerJournalEvent } from './worker-supervisor-runtime'
@@ -12,10 +12,12 @@ type Journal = Awaited<ReturnType<typeof startWorkerRuntime>>
 type Cursor = { id: string; createdAt: bigint }
 const cursors = new Map<string, Cursor>()
 let runtime: Journal | undefined
+let lastDeliverySession: string | undefined
 
 export function setWorkerJournalRuntime(active: Journal | undefined) {
 	runtime = active
 	cursors.clear()
+	lastDeliverySession = undefined
 }
 
 export function workerRuntime() {
@@ -170,11 +172,25 @@ export async function flushPendingWorkerJournals(db: PostgresDbClient) {
 		.selectDistinct({ sessionId: sessions.id, taskId: sessions.task_id })
 		.from(workerJournalEvents)
 		.innerJoin(sessions, eq(sessions.id, workerJournalEvents.session_id))
-		.where(isNull(workerJournalEvents.delivered_at))
+		.where(
+			and(
+				isNull(workerJournalEvents.delivered_at),
+				isNotNull(sessions.task_id),
+				lastDeliverySession ? gt(sessions.id, lastDeliverySession) : undefined,
+			),
+		)
+		.orderBy(sessions.id)
 		.limit(8)
+	lastDeliverySession = pending.length === 8 ? pending.at(-1)?.sessionId : undefined
 	await Promise.all(
 		pending.map(async ({ taskId, sessionId }) => {
-			if (taskId) await deliverWorkerJournal(db, taskId, sessionId)
+			if (taskId) {
+				try {
+					await deliverWorkerJournal(db, taskId, sessionId)
+				} catch (error) {
+					console.warn('Worker journal delivery deferred', sessionId, error)
+				}
+			}
 		}),
 	)
 }

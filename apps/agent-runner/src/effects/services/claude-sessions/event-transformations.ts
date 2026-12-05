@@ -161,6 +161,25 @@ const textOfBlocks = (blocks: ReadonlyArray<unknown>): string =>
 // Leave space for the RPC envelope and event identifiers within the HTTP request limit.
 const toolResultBudget = 10 * 1024 * 1024 - 8192
 
+function clippedJsonString(text: string, budget: number) {
+	if (budget <= 2) return ''
+	let low = 0
+	let high = Math.min(text.length, Math.max(0, budget))
+	while (low < high) {
+		const mid = Math.ceil((low + high) / 2)
+		if (Buffer.byteLength(JSON.stringify(text.slice(0, mid))) <= budget) low = mid
+		else high = mid - 1
+	}
+	if (low && /[\uD800-\uDBFF]/.test(text.charAt(low - 1))) low--
+	return text.slice(0, low)
+}
+
+function boundedDisplay(text: string) {
+	if (Buffer.byteLength(JSON.stringify(text)) <= toolResultBudget) return text
+	const marker = `\n[Output truncated. Original length: ${Buffer.byteLength(text)} bytes.]`
+	return clippedJsonString(text, toolResultBudget - Buffer.byteLength(JSON.stringify(marker))) + marker
+}
+
 /** Keep raw SDK streams recoverable while sending overlapping display text only once. */
 function includeNativeStreams(
 	content: string,
@@ -182,16 +201,7 @@ function includeNativeStreams(
 			remaining -= size
 			continue
 		}
-		// Byte-count the serialized prefix. JSON escapes and multibyte characters also consume the request budget.
-		let low = 0
-		let high = Math.min(text.length, Math.max(0, remaining))
-		while (low < high) {
-			const mid = Math.ceil((low + high) / 2)
-			if (Buffer.byteLength(JSON.stringify(text.slice(0, mid))) <= remaining) low = mid
-			else high = mid - 1
-		}
-		if (low && /[\uD800-\uDBFF]/.test(text.charAt(low - 1))) low--
-		details[stream] = text.slice(0, low)
+		details[stream] = clippedJsonString(text, remaining)
 		details[`${stream}OriginalBytes`] = Buffer.byteLength(text)
 		remaining -= Buffer.byteLength(JSON.stringify(details[stream]))
 	}
@@ -242,7 +252,9 @@ export const transformClaudeContentBlock = (input: TransformClaudeContentBlockIn
 					: input.browserToolResult && content !== undefined
 						? textOfBlocks(content)
 						: (JSON.stringify(content) ?? '')
-			const toolResultContent = result.includes('\0') ? `[binary content, ${result.length} bytes]` : result
+			const toolResultContent = result.includes('\0')
+				? `[binary content, ${Buffer.byteLength(result)} bytes]`
+				: boundedDisplay(result)
 			const toolResultDetails: NonNullable<CreateEventInput['toolResultDetails']> = {
 				status,
 				exitCode:

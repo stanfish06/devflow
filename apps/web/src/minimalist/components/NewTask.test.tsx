@@ -156,6 +156,7 @@ vi.mock('@/minimalist/components/IssueDialog', () => ({ IssueDialog: () => null 
 beforeEach(() => {
 	vi.clearAllMocks()
 	localStorage.clear()
+	sessionStorage.clear()
 	launchInTask.mockResolvedValue(undefined)
 	startTask.mockResolvedValue(undefined)
 	saveDraft.mockImplementation(async (input: { id: string }) => ({
@@ -692,7 +693,7 @@ describe('picking the GitHub account a new task pushes as', () => {
 })
 
 describe('project workers', () => {
-	it('persists a worker draft before starting the project agent with the prompt', async () => {
+	it('starts the project worker with its prompt in one request', async () => {
 		localStorage.setItem('hl-min-task-size', JSON.stringify('large'))
 		render(<NewTask worker projectId="project" />)
 		expect(screen.getByRole('heading', { name: 'Worker in devflow' })).toBeVisible()
@@ -709,14 +710,20 @@ describe('project workers', () => {
 		})
 	})
 
-	it('retains a worker prompt when launch fails', async () => {
+	it('retries the same worker after a lost reply and composer reload', async () => {
 		startTask.mockRejectedValueOnce(new Error('offline'))
-		render(<NewTask worker projectId="project" />)
+		const page = render(<NewTask worker projectId="project" />)
 		fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Review the new migration' } })
 		fireEvent.click(screen.getByRole('button', { name: 'Start worker' }))
 		await waitFor(() => expect(showToast).toHaveBeenCalled())
 		expect(startTask).toHaveBeenCalledOnce()
 		expect(screen.getByRole('textbox')).toHaveValue('Review the new migration')
+		const firstIds = startTask.mock.calls[0]?.[1].ids
+		page.unmount()
+		render(<NewTask worker projectId="project" />)
+		fireEvent.click(screen.getByRole('button', { name: 'Start worker' }))
+		await waitFor(() => expect(navigate).toHaveBeenCalledWith({ to: '/board' }))
+		expect(startTask.mock.calls[1]?.[1].ids).toEqual(firstIds)
 	})
 })
 

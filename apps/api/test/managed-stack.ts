@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 
-import { getExternalTestServicesConfig } from '@devflow/test-fixtures/external-test-services'
+import { formatPostgresDatabaseUrl, getExternalTestServicesConfig } from '@devflow/test-fixtures/external-test-services'
 
 /** Use the launcher's dedicated test endpoints or the isolated test compose defaults. */
 const args = process.argv.slice(2)
@@ -10,10 +10,25 @@ const sweeper = args[0] === '--sweeper'
 if (sweeper) args.shift()
 if (!args.length) throw new Error('Pass an API test path, optionally followed by Vitest filters.')
 const config = getExternalTestServicesConfig()
-const password = new URL(config.postgresAdminUrl).password
-const secrets = [password, decodeURIComponent(password), config.electricSecret, new URL(config.kvUrl).password].filter(
-	Boolean,
-)
+const secrets = new Set([config.electricSecret])
+for (const endpoint of [
+	config.postgresAdminUrl,
+	formatPostgresDatabaseUrl(config, 'test'),
+	config.electricUrl,
+	config.kvUrl,
+	config.durableStreamsOrigin,
+]) {
+	const password = new URL(endpoint).password
+	if (password) {
+		secrets.add(password)
+		try {
+			secrets.add(decodeURIComponent(password))
+		} catch {
+			/* A literal percent may be present in a URL password. */
+		}
+	}
+}
+const redactions = [...secrets].filter(Boolean).sort((a, b) => b.length - a.length)
 const child = spawn('bun', ['run', 'test', ...args], {
 	cwd: join(import.meta.dirname, sweeper ? '../../session-sweeper' : '..'),
 	env: {
@@ -30,7 +45,7 @@ const child = spawn('bun', ['run', 'test', ...args], {
 // The fixture's connection-error diagnostic includes the Postgres URL.
 for (const stream of [child.stdout, child.stderr]) {
 	createInterface({ input: stream }).on('line', (line: string) => {
-		console.log(secrets.reduce((text, secret) => text.replaceAll(secret, '<redacted>'), line))
+		console.log(redactions.reduce((text, secret) => text.replaceAll(secret, '<redacted>'), line))
 	})
 }
 child.on('exit', (code) => {

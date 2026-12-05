@@ -113,8 +113,6 @@ export const createEventProcedure = daemonBase.sessions.events.create.handler(as
 				.insert(conversationEvents)
 				.values({
 					id: eventId,
-					// Native replay IDs may be hashes. Order same-millisecond writes by ingestion under the session lock.
-					created_at: sql`greatest(${BigInt(Date.now())}::bigint, coalesce((select max(created_at) + 1 from conversation_events where session_id = ${session.id}), 0))`,
 					session_id: input.sessionId,
 					organization_id: context.auth.organizationId,
 					resource_owner_user_id: session.resource_owner_user_id,

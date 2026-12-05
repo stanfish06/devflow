@@ -67,6 +67,7 @@ import { requestToolApproval } from './workflows/approvals'
 
 export interface PreparedClaudeRun {
 	readonly session: Session
+	readonly worker: boolean
 	readonly recoverWorkerTranscriptId?: string
 	readonly interruptState: InterruptStateService
 	readonly sdk: OpenClaudeSdkSessionInput
@@ -432,9 +433,10 @@ export function prepareClaudeRun(input: ExecuteClaudeSessionInput, configuration
 		const appServer = createMcpServer(toolsApi, {
 			taskId: session.task_id,
 			enableLibraryResearcher: effectiveSettings.experimentalSubagentsEnabled,
-			dispatchWorker: taskRecord?.project_id
-				? (action) => runApproval(api.orchestrateWorker({ sessionId, action }))
-				: undefined,
+			dispatchWorker:
+				session.worker_run_id || taskRecord?.project_id
+					? (action) => runApproval(api.orchestrateWorker({ sessionId, action }))
+					: undefined,
 		})
 		// The task browser, behind the user's agentBrowserEnabled experiment. It reaches the agent's
 		// localhost in every sandbox (browser/network-bridge.ts).
@@ -526,8 +528,11 @@ export function prepareClaudeRun(input: ExecuteClaudeSessionInput, configuration
 
 		return {
 			session,
+			worker: Boolean(session.worker_run_id || taskRecord?.worker_session_id === session.id),
 			recoverWorkerTranscriptId:
-				!input.forkMeta && taskRecord?.worker_session_id === session.id ? input.resumeSessionId : undefined,
+				!input.forkMeta && (session.worker_run_id || taskRecord?.worker_session_id === session.id)
+					? input.resumeSessionId
+					: undefined,
 			interruptState: input.context.interruptState,
 			sdk: { sessionId: session.id, prompt: session.prompt ?? '', options: queryOptions },
 			stopRequested,

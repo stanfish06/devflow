@@ -6,6 +6,7 @@ import { Effect } from 'effect'
 
 import { getTxId } from '../../../db/get-tx-id'
 import { resolveOrgDefaultTaskShareLevel } from '../../../db/organization-settings'
+import { lockTaskId } from '../../../db/task-id-lock'
 import { projectReadableByActor } from '../../../effects/project-workspace/project-authorization'
 import { mapPostgresErrorToResponse } from '../../../effects/services/postgres/error-mapping'
 import { PostgresDb } from '../../../effects/services/postgres/postgres-db.service'
@@ -47,6 +48,7 @@ export const saveTaskDraftProcedure = effectOrpcBaseOrganizationRequired.tasks.s
 					if (!project) return yield* Effect.fail(errors.NOT_FOUND())
 				}
 				const snapshot = worker ? { ...input.draftLaunch, durableWorker: true } : input.draftLaunch
+				yield* lockTaskId(tx, input.id)
 				const [task] = yield* tx.query(
 					tx.client
 						.insert(tasks)

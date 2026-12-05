@@ -15,6 +15,7 @@ import { workerOrchestrationCommands as commands } from '@devflow/db/tables/work
 import { workspaces } from '@devflow/db/tables/workspaces'
 import { call } from '@orpc/server'
 import { and, eq, sql } from 'drizzle-orm'
+import { hash } from 'ohash'
 import { uuidv7 } from 'uuidv7'
 import { afterAll, beforeAll, expect, test } from 'vitest'
 
@@ -415,9 +416,11 @@ test('missing native threads recover the actual composer instruction on the assi
 		user_id: actor.userId,
 		content: 'resume',
 	})
+	const batch = '<message from="Alex">\n' + 'review the issue '.repeat(2500) + '\n</message>\n\nresume'
+	await fixture.db.update(sessions).set({ prompt: batch }).where(eq(sessions.id, sessionId))
 	const { prompt } = await read(sessionId)
 	expect(prompt).toContain('Update the tests')
-	expect(prompt).toMatch(/Latest user instruction:\nresume$/)
+	expect(prompt.endsWith('Latest user instruction:\n' + batch)).toBe(true)
 })
 
 test('outbox terminates a malformed receipt and reconciles a previously paused worker before submitting the next job', async () => {
@@ -452,6 +455,74 @@ test('outbox terminates a malformed receipt and reconciles a previously paused w
 		{ pending_script: null, script_due_at: null, script_delivery_error: null },
 	])
 	expect(await runtime.listScripts(taskId)).toMatchObject([{ jobId: receipts[1]?.result_id, status: 'queued' }])
+})
+
+test('repairs a lost delivery acknowledgement without disclosing data after the child becomes inaccessible', async () => {
+	const parent = await projectTask()
+	const spawned = await run(parent.sessionId, { kind: 'spawn', key: 'worker', prompt: 'Analyze the task' })
+	const dispatch = {
+		kind: 'run_script',
+		workerId: spawned.workerId,
+		key: 'count',
+		source: 'export default () => 1',
+	} as const
+	setWorkerJournalRuntime(undefined)
+	let jobId: string
+	try {
+		jobId = (await run(parent.sessionId, dispatch)).jobId!
+	} finally {
+		setWorkerJournalRuntime(runtime)
+	}
+	await runtime.submitScript(spawned.workerId, { jobId, source: dispatch.source, input: null })
+	setWorkerJournalRuntime({
+		...runtime,
+		async readScript(workerId, id) {
+			const job = await runtime.readScript(workerId, id)
+			// Remove access after the RPC reserved the receipt but before its SQLite read returns.
+			await fixture.db.update(sessions).set({ archived: true }).where(eq(sessions.id, spawned.sessionId!))
+			return job
+		},
+	})
+	try {
+		await expect(run(parent.sessionId, dispatch)).rejects.toMatchObject({ code: 'NOT_FOUND' })
+	} finally {
+		setWorkerJournalRuntime(runtime)
+	}
+	const [receipt] = await fixture.db.select().from(commands).where(eq(commands.result_id, jobId))
+	expect(receipt).toMatchObject({ pending_script: null, script_due_at: null, script_delivery_error: null })
+})
+
+test('replays old mixed-case worker IDs and preserves the original child and job', async () => {
+	const { sessionId, taskId } = await projectTask()
+	const worker = await run(sessionId, { kind: 'spawn', key: 'child', prompt: 'Complete the project task' })
+	const workerId = worker.workerId.replace(/[a-f]/g, (letter, index: number) =>
+		index % 2 ? letter : letter.toUpperCase(),
+	)
+	const prompt = { kind: 'prompt', key: 'prompt', workerId, prompt: 'Check the change' } as const
+	const script = { kind: 'run_script', key: 'script', workerId, source: 'export default () => 1' } as const
+	for (const action of [prompt, script]) {
+		const original = await run(sessionId, action)
+		const legacyHash = hash(
+			action.kind === 'run_script' ? { ...action, input: null, onInterrupt: 'pause' } : action,
+		)
+		const receipt = and(eq(commands.parent_task_id, taskId), eq(commands.request_key, action.key))
+		await fixture.db.update(commands).set({ request_hash: legacyHash }).where(receipt)
+		expect(await run(sessionId, action)).toEqual(original)
+		expect(await run(sessionId, { ...action, workerId: worker.workerId })).toEqual(original)
+	}
+	expect(
+		await fixture.db.select().from(queuedMessages).where(eq(queuedMessages.session_id, worker.sessionId!)),
+	).toHaveLength(1)
+	expect(await runtime.listScripts(worker.workerId)).toHaveLength(1)
+	await fixture.db
+		.update(sessions)
+		.set({ status: 'ready_for_input', coding_agent_session_id: null })
+		.where(eq(sessions.id, worker.sessionId!))
+	await run(sessionId, { ...prompt, key: 'idle-followup', prompt: 'Address feedback' })
+	expect((await fixture.db.select().from(sessions).where(eq(sessions.id, worker.sessionId!)))[0]).toMatchObject({
+		prompt: 'Address feedback',
+		status: 'resuming',
+	})
 })
 
 test('inspection preserves full large checkpoint values through bounded JSON slices', async () => {

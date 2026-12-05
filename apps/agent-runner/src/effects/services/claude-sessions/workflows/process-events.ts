@@ -768,6 +768,8 @@ export const processClaudeEvents = (input: ProcessClaudeEventsInput) =>
 											),
 										)
 								})
+								// Completing this generation can dispatch a queued follow-up immediately.
+								yield* recordUsageIfAny
 								const wasInterrupted = yield* input.interruptState.wasInterrupted
 								if (!wasInterrupted) {
 									yield* api.updateSession({
@@ -782,7 +784,6 @@ export const processClaudeEvents = (input: ProcessClaudeEventsInput) =>
 								if (input.closeInputOnResult) {
 									yield* input.sdkSession.input.close
 								}
-								yield* recordUsageIfAny
 								// An interrupted run still spent tokens. Its usage goes to the session badge too, so the
 								// badge agrees with the usage ledger, but without a status: the interrupt must stand. The
 								// ledger row is written first, so a failing badge update can't cost the dashboard its row.

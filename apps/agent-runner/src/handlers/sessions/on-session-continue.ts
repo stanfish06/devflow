@@ -63,9 +63,22 @@ async function handleContinueSessionRun(change: SessionChangeMessage, services: 
 	const worker =
 		!!session.worker_run_id ||
 		(!!session.task_id && services.collections.tasks.get(session.task_id)?.worker_session_id === session.id)
-	if (worker && !session.coding_agent_session_id) {
-		const { prompt } = await services.orpc.workers.recoveryContext({ sessionId: session.id })
-		session = { ...session, prompt }
+	const journalRequested =
+		session.worker_recovery_run_id != null && session.worker_recovery_run_id === session.worker_run_id
+	if (worker && (!session.coding_agent_session_id || journalRequested)) {
+		try {
+			const { prompt } = await services.orpc.workers.recoveryContext({ sessionId: session.id })
+			session = { ...session, prompt }
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error)
+			await services.orpc.sessions.update({
+				sessionId: session.id,
+				status: 'failed',
+				errorReason: 'start_failed',
+				errorMessage: 'Could not recover worker context: ' + message,
+			})
+			return
+		}
 	}
 	if (!worker && launchableAgent.data === 'claude' && !session.coding_agent_session_id) {
 		logger.error(`Unable to continue session ${session.id} - no coding_agent_session_id is available`)

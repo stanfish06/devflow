@@ -13,7 +13,8 @@ export default defineConfig({
 	reporter: [['list'], ['html', { open: 'never', outputFolder: 'playwright-report' }]],
 	use: {
 		baseURL: process.env.DEVFLOW_APP_URL ?? 'https://app.devflow.localhost:47443',
-		channel: process.env.DEVFLOW_E2E_BROWSER_CHANNEL ?? 'chrome',
+		channel:
+			process.env.DEVFLOW_E2E_BROWSER_CHANNEL ?? (process.env.PLAYWRIGHT_BROWSERS_PATH ? 'chromium' : 'chrome'),
 		headless: process.env.HEADED !== '1',
 		viewport: { width: 1512, height: 900 },
 		screenshot: 'on',

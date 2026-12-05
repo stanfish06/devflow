@@ -22,7 +22,7 @@ async function lockWorker(db: PostgresDbClient, taskId: string, actor?: Actor) {
 		.where(
 			and(
 				eq(tasks.id, taskId),
-				eq(tasks.archived, false),
+				actor && eq(tasks.archived, false),
 				actor && eq(tasks.organization_id, actor.organizationId),
 				actor && eq(tasks.resource_owner_user_id, actor.userId),
 			),
@@ -81,7 +81,6 @@ async function resumeWorkerSession(
 			.where(eq(sessions.id, session.id))
 		return
 	}
-	const prompt = recovery.prompt
 	await db.insert(conversationEvents).values({
 		id: recoveryId,
 		session_id: session.id,
@@ -96,13 +95,17 @@ async function resumeWorkerSession(
 	await db
 		.update(sessions)
 		.set({
-			status: session.coding_agent_session_id ? 'resuming' : 'ready_for_launch',
-			prompt,
+			status: 'resuming',
 			error_message: null,
 			error_reason: null,
 			last_activity_at: lastActivity,
 			num_events: sql`${sessions.num_events} + 1`,
 		})
+		.where(eq(sessions.id, session.id))
+	// The status trigger assigned a new generation. Mark just this dispatch for journal recovery.
+	await db
+		.update(sessions)
+		.set({ worker_recovery_run_id: sql`${sessions.worker_run_id}` })
 		.where(eq(sessions.id, session.id))
 }
 
@@ -118,8 +121,7 @@ export async function recoverLostWorker(
 		await tx.execute(sql`SET LOCAL lock_timeout = '2s'`)
 		await tx.execute(sql`SET LOCAL statement_timeout = '5s'`)
 		const worker = await lockWorker(tx, taskId)
-		if (worker?.task.worker_state !== 'running' || !worker.session || worker.session.archived) return 'inactive'
-		if (!(await workerProjectAvailable(tx, worker.task))) return 'inactive'
+		if (!worker?.session) return 'inactive'
 		const { session } = worker
 		if (recoveryId) {
 			const [receipt] = await tx
@@ -128,6 +130,13 @@ export async function recoverLostWorker(
 				.where(and(eq(conversationEvents.id, recoveryId), eq(conversationEvents.session_id, session.id)))
 			if (receipt) return 'recovered'
 		}
+		if (
+			worker.task.archived ||
+			worker.task.worker_state !== 'running' ||
+			session.archived ||
+			!(await workerProjectAvailable(tx, worker.task))
+		)
+			return 'inactive'
 		await syncWorkerJournal(tx, taskId, session.id)
 		if (session.status === 'lost' && policy !== 'cooldown') {
 			if (!(await validateHostOwnership(tx, session.host_id, session.created_by, worker.task.organization_id))) {

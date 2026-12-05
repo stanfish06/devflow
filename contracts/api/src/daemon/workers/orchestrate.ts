@@ -12,11 +12,12 @@ const prompt = postgresText.trim().min(1).max(64_000)
 const uuid = z.uuid().toLowerCase()
 const workerId = uuid
 export const WorkerSpawnSchema = z.object({ kind: z.literal('spawn'), key, prompt })
-export const WorkerPromptSchema = z.object({ kind: z.literal('prompt'), key, workerId, prompt })
+// Keep the input spelling for legacy request hashes. The server canonicalizes the durable target.
+export const WorkerPromptSchema = z.object({ kind: z.literal('prompt'), key, workerId: z.uuid(), prompt })
 export const WorkerRunScriptSchema = z.object({
 	kind: z.literal('run_script'),
 	key,
-	workerId: workerId.optional(),
+	workerId: z.uuid().optional(),
 	source: z.string().min(1).max(65_536),
 	input: z.json().optional(),
 	onInterrupt: z.enum(['pause', 'retry']).optional(),

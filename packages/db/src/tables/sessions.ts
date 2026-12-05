@@ -100,6 +100,8 @@ export const sessions = pgTable(
 		status: text().notNull().$type<SessionStatus>(),
 		/** Changes when the API queues a new execution of a worker's primary session. */
 		worker_run_id: uuid(),
+		/** Rebuild this execution from its journal while retaining the raw dispatched prompt. */
+		worker_recovery_run_id: uuid(),
 
 		created_at: bigint('created_at', { mode: 'bigint' })
 			.notNull()
@@ -205,6 +207,7 @@ export const sessions = pgTable(
 
 export const sessionSelectSchema = createSelectSchema(sessions, {
 	worker_run_id: z.uuid().nullable().default(null),
+	worker_recovery_run_id: z.uuid().nullable().default(null),
 	coding_agent: CodingAgentZodSchema,
 	status: SessionStatusSchema,
 	error_reason: SessionErrorReasonSchema.nullable(),

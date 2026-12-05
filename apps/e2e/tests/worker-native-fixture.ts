@@ -1,10 +1,9 @@
 import { execFileSync, spawn } from 'node:child_process'
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import {
 	appendFileSync,
 	accessSync,
 	constants,
-	readFileSync,
 	closeSync,
 	existsSync,
 	mkdirSync,
@@ -19,7 +18,9 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
+import { findWorkerStateDirectory } from '../../api/src/devflow/worker-state-directory'
 import { API_PORT, API_URL, DEVFLOW_HOME, REPO_ROOT } from './helpers'
+import { stackDatabaseUrl, type LauncherConfig } from './stack-database'
 
 export type FixtureInput = {
 	type?: string
@@ -36,7 +37,12 @@ export interface FixtureModel {
 }
 
 /** Run the actual daemon and Codex CLI with a private profile, Git remote and loopback inference. */
-export async function nativeFixture(userId: string, organizationId: string, model?: FixtureModel) {
+export async function nativeFixture(launcher: LauncherConfig, model?: FixtureModel) {
+	const { userId, organizationId } = launcher
+	const stateDirectory =
+		process.env.DEVFLOW_WORKER_STATE_DIR ||
+		(await findWorkerStateDirectory(join(DEVFLOW_HOME, 'workers'), stackDatabaseUrl(launcher), String(API_PORT)))
+	if (!stateDirectory) throw new Error('No worker SQLite store was found for the configured fixture database')
 	const parent = join(DEVFLOW_HOME, 'e2e', 'worker-journal')
 	mkdirSync(parent, { recursive: true, mode: 0o700 })
 	const run = mkdtempSync(join(parent, 'run-'))
@@ -270,6 +276,7 @@ supports_websockets = false
 	}
 	return {
 		run,
+		stateDirectory,
 		profile,
 		config,
 		prompt,
@@ -303,22 +310,11 @@ supports_websockets = false
 const workerFiles = new Map<string, string>()
 
 /** Inspect only the current launcher's SQLite namespace, verifying the task identity inside each candidate. */
-export function workerSqliteFile(taskId: string, known?: string): string | undefined {
+export function workerSqliteFile(root: string, taskId: string, known?: string): string | undefined {
 	if (known) return known
-	const cached = workerFiles.get(taskId)
+	const key = join(root, taskId)
+	const cached = workerFiles.get(key)
 	if (cached) return cached
-	let root = process.env.DEVFLOW_WORKER_STATE_DIR
-	if (!root) {
-		const stacks = join(DEVFLOW_HOME, 'workers')
-		const port = 47432 + (Number(new URL(API_URL).port) - 47443)
-		const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 24)
-		const pointer = join(stacks, '.database-' + digest(['127.0.0.1', String(port), '/electric']))
-		const directory = existsSync(pointer)
-			? readFileSync(pointer, 'utf8')
-			: digest(['postgresql://postgres@127.0.0.1:' + port + '/electric?sslmode=disable', String(API_PORT)])
-		if (!/^[0-9a-f]{24}$/.test(directory)) throw new Error('Invalid fixture stack state directory')
-		root = join(stacks, directory)
-	}
 	const file = execFileSync(
 		'python3',
 		[
@@ -340,16 +336,17 @@ for path in sorted(Path(sys.argv[1]).resolve().glob('state/devflow-supervised-ta
 		],
 		{ encoding: 'utf8' },
 	).trim()
-	if (file) workerFiles.set(taskId, file)
+	if (file) workerFiles.set(key, file)
 	return file || undefined
 }
 
 export function workerJournal(
+	root: string,
 	taskId: string,
 	sessionId: string,
 	selected?: string,
 ): { file: string; rows: { seq: number; event_type: string; payload: string }[] } | undefined {
-	const file = workerSqliteFile(taskId, selected)
+	const file = workerSqliteFile(root, taskId, selected)
 	if (!file) return undefined
 	const output = execFileSync(
 		'python3',

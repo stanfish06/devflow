@@ -169,15 +169,15 @@ type SavedJob = {
 	result: Progress | null
 	checkpoints: { version: number; state: Progress; output: number }[]
 }
-function savedJob(workerId: string, jobId: string, file?: string): SavedJob | null {
-	const selected = workerSqliteFile(workerId, file)
+function savedJob(stateDirectory: string, workerId: string, jobId: string, file?: string): SavedJob | null {
+	const selected = workerSqliteFile(stateDirectory, workerId, file)
 	if (!selected) return null
 	const data = execFileSync(
 		'python3',
 		[
 			'-c',
 			`
-import glob,json,sqlite3,sys
+import json,sqlite3,sys
 from pathlib import Path
 with sqlite3.connect(Path(sys.argv[1]).resolve().as_uri()+'?mode=ro',uri=True) as db:
     path=sys.argv[1]
@@ -259,20 +259,23 @@ test('a task agent inspects and resumes its child’s durable script after a bli
 			await expect
 				.poll(
 					() => {
-						snapshot = savedJob(workerId, jobId!, snapshot?.file)
+						snapshot = savedJob(fixture.stateDirectory, workerId, jobId!, snapshot?.file)
 						return snapshot?.version ?? 0
 					},
 					{ timeout: 40_000, intervals: [80] },
 				)
 				.toBeGreaterThanOrEqual(cutoff)
-			const file = savedJob(workerId, jobId!)!.file
+			const file = savedJob(fixture.stateDirectory, workerId, jobId!)!.file
 			const executor = killFixtureAttempt(jobId!)
 			const agentDaemon = await crash()
 			progress('waiting for the interrupted lease to expire')
 			await expect
-				.poll(() => savedJob(workerId, jobId!, file)?.status, { timeout: 45_000, intervals: [500] })
+				.poll(() => savedJob(fixture.stateDirectory, workerId, jobId!, file)?.status, {
+					timeout: 45_000,
+					intervals: [500],
+				})
 				.toBe('paused')
-			const interrupted = savedJob(workerId, jobId!, file)!
+			const interrupted = savedJob(fixture.stateDirectory, workerId, jobId!, file)!
 			expect(interrupted.version).toBeLessThan(count)
 			const last = interrupted.checkpoints.at(-1)!
 			// The resumed agent must rebuild its own thread before discovering the child's checkpoint.
@@ -292,9 +295,12 @@ test('a task agent inspects and resumes its child’s durable script after a bli
 			expect(task.resumed?.workerId).toBe(workerId)
 			progress('verifying the counter in worker SQLite')
 			await expect
-				.poll(() => savedJob(workerId, jobId!, file)?.status, { timeout: 45_000, intervals: [200] })
+				.poll(() => savedJob(fixture.stateDirectory, workerId, jobId!, file)?.status, {
+					timeout: 45_000,
+					intervals: [200],
+				})
 				.toBe('completed')
-			const final = savedJob(workerId, jobId!, file)!
+			const final = savedJob(fixture.stateDirectory, workerId, jobId!, file)!
 			const values = Array.from({ length: count }, (_, i) => i + 1)
 			expect(final.checkpoints.map((row) => row.version)).toEqual(values)
 			expect(final.checkpoints.map((row) => row.output)).toEqual(values)

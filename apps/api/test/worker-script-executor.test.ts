@@ -259,6 +259,25 @@ test.skipIf(process.platform !== 'linux')(
 	},
 )
 
+test.skipIf(process.platform !== 'linux')('the script host preserves a stricter inherited data limit', async () => {
+	const host = fileURLToPath(new URL('../src/devflow/worker-supervisor-host.mjs', import.meta.url))
+	const child = spawn(
+		'/bin/sh',
+		['-c', 'ulimit -d 917504 && exec "$@"', 'worker-test', process.execPath, host, '/bin/sh', '-c', 'ulimit -d'],
+		{
+			env: { DEVFLOW_SCRIPT_ATTEMPT: '1' },
+			stdio: ['pipe', 'pipe', 'inherit'],
+		},
+	)
+	const closed = once(child, 'close')
+	let output = ''
+	child.stdout.setEncoding('utf8').on('data', (chunk) => {
+		output += chunk
+	})
+	expect(await closed).toEqual([0, null])
+	expect(output.trim()).toBe('917504')
+})
+
 test.each([1, 2])('recovers a committed checkpoint when %i acknowledgements are lost', async (lost) => {
 	const dir = await mkdtemp(join(tmpdir(), 'devflow-checkpoint-ack-'))
 	const runtime = await startWorkerRuntime(
@@ -300,6 +319,47 @@ test.each([1, 2])('recovers a committed checkpoint when %i acknowledgements are 
 		expect(await runtime.scriptCheckpoints(workerId, jobId)).toEqual([{ version: 1, state: { n: 1 }, output: 42 }])
 	} finally {
 		network.mockRestore()
+		await runtime.stop()
+		await rm(dir, { recursive: true, force: true })
+	}
+})
+
+test('idle expiry while a checkpoint acknowledgement is pending keeps the SQLite result resumable', async () => {
+	const dir = await mkdtemp(join(tmpdir(), 'devflow-checkpoint-idle-'))
+	const runtime = await startWorkerRuntime(
+		dir,
+		async () => 'inactive',
+		50,
+		async () => {},
+		500,
+	)
+	const workerId = randomUUID(),
+		jobId = randomUUID()
+	const committed = Promise.withResolvers<void>()
+	const release = Promise.withResolvers<void>()
+	const checkpoint = runtime.checkpointScript
+	const acknowledgement = vi.spyOn(runtime, 'checkpointScript').mockImplementation(async (...args) => {
+		await checkpoint(...args)
+		committed.resolve()
+		await release.promise
+	})
+	try {
+		await runtime.submitScript(workerId, {
+			jobId,
+			input: null,
+			source: 'export default async job => {await job.commit(1,"saved"); return 2}',
+		})
+		const claim = await runtime.claimScript(workerId)
+		if (!claim) throw new Error('Expected runnable job')
+		const attempt = executeWorkerScript(runtime, workerId, claim, AbortSignal.timeout(8000), 50, 800)
+		await committed.promise
+		await attempt
+		release.resolve()
+		await expect.poll(async () => (await runtime.readScript(workerId, jobId))?.status).toBe('paused')
+		expect(await runtime.scriptCheckpoints(workerId, jobId)).toEqual([{ version: 1, state: 1, output: 'saved' }])
+	} finally {
+		release.resolve()
+		acknowledgement.mockRestore()
 		await runtime.stop()
 		await rm(dir, { recursive: true, force: true })
 	}

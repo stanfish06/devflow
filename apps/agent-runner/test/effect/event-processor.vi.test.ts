@@ -184,6 +184,18 @@ describe('processClaudeEvents', () => {
 		expect(messages.slice(2)).toEqual(messages.slice(0, 2))
 	})
 
+	test('retains a bounded display preview when the rendered tool output alone exceeds the request limit', () => {
+		const text = 'い\n'.repeat(2_400_000)
+		const event = transformClaudeContentBlock({
+			sessionId: 's',
+			codingAgentSessionId: 'a',
+			role: 'user',
+			content: { type: 'tool_result', tool_use_id: 'call', content: text },
+		})
+		expect(Buffer.byteLength(JSON.stringify(event))).toBeLessThan(10 * 1024 * 1024)
+		expect(event?.toolResultContent).toContain(`Original length: ${Buffer.byteLength(text)} bytes.`)
+	})
+
 	test('sends large overlapping Bash output once and bounds escaped native-only bytes', () => {
 		const stdout = '✨'.repeat(2_000_000)
 		const content = 'prefix' + stdout

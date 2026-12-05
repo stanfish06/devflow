@@ -139,8 +139,10 @@ export async function executeWorkerScript(
 	stop.addEventListener('abort', interrupt, { once: true })
 	if (stop.aborted) interrupt()
 	let idleExpired = false
+	let pendingCheckpoints = 0
 	const idle = setTimeout(() => {
-		idleExpired = true
+		// A checkpoint with an outstanding acknowledgement may already be committed.
+		idleExpired = pendingCheckpoints === 0
 		interrupt()
 	}, idleMs)
 	let renewing = false
@@ -177,6 +179,7 @@ export async function executeWorkerScript(
 			response.writeHead(400).end()
 			return
 		}
+		pendingCheckpoints++
 		try {
 			await runtime.checkpointScript(
 				workerId,
@@ -186,7 +189,7 @@ export async function executeWorkerScript(
 				checkpoint.state,
 				checkpoint.output,
 			)
-			idle.refresh()
+			if (!controller.signal.aborted) idle.refresh()
 			response.writeHead(204).end()
 		} catch (error) {
 			if (error instanceof WorkerRuntimeHttpError && error.status === 400) {
@@ -196,6 +199,8 @@ export async function executeWorkerScript(
 			// An expired lease or unknown acknowledgement may already have advanced durable state.
 			interrupt()
 			response.writeHead(503).end()
+		} finally {
+			pendingCheckpoints--
 		}
 	})
 	let child: ReturnType<typeof spawn> | undefined

@@ -6,6 +6,7 @@ import * as ConfigProvider from 'effect/ConfigProvider'
 import { TestClock } from 'effect/testing'
 
 import type { DaemonServices } from '@/agents/claudecode/types'
+import { createInterruptState } from '@/agents/shared/interrupt-state.service'
 import type { DaemonRuntime } from '@/effects/runtime'
 import { ClaudeProcessEnvironment } from '@/effects/services/claude-sessions/claude-process-environment'
 import { createClaudeSessionExecutor } from '@/effects/services/claude-sessions/claude-session-executor'
@@ -21,7 +22,7 @@ import { GitRunnerConfigurationLive } from '@/effects/services/task-diff/git-com
 import { TaskDiffServiceRegistry } from '@/effects/services/task-diff/task-diff-service-registry.service'
 import { handleContinueSession } from '@/handlers/sessions/on-session-continue'
 import { HostUsageLimitsLive } from '@/lib/usage-limits/host-usage-limits'
-import { workerRunContext } from '@/orpc/worker-run'
+import { WorkerRunId, workerRunContext } from '@/orpc/worker-run'
 
 import { makeBasicEffectSession, makeSessionContext } from '../fixtures/effect-claude-runtime'
 import { createMockDaemonServices } from '../helpers/create-mock-daemon-services'
@@ -45,9 +46,11 @@ function makeClaudeSessionsTestLayer(
 	closeSession: (sessionId: string) => Effect.Effect<void> = () =>
 		Queue.offer(controls.closes, undefined).pipe(Effect.asVoid),
 	onTurn: Effect.Effect<void> = Effect.void,
+	currentSession: () => ReturnType<typeof makeBasicEffectSession> | undefined = () => undefined,
+	onStatus: (status: string | undefined) => void = () => {},
 ) {
 	const collections = {
-		sessions: { get: () => undefined, subscribeChanges: () => ({ unsubscribe: () => {} }) },
+		sessions: { get: currentSession, subscribeChanges: () => ({ unsubscribe: () => {} }) },
 		approvals: { subscribeChanges: () => ({ unsubscribe: () => {} }) },
 		tasks: { toArray: [] },
 		workspaceSetup: { toArray: [] },
@@ -85,10 +88,14 @@ function makeClaudeSessionsTestLayer(
 				}),
 			listEnabledContextShards: () => Effect.succeed({ data: [] }),
 			updateSession: (input) =>
-				(input.status === 'ready_for_input'
-					? Queue.offer(controls.readyForInput, undefined)
-					: Effect.void
-				).pipe(Effect.as({ success: true, transactionId: 'update-1' })),
+				Effect.sync(() => onStatus(input.status)).pipe(
+					Effect.andThen(
+						(input.status === 'ready_for_input'
+							? Queue.offer(controls.readyForInput, undefined)
+							: Effect.void
+						).pipe(Effect.as({ success: true, transactionId: 'update-1' })),
+					),
+				),
 			createConversationEvent: () => Effect.die('unused'),
 			recordUsage: () => Effect.succeed({ recorded: 0 }),
 			ensureConversationStream: (input) =>
@@ -237,6 +244,64 @@ describe('ClaudeSessionsLive lifecycle', () => {
 			await runtime.dispose()
 		}
 	})
+	for (const outcome of ['pause', 'newer generation'] as const) {
+		it(`rechecks ${outcome} after the previous worker closes and before opening the replacement SDK`, async ({
+			expect,
+		}) => {
+			const controls = await Effect.runPromise(makeControls)
+			const first = makeBasicEffectSession({ id: crypto.randomUUID(), worker_run_id: crypto.randomUUID() })
+			const next = { ...first, worker_run_id: crypto.randomUUID() }
+			const last = { ...first, worker_run_id: crypto.randomUUID() }
+			let current = first
+			const closing = Promise.withResolvers<void>()
+			const release = Promise.withResolvers<void>()
+			const acknowledged = Promise.withResolvers<void>()
+			const turns: Array<string | undefined> = []
+			const runtime = ManagedRuntime.make(
+				makeClaudeSessionsTestLayer(
+					controls,
+					() =>
+						Effect.gen(function* () {
+							if ((yield* WorkerRunId) === first.worker_run_id) {
+								closing.resolve()
+								yield* Effect.promise(() => release.promise)
+							}
+						}),
+					Effect.gen(function* () {
+						turns.push(yield* WorkerRunId)
+					}),
+					() => current,
+					(status) => {
+						if (status === 'interrupted') acknowledged.resolve()
+					},
+				),
+			)
+			const execute = createClaudeSessionExecutor(runtime as unknown as DaemonRuntime)
+			const services = createMockDaemonServices({})
+			const run = async (s: typeof first) =>
+				execute({ ...makeSessionContext(s), services, interruptState: await createInterruptState() })
+			try {
+				await run(first)
+				await runtime.runPromise(Queue.take(controls.readyForInput))
+				current = next
+				const second = run(next)
+				await closing.promise
+				current = outcome === 'pause' ? { ...next, status: 'interrupt_requested' } : last
+				const third = outcome === 'pause' ? Promise.resolve() : run(last)
+				release.resolve()
+				await Promise.all([second, third])
+				if (outcome === 'pause') await acknowledged.promise
+				else await runtime.runPromise(Queue.take(controls.readyForInput))
+				expect(turns).toEqual(
+					outcome === 'pause' ? [first.worker_run_id] : [first.worker_run_id, last.worker_run_id],
+				)
+			} finally {
+				release.resolve()
+				await runtime.dispose()
+			}
+		})
+	}
+
 	it.effect('closes the actual SDK resource when the completed session reaches its idle TTL', ({ expect }) =>
 		Effect.gen(function* () {
 			const controls = yield* makeControls
