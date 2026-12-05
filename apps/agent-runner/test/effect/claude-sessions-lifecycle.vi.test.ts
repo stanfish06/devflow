@@ -1,26 +1,34 @@
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk'
 import * as BunServices from '@effect/platform-bun/BunServices'
 import { describe, it } from '@effect/vitest'
-import { Deferred, Effect, Fiber, Layer, Queue, Stream } from 'effect'
+import { Deferred, Effect, Fiber, Layer, ManagedRuntime, Queue, Stream } from 'effect'
 import * as ConfigProvider from 'effect/ConfigProvider'
 import { TestClock } from 'effect/testing'
 
 import type { DaemonServices } from '@/agents/claudecode/types'
+import type { DaemonRuntime } from '@/effects/runtime'
 import { ClaudeProcessEnvironment } from '@/effects/services/claude-sessions/claude-process-environment'
+import { createClaudeSessionExecutor } from '@/effects/services/claude-sessions/claude-session-executor'
 import { makeClaudeSessionsLive } from '@/effects/services/claude-sessions/claude-sessions.live'
 import { ClaudeSessions } from '@/effects/services/claude-sessions/claude-sessions.service'
 import { ClaudeSdk } from '@/effects/services/claude-sessions/sdk/claude-sdk-session.service'
+import { DaemonApiLive } from '@/effects/services/daemon-api/daemon-api.layer'
 import { DaemonApi } from '@/effects/services/daemon-api/daemon-api.service'
 import { DaemonCollections } from '@/effects/services/daemon-collections/daemon-collections.service'
 import { DaemonTaskSync } from '@/effects/services/daemon-task-sync'
 import { DurableStreamFetch } from '@/effects/services/stream-producer/durable-stream-fetch'
 import { GitRunnerConfigurationLive } from '@/effects/services/task-diff/git-command-runner.layer'
 import { TaskDiffServiceRegistry } from '@/effects/services/task-diff/task-diff-service-registry.service'
+import { handleContinueSession } from '@/handlers/sessions/on-session-continue'
 import { HostUsageLimitsLive } from '@/lib/usage-limits/host-usage-limits'
+import { workerRunContext } from '@/orpc/worker-run'
 
 import { makeBasicEffectSession, makeSessionContext } from '../fixtures/effect-claude-runtime'
+import { createMockDaemonServices } from '../helpers/create-mock-daemon-services'
+import { makeSessionChange } from '../helpers/session-fixtures'
 import { makeUnusedBrowserService } from '../mocks/browser.mock'
 import { makeHostLoginGithubCredentials } from '../mocks/github-credentials.mock'
+import { createMockORPCClient } from '../mocks/orpc-client.mock'
 import { makeMockTaskWorkspaceContextLayer } from '../mocks/task-workspace-context.mock'
 
 interface LifecycleControls {
@@ -36,9 +44,10 @@ function makeClaudeSessionsTestLayer(
 	controls: LifecycleControls,
 	closeSession: (sessionId: string) => Effect.Effect<void> = () =>
 		Queue.offer(controls.closes, undefined).pipe(Effect.asVoid),
+	onTurn: Effect.Effect<void> = Effect.void,
 ) {
 	const collections = {
-		sessions: { subscribeChanges: () => ({ unsubscribe: () => {} }) },
+		sessions: { get: () => undefined, subscribeChanges: () => ({ unsubscribe: () => {} }) },
 		approvals: { subscribeChanges: () => ({ unsubscribe: () => {} }) },
 		tasks: { toArray: [] },
 		workspaceSetup: { toArray: [] },
@@ -51,12 +60,13 @@ function makeClaudeSessionsTestLayer(
 			ConfigProvider.fromUnknown({
 				HOME: '/tmp',
 				PATH: process.env.PATH ?? '',
-				DEVFLOW_CLAUDE_PATH: '/bin/echo',
+				DEVFLOW_CLAUDE_PATH: process.execPath,
 				DEVFLOW_CLAUDE_SESSION_IDLE_TTL: '10 minutes',
 				DEVFLOW_SYNC_ORIGIN: 'http://127.0.0.1:1',
 			}),
 		),
 		Layer.succeed(DaemonApi, {
+			workerRecoveryContext: () => Effect.die('unused'),
 			orchestrateWorker: () => Effect.die('unused'),
 			updateProviderLogin: () => Effect.die('unused'),
 			getWorkspaceRepositoryStatus: () => Effect.die('unused'),
@@ -143,6 +153,7 @@ function makeClaudeSessionsTestLayer(
 	})
 	const processOpenSession: Parameters<typeof makeClaudeSessionsLive>[0] = (input) => {
 		const completeResult = (input.onResult ?? Effect.void).pipe(
+			Effect.andThen(onTurn),
 			Effect.andThen(Queue.offer(controls.readyForInput, undefined)),
 		)
 		return completeResult.pipe(
@@ -162,6 +173,70 @@ const makeControls = Effect.gen(function* () {
 })
 
 describe('ClaudeSessionsLive lifecycle', () => {
+	it('closes the previous worker SDK and fences delayed callback writes across a cold continuation', async ({
+		expect,
+	}) => {
+		const controls = await Effect.runPromise(makeControls)
+		const first = makeBasicEffectSession({ id: crypto.randomUUID(), worker_run_id: crypto.randomUUID() })
+		const next = { ...first, worker_run_id: crypto.randomUUID(), status: 'resuming' as const }
+		const writes: Array<[string | undefined, string | undefined]> = []
+		const client = createMockORPCClient({
+			sessions: {
+				update: async (input: { status?: string }) => {
+					writes.push([input.status, workerRunContext.getStore()])
+					return { success: true, transactionId: 'test' }
+				},
+			},
+		})
+		const write = (status: 'ready_for_input' | 'interrupted') =>
+			Effect.gen(function* () {
+				const api = yield* DaemonApi
+				yield* api.updateSession({ sessionId: first.id, status })
+			}).pipe(Effect.provide(DaemonApiLive(client)), Effect.orDie)
+		const runtime = ManagedRuntime.make(
+			makeClaudeSessionsTestLayer(controls, () => write('interrupted'), write('ready_for_input')),
+		)
+		const daemonRuntime = runtime as unknown as DaemonRuntime
+		const execute = createClaudeSessionExecutor(daemonRuntime)
+		const services = createMockDaemonServices({
+			orpc: client,
+			daemonRuntime,
+			executors: {
+				claude: execute,
+				codelayer: async () => {
+					throw new Error('Unexpected provider')
+				},
+				fold: async () => {
+					throw new Error('Unexpected provider')
+				},
+			},
+		})
+		try {
+			await execute({ ...makeSessionContext(first), services })
+			await runtime.runPromise(Queue.take(controls.readyForInput))
+			// SDK callbacks can come from outside the launch handler's async context.
+			await runtime.runPromise(Queue.offer(controls.events, resultEvent))
+			await runtime.runPromise(Queue.take(controls.readyForInput))
+			const change = makeSessionChange({
+				type: 'update',
+				value: next,
+				previousValue: { ...first, status: 'ready_for_input' },
+			})
+			await handleContinueSession(change, services)
+			await runtime.runPromise(Queue.take(controls.readyForInput))
+			await handleContinueSession(change, services)
+			expect(writes).toEqual([
+				['ready_for_input', first.worker_run_id],
+				['ready_for_input', first.worker_run_id],
+				['running', next.worker_run_id],
+				['interrupted', first.worker_run_id],
+				['ready_for_input', next.worker_run_id],
+				['running', next.worker_run_id],
+			])
+		} finally {
+			await runtime.dispose()
+		}
+	})
 	it.effect('closes the actual SDK resource when the completed session reaches its idle TTL', ({ expect }) =>
 		Effect.gen(function* () {
 			const controls = yield* makeControls

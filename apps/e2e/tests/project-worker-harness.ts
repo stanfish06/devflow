@@ -25,38 +25,113 @@ export async function withProjectWorker(
 ) {
 	page.setDefaultTimeout(15_000)
 	const { config, client } = await connectToStack()
-	const fixture = await nativeFixture(config.userId, config.organizationId, model)
-	const project = 'Journal ' + fixture.hostId.slice(0, 8)
-	const {
-		rows: [row],
-	} = await client.query<{ id: string }>('SELECT uuidv7() AS id')
-	const projectId = row!.id
-	const launchErrors: string[] = []
-	const pageErrors: string[] = []
-	page.on('pageerror', (e) => pageErrors.push(e.message))
-	// A host or agent selection regression must fail before dispatching to another machine.
-	await page.route('**/rpc/api/v1/tasks/v2/create', async (route) => {
-		const launch = route.request().postDataJSON()
-		if (
-			launch.projectId === projectId &&
-			launch.firstSession.hostId === fixture.hostId &&
-			launch.firstSession.codingAgent === 'codelayer' &&
-			launch.firstSession.provider === 'codex' &&
-			launch.firstSession.intent === 'unknown' &&
-			launch.firstSession.title
-		)
-			await route.continue()
-		else {
-			launchErrors.push('Unexpected project, host, agent, or classification')
-			await route.abort()
-		}
-	})
-	await page.route('**/rpc/api/v1/ai/**', (route) => route.abort())
-	let daemon = fixture.startDaemon()
-	let milestone = 'waiting for the isolated fixture host'
-	console.log('Worker fixture:', fixture.run)
-	const heartbeat = setInterval(() => console.log('Worker fixture:', milestone), 10_000)
+	const cleanup: Array<() => Promise<unknown> | void> = [() => client.end()]
+	let failure: { error: unknown } | undefined
 	try {
+		const fixture = await nativeFixture(config.userId, config.organizationId, model)
+		cleanup.push(() => fixture.close())
+		const project = 'Journal ' + fixture.hostId.slice(0, 8)
+		const {
+			rows: [row],
+		} = await client.query<{ id: string }>('SELECT uuidv7() AS id')
+		if (!row) throw new Error('Could not allocate fixture project')
+		const projectId = row.id
+		const launchErrors: string[] = []
+		const pageErrors: string[] = []
+		const scope: { taskId?: string; sessionId?: string } = {}
+		page.on('pageerror', (e) => pageErrors.push(e.message))
+		const fixtureTask = async (id: string) => {
+			if (!id || (scope.taskId && scope.taskId !== id)) return false
+			const existing = await client.query('SELECT project_id FROM tasks WHERE id=$1', [id])
+			return existing.rowCount === 0 || existing.rows[0]?.project_id === projectId
+		}
+		const localAccount = async (pick: unknown) => {
+			if (pick === null) return true
+			if (pick !== undefined) return false
+			const defaults = await client.query(
+				'SELECT EXISTS(SELECT 1 FROM user_settings WHERE organization_id=$1 AND user_id=$2 AND default_github_account_id IS NOT NULL) OR EXISTS(SELECT 1 FROM project_user_settings WHERE organization_id=$1 AND user_id=$2 AND project_id=$3 AND github_account_id IS NOT NULL) AS assigned',
+				[config.organizationId, config.userId, projectId],
+			)
+			return defaults.rows[0]?.assigned === false
+		}
+		await page.route(/\/rpc\/api\/v1\/(tasks|sessions)\//, async (route) => {
+			const path = new URL(route.request().url()).pathname.split('/rpc/api/v1/')[1]
+			const input = route.request().postDataJSON()
+			let allowed = false
+			switch (path) {
+				case 'tasks/list':
+				case 'sessions/list':
+				case 'sessions/events/list':
+					allowed = true
+					break
+				case 'tasks/saveDraft': {
+					const draft = input.draftLaunch
+					allowed =
+						launch === 'draft' &&
+						input.durableWorker === true &&
+						draft?.target?.projectId === projectId &&
+						draft.hostId === fixture.hostId &&
+						draft.settings.agent === 'codelayer' &&
+						draft.settings.permissionsMode === 'bypass' &&
+						draft.prompt === fixture.prompt &&
+						(await fixtureTask(input.id)) &&
+						(await localAccount(draft.githubAccountId))
+					if (allowed) scope.taskId = input.id
+					break
+				}
+				case 'tasks/v2/create': {
+					const first = input.firstSession
+					allowed =
+						input.projectId === projectId &&
+						input.durableWorker === true &&
+						input.workspaceId === input.taskId &&
+						input.repositories?.length === 1 &&
+						input.repositories[0].repositoryIdentity === fixture.identity &&
+						input.repositories[0].remoteUrl === fixture.remote &&
+						input.repositories[0].autoPushBranch === false &&
+						first?.hostId === fixture.hostId &&
+						first.id === input.sessionId &&
+						first.codingAgent === 'codelayer' &&
+						first.provider === 'codex' &&
+						first.permissionsMode === 'bypass' &&
+						first.intent === 'unknown' &&
+						first.title &&
+						first.text.includes(fixture.prompt) &&
+						(await fixtureTask(input.taskId)) &&
+						(await localAccount(input.githubAccountId))
+					if (allowed) {
+						scope.taskId = input.taskId
+						scope.sessionId = first.id
+					}
+					break
+				}
+				case 'tasks/controlWorker':
+					allowed = !!scope.taskId && input.taskId === scope.taskId
+					break
+				case 'sessions/v2/continue':
+					allowed = !!scope.sessionId && input.sessionId === scope.sessionId
+					break
+			}
+			if (allowed) await route.continue()
+			else {
+				launchErrors.push('Blocked unexpected fixture request to ' + path)
+				await route.abort()
+			}
+		})
+		await page.route('**/rpc/api/v1/ai/**', (route) => route.abort())
+		// Each cleanup runs even if an earlier one fails, including when setup itself fails.
+		cleanup.push(() => client.query('DELETE FROM online_hosts WHERE host_id=$1', [fixture.hostId]))
+		cleanup.push(() =>
+			client.query('DELETE FROM repository_locations_for_user_for_host WHERE host_id=$1', [fixture.hostId]),
+		)
+		cleanup.push(() => client.query('DELETE FROM sessions WHERE host_id=$1', [fixture.hostId]))
+		cleanup.push(() => client.query('DELETE FROM project WHERE id=$1', [projectId]))
+		let daemon = fixture.startDaemon()
+		cleanup.push(() => daemon.crash())
+		let milestone = 'waiting for the isolated fixture host'
+		console.log('Worker fixture:', fixture.run)
+		const heartbeat = setInterval(() => console.log('Worker fixture:', milestone), 10_000)
+		cleanup.push(() => clearInterval(heartbeat))
 		await expect
 			.poll(
 				async () => {
@@ -103,6 +178,14 @@ export async function withProjectWorker(
 		url.searchParams.set('host', fixture.hostId)
 		await page.goto(url.href)
 		await chooseModel(page, /^GPT[- ]?\d/i)
+		const accounts = await client.query(
+			'SELECT EXISTS(SELECT 1 FROM github_accounts WHERE organization_id=$1 AND user_id=$2) AS available',
+			[config.organizationId, config.userId],
+		)
+		if (accounts.rows[0]?.available) {
+			await page.getByRole('button', { name: /^GitHub account:/ }).click()
+			await page.getByRole('button', { name: /Host's own gh login/i }).click()
+		}
 		await page.getByRole('textbox', { name: 'Message the agent' }).fill(fixture.prompt)
 		if (launch === 'draft') {
 			await page.getByRole('button', { name: 'More ways to start' }).click()
@@ -118,7 +201,7 @@ export async function withProjectWorker(
 		expect(launchErrors).toEqual([])
 		await expect(page).toHaveURL(/\/board/, { timeout: 15_000 })
 		const card = page.locator('[data-task-id]').filter({ hasText: project }).filter({ hasText: fixture.prompt })
-		await expect(card.locator('[data-worker-state]')).toContainText(/running/i)
+		await expect(card.locator('[data-worker-state]')).toHaveAttribute('data-worker-state', 'running')
 		const taskId = await card.getAttribute('data-task-id')
 		const {
 			rows: [session],
@@ -127,6 +210,7 @@ export async function withProjectWorker(
 			[taskId],
 		)
 		expect(session!.host_id).toBe(fixture.hostId)
+		expect({ taskId, sessionId: session!.id }).toEqual(scope)
 		await verify({
 			client,
 			fixture,
@@ -152,14 +236,21 @@ export async function withProjectWorker(
 		})
 		expect(launchErrors).toEqual([])
 		expect(pageErrors).toEqual([])
-	} finally {
-		clearInterval(heartbeat)
-		await daemon.crash()
-		fixture.close()
-		await client.query('DELETE FROM project WHERE id=$1', [projectId])
-		await client.query('DELETE FROM sessions WHERE host_id=$1', [fixture.hostId])
-		await client.query('DELETE FROM repository_locations_for_user_for_host WHERE host_id=$1', [fixture.hostId])
-		await client.query('DELETE FROM online_hosts WHERE host_id=$1', [fixture.hostId])
-		await client.end()
+	} catch (error) {
+		failure = { error }
 	}
+	const errors: unknown[] = []
+	for (const release of cleanup.reverse()) {
+		try {
+			await release()
+		} catch (error) {
+			errors.push(error)
+		}
+	}
+	if (errors.length) {
+		const cleanupError = new AggregateError(errors, 'Worker fixture cleanup failed')
+		if (!failure) throw cleanupError
+		console.error(cleanupError)
+	}
+	if (failure) throw failure.error
 }

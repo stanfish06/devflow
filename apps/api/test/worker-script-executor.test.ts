@@ -10,7 +10,7 @@ import { createInterface } from 'node:readline'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 
 import { executeWorkerScript } from '../src/devflow/worker-script-executor'
 import { startWorkerRuntime, type ScriptStatus, type ScriptSubmission } from '../src/devflow/worker-supervisor-runtime'
@@ -145,7 +145,7 @@ test('executor records failed scripts and rejects ambient network access', async
 	}
 }, 15000)
 
-test.each(['startup signal', 'response signal', 'malformed response', 'compiler error'] as const)(
+test.each(['startup signal', 'startup failure', 'response signal', 'malformed response', 'compiler error'] as const)(
 	'preserves lease recovery for interruptions and records invalid scripts (%s)',
 	async (scenario) => {
 		const dir = await mkdtemp(join(tmpdir(), 'devflow-attempt-recovery-'))
@@ -181,14 +181,18 @@ test.each(['startup signal', 'response signal', 'malformed response', 'compiler 
 						event: 'listen', socket: 'http', port: server.address().port
 					})))
 				`
-				await writeFile(binary, '#!/usr/bin/env node\n' + fixture, { mode: 0o700 })
+				await writeFile(
+					binary,
+					'#!/usr/bin/env node\n' + (scenario === 'startup failure' ? 'process.exit(74)' : fixture),
+					{ mode: 0o700 },
+				)
 			}
 			const source = scenario === 'compiler error' ? 'export default ! !' : 'export default () => null'
 			await runtime.submitScript(workerId, { jobId, source, input: null })
 			const claim = await runtime.claimScript(workerId)
 			if (!claim) throw new Error('Expected a runnable job')
 			await executeWorkerScript(runtime, workerId, claim, AbortSignal.timeout(10000), 75, 5000, undefined, binary)
-			if (scenario === 'startup signal' || scenario === 'response signal') {
+			if (scenario === 'startup signal' || scenario === 'startup failure' || scenario === 'response signal') {
 				await expect.poll(async () => (await runtime.readScript(workerId, jobId))?.status).toBe('paused')
 			} else {
 				expect(await runtime.readScript(workerId, jobId)).toMatchObject({
@@ -225,5 +229,78 @@ test('closing the API pipe kills an attempt blocked in synchronous user code', a
 	} finally {
 		child.stdin.end()
 		expect(await closed).toEqual([null, 'SIGKILL'])
+	}
+})
+
+test.skipIf(process.platform !== 'linux')(
+	'the Linux attempt refuses an ArrayBuffer over its process memory budget',
+	async () => {
+		const dir = await mkdtemp(join(tmpdir(), 'devflow-script-memory-'))
+		const runtime = await startWorkerRuntime(dir, async () => 'inactive')
+		const workerId = randomUUID(),
+			jobId = randomUUID()
+		try {
+			await runtime.submitScript(workerId, {
+				jobId,
+				input: null,
+				source: 'export default () => { try { return new ArrayBuffer(2 ** 31).byteLength } catch(e) { return e.name } }',
+			})
+			const claim = await runtime.claimScript(workerId)
+			if (!claim) throw new Error('Missing claim')
+			await executeWorkerScript(runtime, workerId, claim, AbortSignal.timeout(10000))
+			expect(await runtime.readScript(workerId, jobId)).toMatchObject({
+				status: 'completed',
+				result: 'RangeError',
+			})
+		} finally {
+			await runtime.stop()
+			await rm(dir, { recursive: true, force: true })
+		}
+	},
+)
+
+test.each([1, 2])('recovers a committed checkpoint when %i acknowledgements are lost', async (lost) => {
+	const dir = await mkdtemp(join(tmpdir(), 'devflow-checkpoint-ack-'))
+	const runtime = await startWorkerRuntime(
+		dir,
+		async () => 'inactive',
+		50,
+		async () => {},
+		600,
+	)
+	const workerId = randomUUID(),
+		jobId = randomUUID()
+	const bodies: unknown[] = []
+	const nativeFetch = globalThis.fetch
+	const network = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+		const response = await nativeFetch(input, init)
+		if (String(input).endsWith('/script-checkpoint')) {
+			bodies.push(init?.body)
+			if (bodies.length <= lost) {
+				await response.body?.cancel()
+				throw new TypeError('Acknowledgement lost after commit')
+			}
+		}
+		return response
+	})
+	try {
+		await runtime.submitScript(workerId, {
+			jobId,
+			source: 'export default async (job) => { await job.commit({n:1}, 42); return 1 }',
+			input: null,
+		})
+		const claim = await runtime.claimScript(workerId)
+		if (!claim) throw new Error('Missing claim')
+		await executeWorkerScript(runtime, workerId, claim, AbortSignal.timeout(9000), 75)
+		expect(bodies).toHaveLength(2)
+		expect(bodies[0]).toBe(bodies[1])
+		await expect
+			.poll(async () => (await runtime.readScript(workerId, jobId))?.status)
+			.toBe(lost === 1 ? 'completed' : 'paused')
+		expect(await runtime.scriptCheckpoints(workerId, jobId)).toEqual([{ version: 1, state: { n: 1 }, output: 42 }])
+	} finally {
+		network.mockRestore()
+		await runtime.stop()
+		await rm(dir, { recursive: true, force: true })
 	}
 })

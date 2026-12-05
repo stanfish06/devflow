@@ -240,6 +240,7 @@ export async function startTask(api: ApiClient, input: StartTaskInput): Promise<
 				sessionId: ids.sessionId,
 				eventId: ids.eventId,
 				projectId: target.project.id,
+				durableWorker: input.durableWorker || undefined,
 				vmScope: input.vmScope,
 				vmCpus: input.vmCpus,
 				vmMemoryGiB: input.vmMemoryGiB,

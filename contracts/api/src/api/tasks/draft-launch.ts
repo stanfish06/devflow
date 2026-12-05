@@ -15,7 +15,7 @@ export const DraftLaunchSchema = z
 	.object({
 		durableWorker: z.boolean().optional(),
 		githubAccountId: LaunchGithubAccountIdSchema,
-		version: z.literal([1, 2]),
+		version: z.literal([1, 2, 3]),
 		prompt: z.string(),
 		attachments: z.array(LaunchTaskDraftAttachmentInputSchema).max(50),
 		target: z.discriminatedUnion('kind', [

@@ -1,4 +1,4 @@
-import { WorkerRunScriptSchema } from '@devflow/api-contract/daemon/workers/orchestrate'
+import { WorkerRunScriptSchema, type WorkerAction } from '@devflow/api-contract/daemon/workers/orchestrate'
 import { projects } from '@devflow/db/tables/projects'
 import { tasks } from '@devflow/db/tables/tasks'
 import { workerOrchestrationCommands as commands } from '@devflow/db/tables/worker-orchestration-commands'
@@ -8,7 +8,9 @@ import { and, eq, gt, isNotNull, lte, or, sql } from 'drizzle-orm'
 
 import { projectReadableByActor } from '../effects/project-workspace/project-authorization'
 import type { PostgresDbClient } from '../effects/services/postgres/postgres-db.service'
-import { inspectWorkerScripts, submitWorkerScript } from './worker-scripts'
+import { workerRuntime } from './worker-journal'
+import { inspectWorkerScripts, submitWorkerScript, syncWorkerScriptMode } from './worker-scripts'
+import { WorkerRuntimeHttpError, type ScriptCheckpoint, type ScriptStatus } from './worker-supervisor-runtime'
 
 type Receipt = typeof commands.$inferSelect
 type PendingScript = NonNullable<Receipt['pending_script']>
@@ -38,16 +40,36 @@ function scriptReceipt(workerId: string, jobId?: string) {
 	)
 }
 
+const cancelled = 'The worker or its parent is no longer available.'
+
 function pendingStatus(jobId: string, error: string | null) {
 	return {
 		jobId,
-		status: error ? 'killed' : 'pending_delivery',
+		status: error === cancelled ? 'killed' : error ? 'failed' : 'pending_delivery',
 		version: 0,
 		attempts: 0,
 		state: null,
 		result: null,
 		error,
 	}
+}
+
+// Leave small values inline. Larger values can be read in exact JSON fragments by job ID and checkpoint version.
+export function compactScriptValues(
+	record: ScriptStatus | ScriptCheckpoint | ReturnType<typeof pendingStatus>,
+	fields: readonly ('state' | 'output' | 'result')[],
+) {
+	const compact: Record<string, unknown> = { ...record }
+	const omitted: Record<string, { characters: number }> = {}
+	for (const field of fields) {
+		const serialized = JSON.stringify(compact[field])
+		if (serialized && Buffer.byteLength(serialized) > 4096) {
+			compact[field] = null
+			omitted[field] = { characters: serialized.length }
+		}
+	}
+	if (Object.keys(omitted).length) compact.omitted = omitted
+	return compact
 }
 
 async function lockDeliveryTask(db: PostgresDbClient, taskId: string, scope: PendingScript) {
@@ -98,16 +120,30 @@ export async function deliverWorkerScript(db: PostgresDbClient, workerId: string
 		if (!receipt) throw new ORPCError('NOT_FOUND')
 		if (receipt.script_delivery_error) return pendingStatus(jobId, receipt.script_delivery_error)
 		if (!receipt.pending_script) return (await inspectWorkerScripts(workerId, { jobId })).job
-		if (!parent || !target || parent.state === 'killed' || target.state === 'killed') {
-			const error = 'The worker or its parent is no longer available.'
+		const retryAt = new Date(Date.now() + 5_000)
+		async function defer() {
+			await tx.update(commands).set({ script_due_at: retryAt }).where(key)
+			return pendingStatus(jobId, null)
+		}
+		async function fail(message: string) {
 			await tx
 				.update(commands)
-				.set({ pending_script: null, script_due_at: null, script_delivery_error: error })
+				.set({ pending_script: null, script_due_at: null, script_delivery_error: message })
 				.where(key)
-			return pendingStatus(jobId, error)
+			return pendingStatus(jobId, message)
 		}
-		// Keep paused jobs durable and move deferred entries behind other due submissions.
-		const retryAt = new Date(Date.now() + 5_000)
+		// SQLite may have committed a previous attempt whose PostgreSQL acknowledgement rolled back.
+		let accepted
+		try {
+			accepted = await workerRuntime().readScript(workerId, jobId)
+		} catch {
+			return defer()
+		}
+		if (accepted) {
+			await tx.update(commands).set({ pending_script: null, script_due_at: null }).where(key)
+			return accepted
+		}
+		if (!parent || !target || parent.state === 'killed' || target.state === 'killed') return fail(cancelled)
 		if (
 			[parent, target].some(
 				(task) =>
@@ -116,23 +152,27 @@ export async function deliverWorkerScript(db: PostgresDbClient, workerId: string
 					task.workspaceArchived ||
 					(task.state && task.state !== 'running'),
 			)
-		) {
-			await tx.update(commands).set({ script_due_at: retryAt }).where(key)
-			return pendingStatus(jobId, null)
+		)
+			return defer()
+		let saved
+		try {
+			saved = definition.parse(JSON.parse(receipt.pending_script.definitionJson))
+		} catch {
+			return fail('Stored script definition is invalid.')
 		}
-		const saved = definition.parse(JSON.parse(receipt.pending_script.definitionJson))
 		let job
 		try {
+			if ((await syncWorkerScriptMode(tx, workerRuntime(), workerId)) !== 'running') return defer()
 			job = await submitWorkerScript(workerId, {
 				jobId,
 				source: saved.source,
 				input: saved.input ?? null,
 				onInterrupt: saved.onInterrupt,
 			})
-		} catch {
-			// A lost acknowledgement leaves the same job ID and definition available to the next scan.
-			await tx.update(commands).set({ script_due_at: retryAt }).where(key)
-			return pendingStatus(jobId, null)
+		} catch (error) {
+			if (error instanceof WorkerRuntimeHttpError && error.status === 400)
+				return fail('Worker rejected the stored script definition.')
+			return defer()
 		}
 		await tx.update(commands).set({ pending_script: null, script_due_at: null }).where(key)
 		return job
@@ -148,7 +188,26 @@ export async function flushPendingWorkerScripts(db: PostgresDbClient): Promise<v
 		.limit(8)
 	// Bound concurrent database locks and local runtime requests when many jobs await delivery.
 	for (let i = 0; i < due.length; i += 4) {
-		await Promise.all(due.slice(i, i + 4).map(({ workerId, jobId }) => deliverWorkerScript(db, workerId, jobId)))
+		const batch = due.slice(i, i + 4)
+		await Promise.allSettled(
+			batch.map(async ({ workerId, jobId }) => {
+				try {
+					await deliverWorkerScript(db, workerId, jobId)
+				} catch (error) {
+					console.error(
+						'Worker script delivery failed',
+						workerId,
+						jobId,
+						error instanceof Error ? error.name : 'Unknown error',
+					)
+					// Unexpected failures must not starve the rest of the outbox or worker enrollment.
+					await db
+						.update(commands)
+						.set({ script_due_at: new Date(Date.now() + 30_000) })
+						.where(and(scriptReceipt(workerId, jobId), lte(commands.script_due_at, sql`now()`)))
+				}
+			}),
+		)
 	}
 }
 
@@ -156,7 +215,7 @@ export async function flushPendingWorkerScripts(db: PostgresDbClient): Promise<v
 export async function inspectOrchestratedScripts(
 	db: PostgresDbClient,
 	workerId: string,
-	options: { jobId?: string; after?: number; afterJobId?: string },
+	options: Extract<WorkerAction, { kind: 'status' }>,
 ) {
 	const pending = await db
 		.select({ jobId: commands.result_id, error: commands.script_delivery_error })
@@ -170,12 +229,18 @@ export async function inspectOrchestratedScripts(
 		)
 		.orderBy(commands.result_id)
 		.limit(50)
-	if (options.jobId && pending[0])
-		return { job: pendingStatus(pending[0].jobId, pending[0].error), checkpoints: [], nextAfter: null }
+
 	let status
 	try {
-		status = await inspectWorkerScripts(workerId, options)
+		status = await inspectWorkerScripts(
+			workerId,
+			options.slice?.version ? { jobId: options.jobId, after: options.slice.version - 1, limit: 1 } : options,
+		)
 	} catch (error) {
+		if (options.jobId && pending[0]) {
+			if (options.slice) throw new ORPCError('CONFLICT', { message: 'This job has not produced a value.' })
+			return { job: pendingStatus(pending[0].jobId, pending[0].error), checkpoints: [], nextAfter: null }
+		}
 		if (options.jobId) throw error
 		// PostgreSQL still identifies accepted jobs while SQLite restarts. Mark unknown progress explicitly.
 		const receipts = await db
@@ -216,6 +281,40 @@ export async function inspectOrchestratedScripts(
 		const page = lastOnDisk ? jobs.filter((job) => job.jobId <= lastOnDisk) : jobs
 		return { jobs: page, nextAfterJobId: page.at(-1)?.jobId ?? null }
 	}
-	const last = status.checkpoints.at(-1)?.version
-	return { ...status, nextAfter: last !== undefined && last < status.job.version ? last : null }
+	const job = compactScriptValues(status.job, ['state', 'result'])
+	if (options.slice) {
+		const { field, version, offset = 0 } = options.slice
+		const checkpoint = status.checkpoints[0]
+		if (field !== 'result' && (!checkpoint || checkpoint.version !== version))
+			throw new ORPCError('NOT_FOUND', { message: 'Unknown checkpoint version' })
+		const value = field === 'result' ? status.job.result : checkpoint?.[field]
+		const serialized = JSON.stringify(value)
+		if (serialized === undefined || offset > serialized.length)
+			throw new ORPCError('BAD_REQUEST', { message: 'Value slice offset is outside the serialized JSON.' })
+		const text = serialized.slice(offset, offset + 2048)
+		const end = offset + text.length
+		return {
+			jobId: status.job.jobId,
+			slice: {
+				field,
+				version: version ?? null,
+				offset,
+				text,
+				characters: serialized.length,
+				nextOffset: end < serialized.length ? end : null,
+			},
+		}
+	}
+	const checkpoints: Record<string, unknown>[] = []
+	let bytes = 0
+	let last
+	for (const entry of status.checkpoints) {
+		const compact = compactScriptValues(entry, ['state', 'output'])
+		const size = Buffer.byteLength(JSON.stringify(compact))
+		if (bytes + size > 16_384) break
+		checkpoints.push(compact)
+		bytes += size
+		last = entry.version
+	}
+	return { job, checkpoints, nextAfter: last !== undefined && last < status.job.version ? last : null }
 }

@@ -4,7 +4,6 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 
-import { WORKER_RECOVERY_PREFIX } from '@devflow/schemas/effect/session/worker-recovery'
 import { Effect } from 'effect'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 
@@ -150,13 +149,9 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
 		if (command) {
 			const item = { id: 'shell-1', type: 'commandExecution', command, cwd: process.cwd() }
 			send({ method: 'item/started', params: { item } })
-			const timer = setInterval(() => {
-				if (!require('node:fs').existsSync('call-recorded')) return
-				clearInterval(timer)
-				const result = require('node:child_process').spawnSync('bash', ['-c', command], { encoding: 'utf8' })
-				send({ method: 'item/completed', params: { item: { ...item, status: result.status ? 'failed' : 'completed', exitCode: result.status, aggregatedOutput: result.stdout + result.stderr } } })
-				send({ method: 'turn/completed', params: { turn: { status: 'completed' } } })
-			}, 10)
+			const result = require('node:child_process').spawnSync('bash', ['-c', command], { encoding: 'utf8' })
+			send({ method: 'item/completed', params: { item: { ...item, status: result.status ? 'failed' : 'completed', exitCode: result.status, aggregatedOutput: result.stdout + result.stderr } } })
+			send({ method: 'turn/completed', params: { turn: { status: 'completed' } } })
 			return
 		}
 		send({ method: 'item/completed', params: { item: { type: 'agentMessage', text: params.input.at(-1).text } } })
@@ -186,10 +181,10 @@ describe('Codex conversation events', () => {
 			try {
 				const command = 'printf hello; printf warning >&2; exit 4'
 				installTestAppServer(dir, { resumeError: error, shellCommand: command })
-				const create = vi.fn(async (input: { eventType: string }) => {
-					if (input.eventType === 'tool_call') writeFileSync(join(dir, 'call-recorded'), '')
-				})
-				const prompt = WORKER_RECOVERY_PREFIX + 'Assignment and journaled results'
+				const create = vi.fn(async (_input: { eventType: string }) => ({}))
+				const prompt = 'resume'
+				const savedPrompt = 'Original assignment and journaled results from the authenticated API'
+				const recoveryContext = vi.fn(async () => ({ prompt: savedPrompt }))
 				const task = { id: 'task', sandbox: 'none', worker_session_id: worker ? 'session' : null }
 				const update = vi.fn()
 				const ctx = {
@@ -205,6 +200,7 @@ describe('Codex conversation events', () => {
 					services: {
 						daemonRuntime: { runPromise: vi.fn().mockResolvedValue(null) },
 						orpc: {
+							workers: { recoveryContext },
 							sessions: {
 								update,
 								workflowSkill: async () => ({ skill: null, conversation: [] }),
@@ -224,9 +220,12 @@ describe('Codex conversation events', () => {
 				const requests = readJsonLines(join(dir, 'requests.jsonl'))
 				expect(requests.filter((rpc) => rpc.method === 'thread/start')).toHaveLength(restores ? 1 : 0)
 				expect(requests.filter((rpc) => rpc.method === 'turn/start')).toHaveLength(restores ? 1 : 0)
+				expect(recoveryContext).toHaveBeenCalledTimes(restores ? 1 : 0)
 				if (restores) {
 					expect(update).toHaveBeenCalledWith({ sessionId: 'session', codingAgentSessionId: 'thread' })
-					expect(requests.find((rpc) => rpc.method === 'turn/start').params.input.at(-1).text).toBe(prompt)
+					expect(requests.find((rpc) => rpc.method === 'turn/start').params.input.at(-1).text).toBe(
+						savedPrompt,
+					)
 					expect(create.mock.calls.map(([event]) => event)).toMatchObject([
 						{
 							eventId: expect.any(String),
@@ -238,7 +237,8 @@ describe('Codex conversation events', () => {
 							eventId: expect.any(String),
 							eventType: 'tool_result',
 							toolResultForId: 'shell-1',
-							toolResultDetails: { status: 'failed', exitCode: 4, output: 'hellowarning' },
+							toolResultContent: 'hellowarning\n[exit code 4]',
+							toolResultDetails: { status: 'failed', exitCode: 4, outputRange: [0, 12] },
 						},
 					])
 				}
@@ -249,6 +249,34 @@ describe('Codex conversation events', () => {
 			}
 		},
 	)
+
+	test('a native Bash side effect can precede a lost item-start notification write', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'devflow-worker-unobserved-'))
+		try {
+			installTestAppServer(dir, { shellCommand: 'printf completed > native-effect' })
+			const create = vi.fn().mockRejectedValue(new Error('journal connection lost'))
+			const task = { id: 'task', sandbox: 'none', worker_session_id: 'session' }
+			const ctx = {
+				session: { id: 'session', task_id: task.id, provider: 'codex', working_directory: dir, prompt: 'run' },
+				interruptState: await createInterruptState(),
+				services: {
+					daemonRuntime: { runPromise: vi.fn().mockResolvedValue(null) },
+					orpc: { sessions: { update: vi.fn(), events: { create } } },
+					collections: {
+						tasks: { get: () => task },
+						sessions: { subscribeChanges: () => ({ unsubscribe() {} }) },
+					},
+					syncService: { ensureTaskSync: async () => null },
+				},
+			} as unknown as SessionContext
+			await expect(executeCodelayerSlot(ctx)).rejects.toThrow('journal connection lost')
+			expect(readFileSync(join(dir, 'native-effect'), 'utf8')).toBe('completed')
+		} finally {
+			await closeCodexAppServer('session')
+			vi.unstubAllEnvs()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
 
 	test.each([
 		{ thread: null, sandbox: 'none', status: 'launching' },
@@ -618,7 +646,7 @@ let nextId = 1000
 const callTool = (tool, args) => new Promise((resolve) => {
 	const id = nextId++
 	waiting.set(id, resolve)
-	send({ id, method: 'item/tool/call', params: { threadId: 'thread', turnId: 'turn', callId: 'call-' + id, namespace: null, tool, arguments: args } })
+	send({ id, method: 'item/tool/call', params: { threadId: 'thread', turnId: 'turn', callId: 'call-' + (id - 1000), namespace: null, tool, arguments: args } })
 })
 require('node:readline').createInterface({ input: process.stdin }).on('line', async (line) => {
 	const message = JSON.parse(line)
@@ -833,86 +861,105 @@ describe('Codex task browser', () => {
 	})
 })
 
-test('Codex dispatches worker tools in the current project session and journals their responses', async () => {
-	const dir = mkdtempSync(join(tmpdir(), 'devflow-codex-workers-'))
-	try {
-		const source = 'export default async function(job) { await job.commit(job.input); return job.input }'
-		const args = { key: 'save-input', source, input: { text: 'sample' } }
-		const workerId = crypto.randomUUID()
-		const jobId = crypto.randomUUID()
-		const sessionId = crypto.randomUUID()
-		const saved = { workerId, jobId }
-		const calls = [
-			{ tool: 'devflow_run_worker_script', arguments: args },
-			{ tool: 'devflow_inspect_worker', arguments: { jobId } },
-			{ tool: 'devflow_resume_worker_script', arguments: { jobId } },
-			{
-				tool: 'devflow_prompt_worker',
-				arguments: { workerId, key: 'followup', prompt: 'Review the result.', sessionId: crypto.randomUUID() },
-			},
-		]
-		installBrowserTestAppServer(dir, calls)
-		vi.stubEnv('HOME', dir)
-		const orchestrate = vi.fn().mockResolvedValue(saved)
-		const create = vi.fn().mockResolvedValue({})
-		const task = { id: workerId, project_id: crypto.randomUUID(), sandbox: 'none' }
-		const ctx = {
-			session: {
-				id: sessionId,
-				task_id: task.id,
-				provider: 'codex',
-				working_directory: dir,
-				prompt: 'Schedule a job.',
-			},
-			interruptState: await createInterruptState(),
-			services: {
-				daemonRuntime: { runPromise: vi.fn().mockResolvedValue(null) },
-				orpc: {
-					settings: { get: async () => ({ agentBrowserEnabled: false }) },
-					workers: { orchestrate },
-					sessions: { update: vi.fn(), events: { create } },
-				},
-				collections: {
-					tasks: { get: () => task },
-					sessions: {
-						get: () => ({ status: 'running' }),
-						subscribeChanges: () => ({ unsubscribe: vi.fn() }),
+test.each(['bypass', 'request'] as const)(
+	'Codex dispatches worker tools and journals their responses with %s permissions',
+	async (permission) => {
+		const dir = mkdtempSync(join(tmpdir(), 'devflow-codex-workers-'))
+		try {
+			const source = 'export default async function(job) { await job.commit(job.input); return job.input }'
+			const args = { key: 'save-input', source, input: { text: 'sample' } }
+			const workerId = crypto.randomUUID()
+			const jobId = crypto.randomUUID()
+			const sessionId = crypto.randomUUID()
+			const saved = { workerId, jobId }
+			const calls = [
+				{ tool: 'devflow_run_worker_script', arguments: args },
+				{ tool: 'devflow_inspect_worker', arguments: { jobId } },
+				{ tool: 'devflow_resume_worker_script', arguments: { jobId } },
+				{
+					tool: 'devflow_prompt_worker',
+					arguments: {
+						workerId,
+						key: 'followup',
+						prompt: 'Review the result.',
+						sessionId: crypto.randomUUID(),
 					},
 				},
-				syncService: { ensureTaskSync: async () => null },
-			},
-		} as unknown as SessionContext
-		try {
-			await executeCodelayerSlot(ctx)
+			]
+			installBrowserTestAppServer(dir, calls)
+			vi.stubEnv('HOME', dir)
+			const orchestrate = vi.fn().mockResolvedValue(saved)
+			const approval = vi.fn().mockResolvedValue({ behavior: 'deny', message: 'operator declined' })
+			const create = vi.fn().mockResolvedValue({})
+			const task = { id: workerId, project_id: crypto.randomUUID(), sandbox: 'none' }
+			const ctx = {
+				session: {
+					id: sessionId,
+					task_id: task.id,
+					permissions_mode: permission === 'bypass' ? 'bypass' : 'default',
+					provider: 'codex',
+					working_directory: dir,
+					prompt: 'Schedule a job.',
+				},
+				interruptState: await createInterruptState(),
+				services: {
+					daemonRuntime: { runPromise: approval },
+					orpc: {
+						settings: { get: async () => ({ agentBrowserEnabled: false }) },
+						workers: { orchestrate },
+						sessions: { update: vi.fn(), events: { create } },
+					},
+					collections: {
+						tasks: { get: () => task },
+						sessions: {
+							get: () => ({ status: 'running' }),
+							subscribeChanges: () => ({ unsubscribe: vi.fn() }),
+						},
+					},
+					syncService: { ensureTaskSync: async () => null },
+				},
+			} as unknown as SessionContext
+			try {
+				await executeCodelayerSlot(ctx)
+			} finally {
+				await closeCodexAppServer(sessionId)
+			}
+			const opened = readJsonLines(join(dir, 'requests.jsonl')).find(
+				(request) => request.method === 'thread/start',
+			)
+			expect(opened.params.dynamicTools.map((spec: { name: string }) => spec.name)).toEqual(
+				expect.arrayContaining([
+					'devflow_spawn_worker',
+					'devflow_prompt_worker',
+					'devflow_inspect_worker',
+					'devflow_resume_worker_script',
+					'devflow_run_worker_script',
+					'devflow_list_workers',
+				]),
+			)
+			const allowedActions = [
+				{ sessionId, action: { ...args, kind: 'run_script' } },
+				{ sessionId, action: { jobId, kind: 'status' } },
+				{ sessionId, action: { jobId, kind: 'resume_script' } },
+			]
+			expect(orchestrate.mock.calls.map(([request]) => request)).toEqual(
+				permission === 'bypass' ? allowedActions : [allowedActions[1]],
+			)
+			expect(create.mock.calls.length).toBe(2 * calls.length)
+			expect(create.mock.invocationCallOrder[0]).toBeLessThan(orchestrate.mock.invocationCallOrder[0]!)
+			const replies = readJsonLines(join(dir, 'tool-replies.jsonl'))
+			expect(replies.map((reply) => reply.reply.result.success)).toEqual(
+				permission === 'bypass' ? [true, true, true, false] : [false, true, false, false],
+			)
+			expect(create).toHaveBeenCalledWith(
+				expect.objectContaining({ toolName: 'mcp__devflow__run_worker_script', toolInputJson: args }),
+			)
+			expect(create).toHaveBeenCalledWith(
+				expect.objectContaining({ eventType: 'tool_result', toolResultContent: JSON.stringify(saved) }),
+			)
 		} finally {
-			await closeCodexAppServer(sessionId)
+			vi.unstubAllEnvs()
+			rmSync(dir, { recursive: true, force: true })
 		}
-		const opened = readJsonLines(join(dir, 'requests.jsonl')).find((request) => request.method === 'thread/start')
-		expect(opened.params.dynamicTools.map((spec: { name: string }) => spec.name)).toEqual(
-			expect.arrayContaining([
-				'devflow_spawn_worker',
-				'devflow_prompt_worker',
-				'devflow_inspect_worker',
-				'devflow_resume_worker_script',
-				'devflow_run_worker_script',
-				'devflow_list_workers',
-			]),
-		)
-		expect(orchestrate.mock.calls.map(([request]) => request)).toEqual([
-			{ sessionId, action: { ...args, kind: 'run_script' } },
-			{ sessionId, action: { jobId, kind: 'status' } },
-			{ sessionId, action: { jobId, kind: 'resume_script' } },
-		])
-		const replies = readJsonLines(join(dir, 'tool-replies.jsonl'))
-		expect(replies.map((reply) => reply.reply.result.success)).toEqual([true, true, true, false])
-		expect(create).toHaveBeenCalledWith(
-			expect.objectContaining({ toolName: 'mcp__devflow__run_worker_script', toolInputJson: args }),
-		)
-		expect(create).toHaveBeenCalledWith(
-			expect.objectContaining({ eventType: 'tool_result', toolResultContent: JSON.stringify(saved) }),
-		)
-	} finally {
-		vi.unstubAllEnvs()
-		rmSync(dir, { recursive: true, force: true })
-	}
-})
+	},
+)

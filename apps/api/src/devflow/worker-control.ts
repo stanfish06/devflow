@@ -10,7 +10,7 @@ import { rejectPendingApprovals } from '../db/reject-pending-approvals'
 import { isSessionActive } from '../db/session-statuses'
 import type { PostgresDbClient } from '../effects/services/postgres/postgres-db.service'
 import { syncWorkerJournal, workerRecoveryPrompt, workerRuntime } from './worker-journal'
-import { syncWorkerScriptMode } from './worker-scripts'
+import { syncWorkerScriptMode, workerProjectAvailable } from './worker-scripts'
 
 type Actor = { organizationId: string; userId: string }
 
@@ -52,11 +52,23 @@ async function resumeWorkerSession(
 	session: Session,
 	organizationId: string,
 	requestedBy: string | null,
+	recoveryId?: string,
 ) {
 	if (!session.task_id) throw new Error('The worker session is missing its task')
 	const recovery = await workerRecoveryPrompt(db, session.task_id, session.id)
 	const lastActivity = BigInt(Date.now())
 	if (!session.coding_agent_session_id && !recovery.hasHistory) {
+		if (recoveryId)
+			await db.insert(conversationEvents).values({
+				id: recoveryId,
+				session_id: session.id,
+				task_id: session.task_id,
+				organization_id: organizationId,
+				resource_owner_user_id: session.resource_owner_user_id,
+				event_type: 'system',
+				role: 'system',
+				content: 'Relaunched the worker before its agent initialized.',
+			})
 		await db
 			.update(sessions)
 			.set({
@@ -64,12 +76,14 @@ async function resumeWorkerSession(
 				error_reason: null,
 				error_message: null,
 				last_activity_at: lastActivity,
+				num_events: recoveryId ? sql`${sessions.num_events} + 1` : undefined,
 			})
 			.where(eq(sessions.id, session.id))
 		return
 	}
 	const prompt = recovery.prompt
 	await db.insert(conversationEvents).values({
+		id: recoveryId,
 		session_id: session.id,
 		task_id: session.task_id,
 		organization_id: organizationId,
@@ -98,11 +112,22 @@ export async function recoverLostWorker(
 	db: PostgresDbClient,
 	taskId: string,
 	policy: RecoveryPolicy,
+	recoveryId?: string,
 ): Promise<'watching' | 'inactive' | 'recovered'> {
 	return db.transaction(async (tx) => {
+		await tx.execute(sql`SET LOCAL lock_timeout = '2s'`)
+		await tx.execute(sql`SET LOCAL statement_timeout = '5s'`)
 		const worker = await lockWorker(tx, taskId)
 		if (worker?.task.worker_state !== 'running' || !worker.session || worker.session.archived) return 'inactive'
+		if (!(await workerProjectAvailable(tx, worker.task))) return 'inactive'
 		const { session } = worker
+		if (recoveryId) {
+			const [receipt] = await tx
+				.select({ id: conversationEvents.id })
+				.from(conversationEvents)
+				.where(and(eq(conversationEvents.id, recoveryId), eq(conversationEvents.session_id, session.id)))
+			if (receipt) return 'recovered'
+		}
 		await syncWorkerJournal(tx, taskId, session.id)
 		if (session.status === 'lost' && policy !== 'cooldown') {
 			if (!(await validateHostOwnership(tx, session.host_id, session.created_by, worker.task.organization_id))) {
@@ -119,7 +144,7 @@ export async function recoverLostWorker(
 					.where(eq(sessions.id, session.id))
 				return 'inactive'
 			}
-			await resumeWorkerSession(tx, session, worker.task.organization_id, null)
+			await resumeWorkerSession(tx, session, worker.task.organization_id, null, recoveryId)
 			return 'recovered'
 		}
 		if (['failed', 'ready_for_input', 'interrupted', 'draft'].includes(session.status)) return 'inactive'
@@ -148,6 +173,16 @@ export async function controlWorker(
 				throw new ORPCError('BAD_REQUEST', { message: 'This worker cannot perform that action.' })
 			}
 			if (action === 'resume') {
+				if (!(await workerProjectAvailable(tx, task))) throw new ORPCError('NOT_FOUND')
+				if (
+					session.archived ||
+					session.created_by !== task.resource_owner_user_id ||
+					!(await validateHostOwnership(tx, session.host_id, session.created_by, task.organization_id))
+				) {
+					throw new ORPCError('CONFLICT', {
+						message: 'This worker requires its active session and its original authorized host.',
+					})
+				}
 				if (isSessionActive(session.status) || session.status === 'interrupt_requested') {
 					throw new ORPCError('BAD_REQUEST', { message: 'Wait for the agent to acknowledge its pause.' })
 				}
@@ -163,11 +198,9 @@ export async function controlWorker(
 					comment: action === 'kill' ? 'Worker killed' : 'Worker paused',
 				})
 				// An active turn acknowledges the interrupt asynchronously. Remove unclaimed launches from the queue directly.
-				const status = isSessionActive(session.status)
-					? 'interrupt_requested'
-					: ['ready_for_launch', 'waiting_for_workspace'].includes(session.status)
-						? 'interrupted'
-						: session.status
+				let status = session.status
+				if (['ready_for_launch', 'waiting_for_workspace', 'resuming'].includes(status)) status = 'interrupted'
+				else if (isSessionActive(status)) status = 'interrupt_requested'
 				await tx
 					.update(sessions)
 					.set({ status, last_activity_at: BigInt(Date.now()) })
@@ -177,7 +210,12 @@ export async function controlWorker(
 		}
 		return { success: true as const, transactionId: await getTxId(tx) }
 	})
-	await syncWorkerScriptMode(db, workerRuntime(), taskId)
+	try {
+		await syncWorkerScriptMode(db, workerRuntime(), taskId)
+	} catch (error) {
+		// The committed task state is reconciled again before script submission, resume, claim and heartbeat.
+		console.warn('Worker mode delivery deferred', taskId, error)
+	}
 	return result
 }
 

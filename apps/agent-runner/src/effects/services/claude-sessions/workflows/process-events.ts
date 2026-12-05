@@ -563,7 +563,6 @@ export const processClaudeEvents = (input: ProcessClaudeEventsInput) =>
 							event.errors[0] ===
 								`No conversation found with session ID: ${input.recoverWorkerTranscriptId}`
 						) {
-							yield* input.sdkSession.markCompleted
 							return yield* new MissingWorkerTranscript({ sessionId })
 						}
 						firstEvent = false

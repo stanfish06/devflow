@@ -28,6 +28,8 @@ RUN groupadd --system --gid 1001 nodejs && useradd --system --create-home --uid 
 COPY --from=prod-deps --chown=hono:nodejs /usr/src/app /usr/src/app
 COPY --from=builder --chown=hono:nodejs /usr/src/app/apps/api/dist ./dist
 
+RUN install -d -m 0700 -o hono -g nodejs /home/hono/.devflow/workers
+VOLUME ["/home/hono/.devflow/workers"]
 USER hono
 ENV NODE_ENV=production PORT=8700
 EXPOSE 8700

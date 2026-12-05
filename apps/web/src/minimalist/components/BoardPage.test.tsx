@@ -122,7 +122,7 @@ describe('worker controls', () => {
 	)
 
 	it.each([
-		['ready_for_input', 'completed'],
+		['ready_for_input', 'running'],
 		['lost', 'recovering'],
 		['interrupted', 'stopped'],
 		['failed', 'failed'],

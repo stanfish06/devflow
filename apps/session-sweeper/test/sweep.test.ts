@@ -4,8 +4,10 @@ import { tmpdir } from 'node:os'
 import { approvals } from '@devflow/db/tables/approvals'
 import { onlineHosts } from '@devflow/db/tables/online-hosts'
 import { organizations } from '@devflow/db/tables/organizations'
+import { projects } from '@devflow/db/tables/projects'
 import { DAEMON_ACTIVE_SESSION_STATUSES, sessions, type SessionStatus } from '@devflow/db/tables/sessions'
 import { tasks } from '@devflow/db/tables/tasks'
+import { workspaces } from '@devflow/db/tables/workspaces'
 import { and, eq } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/postgres-js'
 import postgres from 'postgres'
@@ -345,6 +347,12 @@ describe('sweepStaleDaemonBatch with Postgres', () => {
 		await testDb.db
 			.insert(onlineHosts)
 			.values({ organization_id: organizationId, user_id: user, host_id: host, last_seen: cutoff - 1n })
+		const projectId = randomUUID()
+		const workspaceId = randomUUID()
+		await testDb.db.insert(projects).values({ ...scope, id: projectId, name: 'Worker project', repositories: [] })
+		await testDb.db
+			.insert(workspaces)
+			.values({ ...scope, id: workspaceId, project_id: projectId, name: 'Worker checkout', repositories: [] })
 		const ids = [randomUUID(), randomUUID()]
 		for (const [index, id] of ids.entries()) {
 			const [task] = await testDb.db
@@ -352,6 +360,8 @@ describe('sweepStaleDaemonBatch with Postgres', () => {
 				.values({
 					...scope,
 					name: 'Timed out worker',
+					project_id: projectId,
+					workspace_id: workspaceId,
 					worker_state: 'running',
 					worker_session_id: id,
 				})

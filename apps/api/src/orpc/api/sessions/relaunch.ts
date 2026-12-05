@@ -43,9 +43,6 @@ export const relaunchSessionProcedure = effectOrpcBaseOrganizationRequired.sessi
 						.for('no key update'),
 				)
 				if (!session) return yield* new ORPCNotFoundError()
-				if (yield* tx.run(() => workerBlocksSession(tx.client, session.task_id, sessionId))) {
-					return yield* new ORPCBadRequestError()
-				}
 				if (
 					(session.status !== 'failed' && session.status !== 'lost') ||
 					session.coding_agent_session_id !== null
@@ -62,6 +59,9 @@ export const relaunchSessionProcedure = effectOrpcBaseOrganizationRequired.sessi
 					return yield* new ORPCForbiddenError()
 				}
 
+				if (yield* tx.run(() => workerBlocksSession(tx.client, session.task_id, sessionId))) {
+					return yield* new ORPCBadRequestError()
+				}
 				// The unchanged daemon launch path consumes ready_for_launch; no new message is needed.
 				yield* tx.query(
 					tx.client

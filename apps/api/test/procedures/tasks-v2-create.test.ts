@@ -26,7 +26,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest'
 import type z from 'zod/v4'
 
 import { recoverLostWorker } from '../../src/devflow/worker-control'
-import { setWorkerJournalRuntime } from '../../src/devflow/worker-journal'
+import { flushPendingWorkerJournals, setWorkerJournalRuntime } from '../../src/devflow/worker-journal'
 import { startWorkerRuntime } from '../../src/devflow/worker-supervisor-runtime'
 import {
 	type GenerateSessionTitleInput,
@@ -695,17 +695,28 @@ describe('tasks v2 create', () => {
 		await control('pause')
 		expect(await state()).toMatchObject({ status: 'interrupt_requested' })
 		await expect(control('resume')).rejects.toMatchObject({ code: 'BAD_REQUEST' })
-		const daemon = {
-			context: createMockDaemonContext({
-				auth: createMockDaemonAuth({
-					organizationId: actor.organizationId,
-					userId: actor.userId,
-					hostId: actor.hostId,
-				}),
-				services,
-			}),
+		const headers = new Headers()
+		const currentRun = async () => {
+			const run = (await state())?.worker_run_id
+			if (run) headers.set('x-devflow-worker-run', run)
 		}
-		await call(updateSessionProcedure, { sessionId, status: 'running' }, daemon)
+		await currentRun()
+		const daemon = {
+			context: {
+				...createMockDaemonContext({
+					auth: createMockDaemonAuth({
+						organizationId: actor.organizationId,
+						userId: actor.userId,
+						hostId: actor.hostId,
+					}),
+					services,
+				}),
+				headers,
+			},
+		}
+		await expect(call(updateSessionProcedure, { sessionId, status: 'running' }, daemon)).rejects.toMatchObject({
+			code: 'CONFLICT',
+		})
 		expect(await state()).toMatchObject({ status: 'interrupt_requested' })
 		await call(updateSessionProcedure, { sessionId, status: 'interrupted' }, daemon)
 		const toolCallId = uuidv7()
@@ -728,15 +739,38 @@ describe('tasks v2 create', () => {
 			role: 'user' as const,
 			toolResultForId: toolCallId,
 			toolResultContent: output,
-			toolResultDetails: { status: 'completed', exitCode: 0, output },
+			toolResultDetails: {
+				status: 'completed',
+				exitCode: 0,
+				outputRange: [0, output.length] as [number, number],
+			},
 		}
-		await call(createEventProcedure, toolCall, daemon)
-		await call(createEventProcedure, toolResult, daemon)
-		await call(createEventProcedure, toolResult, daemon)
+		setWorkerJournalRuntime(undefined)
+		try {
+			await call(createEventProcedure, toolCall, daemon)
+			await call(createEventProcedure, toolResult, daemon)
+			await call(createEventProcedure, toolResult, daemon)
+		} finally {
+			setWorkerJournalRuntime(journal)
+		}
+		expect((await journal.readJournal(taskId)).some(({ event }) => event.eventId === toolResult.eventId)).toBe(
+			false,
+		)
+		await flushPendingWorkerJournals(db)
 		const journalRows = await journal.readJournal(taskId)
 		expect(journalRows.map(({ event }) => event.eventType)).toEqual(['message', 'tool_call', 'tool_result'])
-		expect(journalRows[2]?.event).toMatchObject(toolResult)
+		expect(journalRows[2]?.event).toMatchObject({
+			...toolResult,
+			toolResultDetails: { status: 'completed', exitCode: 0, output },
+		})
 		await Promise.all([control('resume'), control('resume')])
+		await expect(
+			call(
+				updateSessionProcedure,
+				{ sessionId, status: 'ready_for_input', codingAgentSessionId: 'obsolete-thread' },
+				daemon,
+			),
+		).rejects.toMatchObject({ code: 'CONFLICT' })
 		expect(await state()).toMatchObject({
 			status: 'resuming',
 			coding_agent_session_id: 'native-conversation',
@@ -749,20 +783,26 @@ describe('tasks v2 create', () => {
 		expect(await recoverLostWorker(db, taskId, 'recover')).toBe('watching')
 		expect(await state()).toMatchObject({ status: 'lost' })
 		await db.update(onlineHosts).set({ status: 'online' }).where(eq(onlineHosts.host_id, actor.hostId))
-		expect(
-			(
-				await Promise.all([recoverLostWorker(db, taskId, 'recover'), recoverLostWorker(db, taskId, 'recover')])
-			).sort(),
-		).toEqual(['recovered', 'watching'])
+		await db.update(projects).set({ archived: true }).where(eq(projects.id, actor.projectId))
+		expect(await recoverLostWorker(db, taskId, 'recover')).toBe('inactive')
+		await db.update(projects).set({ archived: false }).where(eq(projects.id, actor.projectId))
+		const receipts = [uuidv7(), uuidv7()]
+		const outcomes = await Promise.all(receipts.map((id) => recoverLostWorker(db, taskId, 'recover', id)))
+		expect([...outcomes].sort()).toEqual(['recovered', 'watching'])
 		expect(
 			await db.select().from(conversationEvents).where(eq(conversationEvents.session_id, sessionId)),
 		).toHaveLength(5)
 		await db.update(sessions).set({ status: 'lost' }).where(eq(sessions.id, sessionId))
+		expect(await recoverLostWorker(db, taskId, 'recover', receipts[outcomes.indexOf('recovered')])).toBe(
+			'recovered',
+		)
+		expect(await state()).toMatchObject({ status: 'lost' })
 		expect(await recoverLostWorker(db, taskId, 'exhausted')).toBe('inactive')
 		expect(await state()).toMatchObject({ status: 'failed' })
 		await control('resume')
 		expect(await state()).toMatchObject({ status: 'resuming', coding_agent_session_id: 'native-conversation' })
 		await control('kill')
+		await currentRun()
 		await call(updateSessionProcedure, { sessionId, status: 'ready_for_input' }, daemon)
 		expect(await state()).toMatchObject({ status: 'interrupted' })
 		await expect(control('resume')).rejects.toMatchObject({ code: 'BAD_REQUEST' })

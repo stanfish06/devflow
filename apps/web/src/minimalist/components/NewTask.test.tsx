@@ -700,31 +700,22 @@ describe('project workers', () => {
 		fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Update the release PR' } })
 		fireEvent.click(screen.getByRole('button', { name: 'Start worker' }))
 		await waitFor(() => expect(navigate).toHaveBeenCalledWith({ to: '/board' }))
-		const draft = saveDraft.mock.calls[0]?.[0]
-		expect(draft).toMatchObject({
-			durableWorker: true,
-			draftLaunch: {
-				durableWorker: true,
-				prompt: 'Update the release PR',
-				target: { kind: 'project', projectId: 'project' },
-			},
-		})
+		expect(saveDraft).not.toHaveBeenCalled()
 		expect(startTask.mock.calls[0]?.[1]).toMatchObject({
-			ids: { taskId: draft.id },
+			durableWorker: true,
 			draft: 'Update the release PR',
 			directImplementation: false,
 			workflow: { workflowType: 'oneshot', autoAdvance: false },
 		})
-		expect(saveDraft.mock.invocationCallOrder[0]).toBeLessThan(startTask.mock.invocationCallOrder[0] ?? 0)
 	})
 
-	it('retains a worker prompt when saving its control state fails', async () => {
-		saveDraft.mockRejectedValueOnce(new Error('offline'))
+	it('retains a worker prompt when launch fails', async () => {
+		startTask.mockRejectedValueOnce(new Error('offline'))
 		render(<NewTask worker projectId="project" />)
 		fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Review the new migration' } })
 		fireEvent.click(screen.getByRole('button', { name: 'Start worker' }))
 		await waitFor(() => expect(showToast).toHaveBeenCalled())
-		expect(startTask).not.toHaveBeenCalled()
+		expect(startTask).toHaveBeenCalledOnce()
 		expect(screen.getByRole('textbox')).toHaveValue('Review the new migration')
 	})
 })
@@ -887,7 +878,7 @@ describe('an opened draft', () => {
 
 	it('says so instead of guessing when a newer version saved it', () => {
 		useTask.mockReturnValue({
-			task: { ...draftTask, draft_launch: { ...draftTask.draft_launch, version: 3 } },
+			task: { ...draftTask, draft_launch: { ...draftTask.draft_launch, version: 4 } },
 			sessions: [],
 			isReady: true,
 		})

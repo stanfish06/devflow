@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import type { AddressInfo } from 'node:net'
@@ -13,7 +13,11 @@ import * as Schema from 'effect/Schema'
 
 import type { RecoveryPolicy } from './worker-control'
 
-export type Reconcile = (taskId: string, policy: RecoveryPolicy) => Promise<'watching' | 'recovered' | 'inactive'>
+export type Reconcile = (
+	taskId: string,
+	policy: RecoveryPolicy,
+	recoveryId?: string,
+) => Promise<'watching' | 'recovered' | 'inactive'>
 
 export class WorkerRuntimeHttpError extends Error {
 	constructor(
@@ -118,7 +122,10 @@ export async function startWorkerRuntime(
 			return
 		}
 		try {
-			response.end(await reconcile(taskId, policy))
+			const receipt = request.headers['x-recovery-id']
+			if (typeof receipt === 'string' && /^[0-9a-f-]{36}$/i.test(receipt))
+				response.end(await reconcile(taskId, policy, receipt))
+			else response.end(await reconcile(taskId, policy))
 		} catch (error) {
 			console.error('Worker reconciliation failed', taskId, error)
 			response.writeHead(503).end()
@@ -161,9 +168,10 @@ const config :Workerd.Config = (
   ],
   sockets = [(name = "http", address = "127.0.0.1:0", http = (), service = "supervisor")]
 );\n`
+	const configName = 'supervisor-' + randomBytes(16).toString('hex') + '.capnp'
 	try {
-		await writeFile(join(directory, 'supervisor.capnp'), config, { mode: 0o600 })
-		const child = spawn(process.execPath, [host, binary, 'serve', 'supervisor.capnp', '--control-fd=1'], {
+		await writeFile(join(directory, configName), config, { mode: 0o600, flag: 'wx' })
+		const child = spawn(process.execPath, [host, binary, 'serve', configName, '--control-fd=1'], {
 			cwd: directory,
 			stdio: ['pipe', 'pipe', 'inherit'],
 		})
@@ -260,12 +268,14 @@ const config :Workerd.Config = (
 					state: ScriptJson,
 					output: ScriptJson,
 				) {
-					await request(
-						taskId,
-						'/script-checkpoint',
-						'POST',
-						JSON.stringify({ jobId, lease, version, state, output }),
-					)
+					const body = JSON.stringify({ jobId, lease, version, state, output })
+					try {
+						await request(taskId, '/script-checkpoint', 'POST', body)
+					} catch (error) {
+						if (error instanceof WorkerRuntimeHttpError && error.status < 500) throw error
+						// SQLite accepts replay of the same lease, version, state, and output after a lost reply.
+						await request(taskId, '/script-checkpoint', 'POST', body)
+					}
 				},
 				async finishScript(
 					taskId: string,
@@ -302,5 +312,7 @@ const config :Workerd.Config = (
 	} catch (error) {
 		closeBridge()
 		throw error
+	} finally {
+		await rm(join(directory, configName), { force: true })
 	}
 }

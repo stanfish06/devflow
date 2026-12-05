@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -9,10 +8,11 @@ import { and, eq, gt, notInArray } from 'drizzle-orm'
 import { db } from '../db/db'
 import { requireEnvironment } from '../lib/environment'
 import { recoverLostWorker } from './worker-control'
-import { setWorkerJournalRuntime } from './worker-journal'
+import { flushPendingWorkerJournals, setWorkerJournalRuntime } from './worker-journal'
 import { reapScriptAttempts } from './worker-script-executor'
 import { flushPendingWorkerScripts } from './worker-script-outbox'
 import { createScriptDispatcher } from './worker-scripts'
+import { resolveWorkerStateDirectory } from './worker-state-directory'
 import { startWorkerRuntime } from './worker-supervisor-runtime'
 
 const scanIntervalMs = 5_000
@@ -28,23 +28,19 @@ export function startWorkerSupervisor() {
 	void reapScriptAttempts().catch((error) => console.error('Worker script directory inspection failed', error))
 	let stopped = false
 	let timer: ReturnType<typeof setTimeout>
-	// Keep the same alarms across credential rotation; separate local API stacks may listen on different ports.
-	const database = new URL(requireEnvironment('DATABASE_URL'))
-	database.password = ''
-	const instance = createHash('sha256')
-		.update(JSON.stringify([database.href, process.env.DEVFLOW_API_PORT ?? process.env.PORT ?? '8700']))
-		.digest('hex')
-		.slice(0, 24)
-	const directory =
-		process.env.DEVFLOW_WORKER_STATE_DIR ??
-		join(process.env.DEVFLOW_HOME ?? join(homedir(), '.devflow'), 'workers', instance)
+	let directory = process.env.DEVFLOW_WORKER_STATE_DIR
 
 	async function scan() {
 		try {
 			if (!runtime?.running) {
+				directory ??= await resolveWorkerStateDirectory(
+					join(process.env.DEVFLOW_HOME ?? join(homedir(), '.devflow'), 'workers'),
+					requireEnvironment('DATABASE_URL'),
+					process.env.DEVFLOW_API_PORT ?? process.env.PORT ?? '8700',
+				)
 				runtime = await startWorkerRuntime(
 					directory,
-					(id, policy) => recoverLostWorker(db, id, policy),
+					(id, policy, receipt) => recoverLostWorker(db, id, policy, receipt),
 					scanIntervalMs,
 					async (id) => {
 						if (runtime?.running && !stopped) scripts.dispatch(id, runtime)
@@ -52,7 +48,7 @@ export function startWorkerSupervisor() {
 				)
 				setWorkerJournalRuntime(runtime)
 			}
-			await flushPendingWorkerScripts(db)
+			await Promise.all([flushPendingWorkerScripts(db), flushPendingWorkerJournals(db)])
 			let cursor: string | undefined
 			// Keyset pagination bounds query size and allows later-created workers to join on the next scan.
 			do {
@@ -71,9 +67,14 @@ export function startWorkerSupervisor() {
 					)
 					.orderBy(tasks.id)
 					.limit(100)
-				for (const { id } of batch) {
-					if (stopped) return
-					await runtime.enroll(id)
+				const current = runtime
+				for (let i = 0; i < batch.length && !stopped; i += 8) {
+					// A single unavailable worker must not block enrollment of the other projects.
+					const results = await Promise.allSettled(batch.slice(i, i + 8).map(({ id }) => current.enroll(id)))
+					for (const result of results) {
+						if (result.status === 'rejected') console.error('Worker enrollment failed', result.reason)
+					}
+					healthyUntil = Date.now() + 3 * scanIntervalMs
 				}
 				cursor = batch.length === 100 ? batch.at(-1)?.id : undefined
 			} while (cursor && !stopped)

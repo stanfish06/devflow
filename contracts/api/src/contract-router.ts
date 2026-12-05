@@ -252,6 +252,7 @@ import { syncDaemonTaskWorkspaceSetupForHostContract } from './daemon/sync/task-
 import { syncDaemonTasksContract } from './daemon/sync/tasks'
 import { setGithubIdentityContract } from './daemon/users/set-github-identity'
 import { orchestrateWorkersContract } from './daemon/workers/orchestrate'
+import { workerRecoveryContextContract } from './daemon/workers/recovery-context'
 import { updateDaemonWorkspaceSetupContract } from './daemon/workspace-setup/update'
 
 // Assemble the contract router in hierarchical structure
@@ -580,7 +581,7 @@ export const ApiContract = {
 }
 
 export const DaemonApiContract = {
-	workers: { orchestrate: orchestrateWorkersContract },
+	workers: { orchestrate: orchestrateWorkersContract, recoveryContext: workerRecoveryContextContract },
 	hosts: {
 		heartbeat: heartbeatContract,
 		shutdown: shutdownContract,

@@ -3,9 +3,26 @@ import { spawn } from 'node:child_process'
 import { unlinkSync, rmdirSync } from 'node:fs'
 import { basename, join } from 'node:path'
 
-const runtime = spawn(process.argv[2], process.argv.slice(3), { stdio: ['ignore', 'inherit', 'inherit'] })
+const attempt = process.env.DEVFLOW_SCRIPT_ATTEMPT === '1'
+const [binary, ...args] = process.argv.slice(2)
+// Apply the data-segment limit before workerd starts; the submitted code never runs in the API process.
+const runtime =
+	attempt && process.platform === 'linux'
+		? spawn('/bin/sh', ['-c', 'ulimit -c 0 && ulimit -d 1048576 && exec "$@"', 'worker-attempt', binary, ...args], {
+				stdio: ['ignore', 'inherit', 'inherit'],
+			})
+		: spawn(binary, args, { stdio: ['ignore', 'inherit', 'inherit'] })
 // A script may be blocked in user code. Its last acknowledged checkpoint is already durable.
-const stop = () => runtime.kill(process.env.DEVFLOW_SCRIPT_ATTEMPT === '1' ? 'SIGKILL' : 'SIGTERM')
+let escalation
+const stop = () => {
+	if (runtime.exitCode !== null || runtime.signalCode !== null) return
+	if (process.env.DEVFLOW_SCRIPT_ATTEMPT === '1') {
+		runtime.kill('SIGKILL')
+		return
+	}
+	runtime.kill('SIGTERM')
+	if (!escalation) escalation = setTimeout(() => runtime.kill('SIGKILL'), 2000).unref()
+}
 process.stdin.on('end', stop).resume()
 process.on('SIGTERM', stop)
 process.on('SIGINT', stop)
@@ -14,6 +31,7 @@ runtime.on('error', (error) => {
 	process.exit(1)
 })
 runtime.on('exit', (code, signal) => {
+	clearTimeout(escalation)
 	if (process.env.DEVFLOW_SCRIPT_ATTEMPT === '1' && basename(process.cwd()).startsWith('devflow-script-')) {
 		// The API's finally block cannot run after SIGKILL; remove this attempt's own files.
 		for (const file of ['attempt.capnp', 'entry.js', 'script.js']) {

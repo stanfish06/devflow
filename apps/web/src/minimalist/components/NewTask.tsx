@@ -138,7 +138,8 @@ function LaunchPage({
 	const { recent } = useTaskTree()
 	/** A new session in a task, as opposed to a task that hasn't launched yet. */
 	const inTask = mode === 'session'
-	const durableWorker = mode === 'new' ? Boolean(worker) : mode === 'draft' && existing.task?.worker_state === 'draft'
+	const [openedWorkerDraft] = useState(() => mode === 'draft' && existing.task?.worker_state === 'draft')
+	const durableWorker = mode === 'new' ? Boolean(worker) : openedWorkerDraft
 	// A draft opens with what it saved, read once: later syncs of the row never overwrite the editor.
 	const [opened] = useState(() => (mode === 'draft' && existing.task ? fromDraftLaunch(existing.task) : null))
 	const [ids] = useState(() => ({
@@ -260,11 +261,9 @@ function LaunchPage({
 	})
 	// Without any accounts there is nothing to choose but each host's own login, as before.
 	const missingWorkerAccount = durableWorker && typeof accountPick?.pick === 'string' && account.source !== 'task'
-	const accountLabel = missingWorkerAccount
-		? githubAccounts.isReady
-			? 'Unavailable GitHub account'
-			: 'Saved GitHub account'
-		: githubAccountLabel(account)
+	let accountLabel = githubAccountLabel(account)
+	if (missingWorkerAccount)
+		accountLabel = githubAccounts.isReady ? 'Unavailable GitHub account' : 'Saved GitHub account'
 	const showAccount =
 		(!existingTaskId || durableWorker) && (githubAccounts.accounts.length > 0 || accountPick !== null)
 	const workspace: LoadedTarget | null =
@@ -345,10 +344,13 @@ function LaunchPage({
 					attachments: attachments.metadata,
 				})
 			: null
+	let submitLabel = 'Start'
+	if (inTask) submitLabel = 'Start session'
+	else if (durableWorker) submitLabel = 'Start worker'
 	const hasContent = Boolean(form.text.trim() || attachments.metadata.length > 0 || (ticket && !inTask))
 	// A snapshot from a newer version opens blank: saving would overwrite what it can't read.
 	const autosave = useDraftAutosave(
-		mode === 'draft' && existing.task && !opened?.error ? ids.taskId : null,
+		mode === 'draft' && existing.task?.is_draft && !opened?.error ? ids.taskId : null,
 		snapshot,
 		{ ticket, status: existing.task?.status ?? 'todo' },
 	)
@@ -385,7 +387,6 @@ function LaunchPage({
 				return
 			}
 			if (!workspace || !snapshot) throw new Error('project not loaded')
-			if (mode === 'new' && durableWorker) await saveNewDraft(snapshot)
 			// A draft starts in place, with what's on screen, and keeps its column; a new task takes
 			// the column it was created from, and the account picked for it.
 			await startTask(
@@ -425,13 +426,11 @@ function LaunchPage({
 	const saveAsDraft = async () => {
 		if (!hasContent || launchLock.current || attachments.blocked) return
 		if (!snapshot) {
-			showToast(
-				!hostsReady || awaitingProject
-					? 'Still loading. Save the draft again in a moment.'
-					: durableWorker
-						? 'Choose a project for this worker.'
-						: 'Choose a project or directory for the draft.',
-			)
+			let message = durableWorker
+				? 'Choose a project for this worker.'
+				: 'Choose a project or directory for the draft.'
+			if (!hostsReady || awaitingProject) message = 'Still loading. Save the draft again in a moment.'
+			showToast(message)
 			return
 		}
 		launchLock.current = true
@@ -632,7 +631,7 @@ function LaunchPage({
 					disabled={launching}
 					submitDisabled={Boolean(blocker)}
 					attachments={attachments}
-					submitLabel={inTask ? 'Start session' : durableWorker ? 'Start worker' : 'Start'}
+					submitLabel={submitLabel}
 					settings={settings}
 					onSettingsChange={form.setSettings}
 					catalog={catalog}

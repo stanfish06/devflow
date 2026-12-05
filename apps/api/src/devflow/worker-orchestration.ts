@@ -26,9 +26,15 @@ import { isSessionActive } from '../db/session-statuses'
 import { projectReadableByActor } from '../effects/project-workspace/project-authorization'
 import { ensureWorkspacePlacementWithExecutor } from '../effects/project-workspace/workspace-placement'
 import { makeEffectPostgresDbService, type PostgresDbClient } from '../effects/services/postgres/postgres-db.service'
-import { workerRecoveryPrompt } from './worker-journal'
-import { deliverWorkerScript, inspectOrchestratedScripts, pendingScript } from './worker-script-outbox'
-import { resumeWorkerScript } from './worker-scripts'
+import { workerRecoveryPrompt, workerRuntime } from './worker-journal'
+import { checkWorkerRun } from './worker-run'
+import {
+	compactScriptValues,
+	deliverWorkerScript,
+	inspectOrchestratedScripts,
+	pendingScript,
+} from './worker-script-outbox'
+import { resumeWorkerScript, syncWorkerScriptMode } from './worker-scripts'
 
 type Actor = { userId: string; organizationId: string; hostId: string }
 type Parent = { session: Session; task: Task; workspace: Workspace }
@@ -38,7 +44,7 @@ function conflict(message: string) {
 	return new ORPCError('CONFLICT', { message })
 }
 
-async function authorizedParent(db: PostgresDbClient, actor: Actor, sessionId: string): Promise<Parent> {
+export async function authorizedParent(db: PostgresDbClient, actor: Actor, sessionId: string): Promise<Parent> {
 	const [parent] = await db
 		.select({ session: sessions, task: tasks, workspace: workspaces })
 		.from(sessions)
@@ -65,7 +71,8 @@ async function authorizedParent(db: PostgresDbClient, actor: Actor, sessionId: s
 			),
 		)
 		.for('no key update', { of: tasks })
-	if (!parent) throw new ORPCError('NOT_FOUND')
+	if (!parent || (parent.task.worker_state && parent.task.worker_session_id !== sessionId))
+		throw new ORPCError('NOT_FOUND')
 	// Board controls take the task lock before the session lock. Recheck session data under its lock.
 	const [session] = await db
 		.select()
@@ -250,8 +257,12 @@ async function spawnChild(db: PostgresDbClient, actor: Actor, parent: Parent, pr
 async function sendPrompt(db: PostgresDbClient, session: Session, task: Task, prompt: string) {
 	const eventId = uuidv7()
 	if (session.status === 'ready_for_input') {
-		// A child whose native transcript has vanished can still act on the new instruction.
-		const recovery = await workerRecoveryPrompt(db, task.id, session.id)
+		// A runner with a native ID requests the journal only if that transcript has gone missing.
+		const nextPrompt = session.coding_agent_session_id
+			? prompt
+			: (await workerRecoveryPrompt(db, task.id, session.id)).prompt +
+				'\nNext instruction from the parent task:\n' +
+				prompt
 		await db.insert(conversationEvents).values({
 			id: eventId,
 			session_id: session.id,
@@ -267,7 +278,7 @@ async function sendPrompt(db: PostgresDbClient, session: Session, task: Task, pr
 			.update(sessions)
 			.set({
 				status: session.coding_agent_session_id ? 'resuming' : 'ready_for_launch',
-				prompt: recovery.prompt + '\nNext instruction from the parent task:\n' + prompt,
+				prompt: nextPrompt,
 				error_message: null,
 				error_reason: null,
 				num_events: sql`${sessions.num_events} + 1`,
@@ -299,6 +310,7 @@ export async function orchestrateWorker(
 	actor: Actor,
 	sessionId: string,
 	action: WorkerAction,
+	headers?: Parameters<typeof checkWorkerRun>[1],
 ): Promise<WorkerResponse> {
 	const result: WorkerResponse = await db.transaction(async (tx) => {
 		const parent = await authorizedParent(tx, actor, sessionId)
@@ -354,18 +366,20 @@ export async function orchestrateWorker(
 		const target = workerId === parent.task.id ? parent : await child(tx, parent, workerId)
 		if (action.kind === 'status') {
 			const scripts = await inspectOrchestratedScripts(tx, workerId, action)
-			const [reply] = await tx
-				.select({ text: sql<string>`left(${conversationEvents.content}, 16000)` })
-				.from(conversationEvents)
-				.where(
-					and(
-						eq(conversationEvents.session_id, target.session.id),
-						eq(conversationEvents.event_type, 'message'),
-						eq(conversationEvents.role, 'assistant'),
-					),
-				)
-				.orderBy(desc(conversationEvents.created_at), desc(conversationEvents.id))
-				.limit(1)
+			const [reply] = action.jobId
+				? []
+				: await tx
+						.select({ text: sql<string>`left(${conversationEvents.content}, 16000)` })
+						.from(conversationEvents)
+						.where(
+							and(
+								eq(conversationEvents.session_id, target.session.id),
+								eq(conversationEvents.event_type, 'message'),
+								eq(conversationEvents.role, 'assistant'),
+							),
+						)
+						.orderBy(desc(conversationEvents.created_at), desc(conversationEvents.id))
+						.limit(1)
 			return {
 				workerId,
 				sessionId: target.session.id,
@@ -375,36 +389,48 @@ export async function orchestrateWorker(
 				scripts: scriptResponse.parse(scripts),
 			}
 		}
+		const digest = hash(
+			action.kind === 'run_script'
+				? { ...action, workerId, input: action.input ?? null, onInterrupt: action.onInterrupt ?? 'pause' }
+				: action,
+		)
+		const [existing] = !('key' in action)
+			? []
+			: await tx
+					.select()
+					.from(commands)
+					.where(and(eq(commands.parent_task_id, parent.task.id), eq(commands.request_key, action.key)))
+		if (existing) {
+			if (existing.request_hash !== digest && existing.request_hash !== hash(action))
+				throw conflict('This key was used with different arguments.')
+			if (action.kind === 'run_script') return { workerId: existing.worker_id, jobId: existing.result_id }
+			if (action.kind === 'spawn') {
+				// A deleted child leaves its receipt in place so a retry cannot recreate its assignment.
+				await child(tx, parent, existing.worker_id)
+				return { workerId: existing.worker_id, sessionId: existing.result_id }
+			}
+			return {
+				workerId,
+				sessionId: target.session.id,
+				delivery: existing.operation === 'prompt_queued' ? 'queued' : 'resuming',
+			}
+		}
+		if (parent.task.worker_session_id === parent.session.id) checkWorkerRun(parent.session.worker_run_id, headers)
 		for (const task of [parent.task, target.task]) {
 			if (task.worker_state && task.worker_state !== 'running')
 				throw conflict('The worker must be running to accept this request.')
 		}
 		if (!['running', 'launching', 'resuming'].includes(parent.session.status))
 			throw conflict('The parent session is no longer executing.')
-		if (action.kind === 'resume_script')
+		if (action.kind === 'resume_script') {
+			if ((await syncWorkerScriptMode(tx, workerRuntime(), workerId)) !== 'running')
+				throw conflict('The worker must be running to resume a script.')
 			return {
 				workerId,
 				jobId: action.jobId,
-				scripts: scriptResponse.parse(await resumeWorkerScript(workerId, action.jobId)),
-			}
-		const digest = hash(
-			action.kind === 'run_script'
-				? { ...action, workerId, input: action.input ?? null, onInterrupt: action.onInterrupt ?? 'pause' }
-				: action,
-		)
-		const [existing] = await tx
-			.select()
-			.from(commands)
-			.where(and(eq(commands.parent_task_id, parent.task.id), eq(commands.request_key, action.key)))
-		if (existing) {
-			if (existing.request_hash !== digest && existing.request_hash !== hash(action))
-				throw conflict('This key was used with different arguments.')
-			if (action.kind === 'run_script') return { workerId: existing.worker_id, jobId: existing.result_id }
-			if (action.kind === 'spawn') return { workerId: existing.worker_id, sessionId: existing.result_id }
-			return {
-				workerId,
-				sessionId: target.session.id,
-				delivery: existing.operation === 'prompt_queued' ? 'queued' : 'resuming',
+				scripts: scriptResponse.parse(
+					compactScriptValues(await resumeWorkerScript(workerId, action.jobId), ['state', 'result']),
+				),
 			}
 		}
 		let result: WorkerResponse
@@ -449,7 +475,8 @@ export async function orchestrateWorker(
 	})
 	if (action.kind === 'run_script' && result.jobId) {
 		const job = await deliverWorkerScript(db, result.workerId, result.jobId)
-		return { ...result, scripts: scriptResponse.parse(job) }
+		if (!job) throw new ORPCError('NOT_FOUND')
+		return { ...result, scripts: scriptResponse.parse(compactScriptValues(job, ['state', 'result'])) }
 	}
 	return result
 }

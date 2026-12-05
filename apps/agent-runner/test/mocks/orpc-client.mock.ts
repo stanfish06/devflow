@@ -37,7 +37,10 @@ export function createMockORPCClient(overrides?: DeepPartial<ORPCClient>): ORPCC
 			update: notImplemented('comments.update'),
 			reply: notImplemented('comments.reply'),
 		},
-		workers: { orchestrate: notImplemented('workers.orchestrate') },
+		workers: {
+			orchestrate: notImplemented('workers.orchestrate'),
+			recoveryContext: notImplemented('workers.recoveryContext'),
+		},
 		diffComments: {
 			get: notImplemented('diffComments.get'),
 			update: notImplemented('diffComments.update'),

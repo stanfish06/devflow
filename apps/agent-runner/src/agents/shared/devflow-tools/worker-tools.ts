@@ -46,7 +46,7 @@ export const WORKER_TOOLS = [
 		name: 'inspect_worker',
 		kind: 'status',
 		description:
-			'Read a worker and its durable jobs. Omit workerId for this task. Omit jobId to discover jobs after a restart, then pass the jobId to see its saved progress and step results. Pass nextAfter as after for more checkpoints, or nextAfterJobId as afterJobId for more jobs. Check the saved checkpoint before resuming an interrupted script.',
+			'Read a worker and its durable jobs. Omit workerId for this task. Omit jobId to discover jobs and pass scripts.nextAfterJobId as afterJobId for more. Pass jobId to read the latest checkpoint before resuming. For step history start at after=0, then pass scripts.nextAfter as after. Retrieve omitted JSON via slice {field, version?, offset?}. Concatenate scripts.slice.text pages using nextOffset. Set version for state/output, omit for result.',
 		input: WorkerStatusSchema.omit({ kind: true }).strict(),
 	},
 	{

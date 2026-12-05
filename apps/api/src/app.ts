@@ -121,6 +121,7 @@ app.use('/rpc/daemon/v1/*', async (c, next) => {
 		prefix: '/rpc/daemon/v1',
 		context: {
 			auth: authContext,
+			headers: c.req.raw.headers,
 			services: await getServices(),
 		},
 	})

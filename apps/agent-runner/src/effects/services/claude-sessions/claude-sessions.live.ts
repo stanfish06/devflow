@@ -1,8 +1,11 @@
 import { Config, Deferred, Duration, Effect, Fiber, Layer, Option, Predicate, Scope, Semaphore } from 'effect'
 
+import { subscribeToSessionInterrupt } from '@/agents/claudecode/interrupts'
 import { captureClaudeTerminalCause } from '@/effects/observability'
+import { WorkerRunId } from '@/orpc/worker-run'
 
 import { DaemonApi } from '../daemon-api/daemon-api.service'
+import { DaemonCollections } from '../daemon-collections/daemon-collections.service'
 import { ClaudeProcessEnvironment } from './claude-process-environment'
 import { readClaudeExecutableConfiguration } from './claude-session-environment'
 import {
@@ -82,6 +85,7 @@ export const makeClaudeSessionsLive = (
 			const interruptSessionRuns = (
 				runs: ReadonlyArray<ActiveRun>,
 				context: { readonly sessionId: string; readonly generation?: number; readonly reason: string },
+				forgetTimedOut = true,
 			) =>
 				Effect.forEach(
 					runs,
@@ -92,7 +96,7 @@ export const makeClaudeSessionsLive = (
 								Effect.timed,
 							)
 							if (Option.isSome(completed)) return true
-							activeRuns.delete(run.runId)
+							if (forgetTimedOut) activeRuns.delete(run.runId)
 							const terminationDurationMs = Duration.toMillis(terminationDuration)
 							yield* Effect.logError(
 								'Claude session fiber did not terminate after forced SDK close',
@@ -301,6 +305,60 @@ export const makeClaudeSessionsLive = (
 						: stopGeneration(input.sessionId, entry.generation, input.reason ?? 'explicit')
 				}).pipe(Effect.withSpan('claude.sessions.stop', { attributes: { session_id: input.sessionId } }))
 
+			const restoreClaudeWorker = (prepared: PreparedClaudeRun, onRegistered: Effect.Effect<void>) =>
+				Effect.gen(function* () {
+					const api = yield* DaemonApi
+					const sessionId = prepared.session.id
+					const collections = yield* (yield* DaemonCollections).current
+					const stopped = yield* Deferred.make<void>()
+					yield* Effect.acquireRelease(
+						Effect.sync(() =>
+							subscribeToSessionInterrupt({
+								sessionId,
+								workerRunId: prepared.session.worker_run_id,
+								interruptState: prepared.interruptState,
+								sessionsCollection: collections.sessions,
+								eventIterator: {
+									interrupt: () => Effect.runPromise(Deferred.succeed(stopped, undefined)),
+								},
+								closeInputStream: undefined,
+							}),
+						),
+						(unsubscribe) => Effect.sync(unsubscribe),
+					)
+					// Subscribe before checking the snapshot. A board stop can arrive during either SDK scope's finalizers.
+					const current = collections.sessions.get(sessionId)
+					if (current && (current.worker_run_id ?? null) !== (prepared.session.worker_run_id ?? null)) return
+					if (current?.status === 'interrupt_requested' || current?.status === 'interrupted') {
+						yield* prepared.interruptState.markInterrupted(
+							current.prompt !== prepared.session.prompt ? current.prompt : null,
+						)
+						return
+					}
+					if (yield* prepared.interruptState.wasInterrupted) return
+					yield* Effect.raceFirst(
+						Deferred.await(stopped),
+						Effect.gen(function* () {
+							const recovery = yield* api.workerRecoveryContext({ sessionId })
+							yield* Effect.logInfo('Restoring Claude worker from its journal').pipe(
+								Effect.annotateLogs({ sessionId }),
+							)
+							yield* runClaudeProcessToCompletion(
+								{
+									...prepared,
+									recoverWorkerTranscriptId: undefined,
+									sdk: {
+										...prepared.sdk,
+										prompt: recovery.prompt,
+										options: { ...prepared.sdk.options, resume: undefined },
+									},
+								},
+								onRegistered,
+							)
+						}),
+					)
+				})
+
 			const runClaudeSession = (input: ExecuteClaudeSessionInput, onRegistered: Effect.Effect<void>) =>
 				Effect.gen(function* () {
 					const api = yield* DaemonApi
@@ -311,23 +369,7 @@ export const makeClaudeSessionsLive = (
 							Effect.flatMap((prepared) =>
 								runClaudeProcessToCompletion(prepared, onRegistered).pipe(
 									Effect.catchTag('MissingWorkerTranscript', () =>
-										Effect.gen(function* () {
-											if (yield* prepared.interruptState.wasInterrupted) return
-											yield* Effect.logInfo('Restoring Claude worker from its journal').pipe(
-												Effect.annotateLogs({ sessionId: prepared.session.id }),
-											)
-											yield* runClaudeProcessToCompletion(
-												{
-													...prepared,
-													recoverWorkerTranscriptId: undefined,
-													sdk: {
-														...prepared.sdk,
-														options: { ...prepared.sdk.options, resume: undefined },
-													},
-												},
-												onRegistered,
-											)
-										}),
+										restoreClaudeWorker(prepared, onRegistered),
 									),
 								),
 							),
@@ -375,7 +417,7 @@ export const makeClaudeSessionsLive = (
 					}),
 				)
 
-			const executeClaudeSession = (input: ExecuteClaudeSessionInput) =>
+			const admitClaudeSession = (input: ExecuteClaudeSessionInput) =>
 				admission
 					.withPermits(1)(
 						Effect.suspend(() => {
@@ -408,6 +450,10 @@ export const makeClaudeSessionsLive = (
 								)
 								const run = Deferred.await(admitted).pipe(
 									Effect.andThen(runClaudeSession(input, markStarted)),
+									Effect.provideService(
+										WorkerRunId,
+										input.context.session.worker_run_id ?? sessionId,
+									),
 									Effect.tapCause((cause) =>
 										Deferred.isDone(started).pipe(
 											Effect.flatMap((didStart) =>
@@ -437,6 +483,36 @@ export const makeClaudeSessionsLive = (
 							attributes: { session_id: input.context.session.id },
 						}),
 					)
+
+			const executeClaudeSession = (input: ExecuteClaudeSessionInput) =>
+				Effect.gen(function* () {
+					const { id: sessionId, worker_run_id: generation } = input.context.session
+					if (generation) {
+						const collections = yield* (yield* DaemonCollections).current
+						const isStale = () => {
+							const current = collections.sessions.get(sessionId)
+							return current && current.worker_run_id !== generation
+						}
+						if (isStale()) return
+						// An idle SDK or an SDK still starting belongs to its original database run.
+						const previous = runsForSession(sessionId).filter(
+							(run) => run.input.context.session.worker_run_id !== generation,
+						)
+						const stopped = yield* interruptSessionRuns(
+							previous,
+							{ sessionId, reason: 'worker_run_changed' },
+							false,
+						)
+						if (!stopped.every(Boolean))
+							return yield* new ClaudeExecutionError({
+								sessionId,
+								cause: 'worker_run_stop_timeout',
+								message: 'Previous Claude worker execution did not stop before replacement.',
+							})
+						if (isStale()) return
+					}
+					yield* admitClaudeSession(input)
+				})
 
 			const shutdownActiveClaudeSessions = Effect.gen(function* () {
 				const snapshot = yield* admission.withPermits(1)(

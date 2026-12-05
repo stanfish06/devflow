@@ -1,7 +1,6 @@
 import type { Session } from '@devflow/db/tables/sessions'
 import type { Task } from '@devflow/db/tables/tasks'
 import type { WorkspaceView } from '@devflow/db/utils/workspace-view'
-import { isWorkerRecovery } from '@devflow/schemas/effect/session/worker-recovery'
 import type { TaskWorkflowType, WorktreeTiming } from '@devflow/schemas/effect/taskconfiguration'
 import dedent from 'dedent'
 import { Clock, Deferred, Effect, Option } from 'effect'
@@ -528,7 +527,7 @@ export function prepareClaudeRun(input: ExecuteClaudeSessionInput, configuration
 		return {
 			session,
 			recoverWorkerTranscriptId:
-				!input.forkMeta && isWorkerRecovery(session, taskRecord) ? input.resumeSessionId : undefined,
+				!input.forkMeta && taskRecord?.worker_session_id === session.id ? input.resumeSessionId : undefined,
 			interruptState: input.context.interruptState,
 			sdk: { sessionId: session.id, prompt: session.prompt ?? '', options: queryOptions },
 			stopRequested,

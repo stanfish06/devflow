@@ -35,6 +35,7 @@ const mockOrpc = {
 }
 
 import { createInterruptState } from '../../src/agents/shared/interrupt-state.service'
+import { transformClaudeContentBlock } from '../../src/effects/services/claude-sessions/event-transformations'
 import { ClaudeSdkError } from '../../src/effects/services/claude-sessions/sdk/claude-sdk-error'
 import type { ClaudeSdkSession } from '../../src/effects/services/claude-sessions/sdk/claude-sdk-session.service'
 import { processClaudeEvents } from '../../src/effects/services/claude-sessions/workflows/process-events'
@@ -177,10 +178,28 @@ describe('processClaudeEvents', () => {
 		expect(messages[1]).toMatchObject({
 			toolResultForId: 'call-1',
 			toolResultContent: 'file missing',
-			toolResultDetails: { status: 'failed', stdout: '', stderr: 'file missing' },
+			toolResultDetails: { status: 'failed', stdout: '', stderrRange: [0, 12] },
 		})
 		expect(messages[0]?.eventId).not.toBe(messages[1]?.eventId)
 		expect(messages.slice(2)).toEqual(messages.slice(0, 2))
+	})
+
+	test('sends large overlapping Bash output once and bounds escaped native-only bytes', () => {
+		const stdout = '✨'.repeat(2_000_000)
+		const content = 'prefix' + stdout
+		const stderr = '\0'.repeat(2_000_000)
+		const event = transformClaudeContentBlock({
+			sessionId: crypto.randomUUID(),
+			codingAgentSessionId: 'native',
+			role: 'user',
+			content: { type: 'tool_result', tool_use_id: 'call', content },
+			nativeToolResult: { stdout, stderr },
+		})
+		expect(event?.toolResultContent).toBe(content)
+		expect(event?.toolResultDetails?.stdoutRange).toEqual([6, content.length])
+		expect(event?.toolResultDetails?.stdout).toBeUndefined()
+		expect(event?.toolResultDetails?.stderrOriginalBytes).toBe(Buffer.byteLength(stderr))
+		expect(Buffer.byteLength(JSON.stringify(event))).toBeLessThan(10 * 1024 * 1024)
 	})
 
 	test('releases an idle publication worker when the SDK output fails', async () => {

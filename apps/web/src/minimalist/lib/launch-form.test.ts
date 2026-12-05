@@ -139,7 +139,7 @@ describe('a draft snapshot', () => {
 
 	it('opens blank, saying why, when a newer version saved it', () => {
 		const row = savedRow(snapshot(), null)
-		const { seed, error } = fromDraftLaunch({ ...row, draft_launch: { version: 3, prompt: 'From the future' } })
+		const { seed, error } = fromDraftLaunch({ ...row, draft_launch: { version: 4, prompt: 'From the future' } })
 		expect(error).toBe(NEWER_DRAFT_ERROR)
 		expect(seed).toMatchObject({ text: '', target: null, attachments: [] })
 	})
@@ -258,6 +258,6 @@ describe('starting a draft', () => {
 	it("refuses when the draft's project isn't the one loaded, or the snapshot can't be read", () => {
 		const row = savedRow(snapshot(), null)
 		expect(() => toStartInput(row, undefined, ids)).toThrow("This draft's project isn't available")
-		expect(() => toStartInput({ ...row, draft_launch: { version: 3 } }, project, ids)).toThrow(NEWER_DRAFT_ERROR)
+		expect(() => toStartInput({ ...row, draft_launch: { version: 4 } }, project, ids)).toThrow(NEWER_DRAFT_ERROR)
 	})
 })

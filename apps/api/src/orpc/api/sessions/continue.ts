@@ -54,9 +54,6 @@ export const continueSessionProcedure = apiBaseOrgRequired.sessions.continue.han
 					throw errors.NOT_FOUND({ data: { message: 'Session not found' } })
 				}
 
-				if (await workerBlocksSession(tx, session.task_id, sessionId)) {
-					throw errors.BAD_REQUEST({ data: { message: 'The worker has stopped. Use its board controls.' } })
-				}
 				// Check status precondition
 				const validStatuses = ['ready_for_input', 'interrupted', 'failed', 'lost']
 				if (!validStatuses.includes(session.status)) {
@@ -77,6 +74,9 @@ export const continueSessionProcedure = apiBaseOrgRequired.sessions.continue.han
 					throw errors.FORBIDDEN({ data: { message: 'Write permission required on session' } })
 				}
 
+				if (await workerBlocksSession(tx, session.task_id, sessionId)) {
+					throw errors.BAD_REQUEST({ data: { message: 'The worker has stopped. Use its board controls.' } })
+				}
 				// Codex continues on its selected model. Other classic callers historically default to opus.
 				const effectiveModel = model ?? (session.provider === 'codex' ? session.model : 'opus')
 				const effectiveEffort = effort !== undefined ? effort : session.effort

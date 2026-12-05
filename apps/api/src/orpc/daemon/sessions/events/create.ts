@@ -1,6 +1,7 @@
 import { conversationEvents } from '@devflow/db/tables/conversation-events'
 import { type SessionStatus, sessions } from '@devflow/db/tables/sessions'
 import { tasks } from '@devflow/db/tables/tasks'
+import { workerJournalEvents } from '@devflow/db/tables/worker-journal-events'
 import { and, eq, sql } from 'drizzle-orm'
 import type { PgUpdateSetSource } from 'drizzle-orm/pg-core'
 import { uuidv7 } from 'uuidv7'
@@ -8,7 +9,8 @@ import { uuidv7 } from 'uuidv7'
 import { getTxId } from '../../../../db/get-tx-id'
 import { canWriteTaskForSession } from '../../../../db/task-auth'
 import { workerBlocksSession } from '../../../../devflow/worker-control'
-import { syncWorkerJournal } from '../../../../devflow/worker-journal'
+import { deliverWorkerJournal } from '../../../../devflow/worker-journal'
+import { checkWorkerRun } from '../../../../devflow/worker-run'
 import { stripNullBytes } from '../../../../lib/strip-null-bytes'
 import logger from '../../../../logger'
 import { daemonBase } from '../../../base'
@@ -66,6 +68,7 @@ export const createEventProcedure = daemonBase.sessions.events.create.handler(as
 					resource_owner_user_id: sessions.resource_owner_user_id,
 					host_id: sessions.host_id,
 					workerSessionId: tasks.worker_session_id,
+					worker_run_id: sessions.worker_run_id,
 				})
 				.from(sessions)
 				.leftJoin(tasks, eq(tasks.id, sessions.task_id))
@@ -87,12 +90,10 @@ export const createEventProcedure = daemonBase.sessions.events.create.handler(as
 			if (!canWrite) {
 				throw errors.FORBIDDEN()
 			}
+			if (session.workerSessionId === session.id) checkWorkerRun(session.worker_run_id, context.headers)
 
 			const eventId = input.eventId ?? uuidv7()
-			const workerJournal =
-				session.task_id && session.workerSessionId === session.id
-					? await syncWorkerJournal(tx, session.task_id, session.id)
-					: undefined
+			const journalTaskId = session.workerSessionId === session.id ? session.task_id : null
 
 			// Insert the event.
 			//
@@ -112,6 +113,8 @@ export const createEventProcedure = daemonBase.sessions.events.create.handler(as
 				.insert(conversationEvents)
 				.values({
 					id: eventId,
+					// Native replay IDs may be hashes. Order same-millisecond writes by ingestion under the session lock.
+					created_at: sql`greatest(${BigInt(Date.now())}::bigint, coalesce((select max(created_at) + 1 from conversation_events where session_id = ${session.id}), 0))`,
 					session_id: input.sessionId,
 					organization_id: context.auth.organizationId,
 					resource_owner_user_id: session.resource_owner_user_id,
@@ -155,14 +158,16 @@ export const createEventProcedure = daemonBase.sessions.events.create.handler(as
 					taskId: session.task_id,
 					resourceOwnerUserId: session.resource_owner_user_id,
 					duplicate: true,
+					journalTaskId,
 				}
 			}
 
-			if (workerJournal && session.task_id) {
-				// Preserve the provider strings, including NUL bytes. The API only acknowledges
-				// this event once both the SQLite journal and the PostgreSQL transaction commit.
-				await workerJournal.appendJournal(session.task_id, { ...input, eventId })
-			}
+			if (journalTaskId)
+				await tx.insert(workerJournalEvents).values({
+					event_id: eventId,
+					session_id: session.id,
+					payload: JSON.stringify({ ...input, eventId }),
+				})
 
 			// Build session update fields. Re-read num_events inside the tx so the increment uses the
 			// freshest value; a missing row (e.g. a concurrent delete) is a real error, not a silent crash.
@@ -244,9 +249,16 @@ export const createEventProcedure = daemonBase.sessions.events.create.handler(as
 				taskId: session.task_id,
 				resourceOwnerUserId: session.resource_owner_user_id,
 				duplicate: false,
+				journalTaskId,
 			}
 		})
 
+		if (txResult.journalTaskId) {
+			// A committed event stays deliverable while workerd is down; the supervisor retries it.
+			await deliverWorkerJournal(db, txResult.journalTaskId, input.sessionId).catch((error) =>
+				logger.warn({ error, sessionId: input.sessionId }, 'Worker journal delivery deferred'),
+			)
+		}
 		return {
 			eventId: txResult.eventId,
 			transactionId: txResult.txid,

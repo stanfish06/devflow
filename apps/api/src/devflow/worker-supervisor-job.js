@@ -58,6 +58,9 @@ export class Job extends DurableObject {
 		this.sql.exec(
 			'CREATE INDEX IF NOT EXISTS worker_journal_call_idx ON worker_journal(session_id, tool_call_id, seq) WHERE tool_call_id IS NOT NULL',
 		)
+		this.sql.exec(
+			"CREATE INDEX IF NOT EXISTS worker_journal_instruction_idx ON worker_journal(seq) WHERE role='user' AND event_type='message'",
+		)
 		this.sql.exec(`CREATE TABLE IF NOT EXISTS worker_journal_chunks (
 			seq INTEGER NOT NULL REFERENCES worker_journal(seq), part INTEGER NOT NULL,
 			payload TEXT NOT NULL, PRIMARY KEY (seq, part))`)
@@ -199,6 +202,13 @@ export class Job extends DurableObject {
 		}
 		// Reserve space for the last completed tool and its input, even with intervening subagent events.
 		const priority = [latest]
+		const [instruction] = this.sql.exec(
+			`SELECT ${recoveryColumns} FROM worker_journal
+			WHERE role='user' AND event_type='message' AND json_extract(COALESCE(recovery_payload,payload), '$.content') != ?
+			ORDER BY seq DESC LIMIT 1`,
+			'Resume the worker from its execution journal.',
+		)
+		if (instruction && instruction.seq !== latest.seq) priority.push(instruction)
 		if (result && result.seq !== latest.seq) priority.push(result)
 		if (call && call.seq !== latest.seq) priority.push(call)
 		for (const [i, row] of priority.entries()) add(row, Math.floor(remaining / (priority.length - i)))
@@ -237,6 +247,7 @@ export class Job extends DurableObject {
 			return this.appendJournal(await request.json(), url.searchParams.get('onlyIfMissing') === 'true')
 		}
 		await storage.transaction(async (tx) => {
+			await tx.put('enrollment', ((await tx.get('enrollment')) ?? 0) + 1)
 			if ((await tx.get('taskId')) === taskId && (await tx.getAlarm()) !== null) return
 			await tx.put('taskId', taskId)
 			await tx.setAlarm(Date.now())
@@ -281,23 +292,35 @@ export class Job extends DurableObject {
 
 	async reconcileAgent(taskId) {
 		const storage = this.ctx.storage
+		const enrollment = await storage.get('enrollment')
 		const budget = (await storage.get('budget')) ?? { attempts: 0, next: 0 }
 		let policy = 'recover'
 		if (budget.attempts >= 3) policy = 'exhausted'
 		else if (Date.now() < budget.next) policy = 'cooldown'
+		let recoveryId
+		if (policy === 'recover') {
+			recoveryId = await storage.get('recoveryId')
+			if (!recoveryId) {
+				recoveryId = crypto.randomUUID()
+				await storage.put('recoveryId', recoveryId)
+			}
+		}
+		const headers = { authorization: 'Bearer ' + this.env.TOKEN, 'x-recovery-policy': policy }
+		if (recoveryId) headers['x-recovery-id'] = recoveryId
 		const response = await this.env.API.fetch('http://supervisor/' + taskId, {
 			method: 'POST',
-			headers: { authorization: 'Bearer ' + this.env.TOKEN, 'x-recovery-policy': policy },
+			headers,
 		})
 		if (!response.ok) throw new Error('Worker reconciliation returned ' + response.status)
 		const result = await response.text()
-		if (result === 'inactive') {
-			await storage.transaction(async (tx) => {
+		await storage.transaction(async (tx) => {
+			if (result === 'inactive' && (await tx.get('enrollment')) === enrollment) {
 				await tx.delete(['taskId', 'budget'])
-			})
-		} else if (result === 'recovered') {
-			await storage.put('budget', { attempts: budget.attempts + 1, next: Date.now() + 60_000 })
-		}
+			} else if (result === 'recovered') {
+				await tx.put('budget', { attempts: budget.attempts + 1, next: Date.now() + 60_000 })
+			}
+			if (recoveryId) await tx.delete('recoveryId')
+		})
 	}
 }
 

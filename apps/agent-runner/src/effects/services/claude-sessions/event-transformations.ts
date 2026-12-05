@@ -158,6 +158,45 @@ const textOfBlocks = (blocks: ReadonlyArray<unknown>): string =>
 		)
 		.join('\n')
 
+// Leave space for the RPC envelope and event identifiers within the HTTP request limit.
+const toolResultBudget = 10 * 1024 * 1024 - 8192
+
+/** Keep raw SDK streams recoverable while sending overlapping display text only once. */
+function includeNativeStreams(
+	content: string,
+	details: NonNullable<CreateEventInput['toolResultDetails']>,
+	raw: Record<PropertyKey, unknown>,
+) {
+	let remaining = toolResultBudget - Buffer.byteLength(JSON.stringify(content))
+	for (const stream of ['stdout', 'stderr'] as const) {
+		const text = raw[stream]
+		if (typeof text !== 'string') continue
+		const start = text.length ? content.indexOf(text) : -1
+		if (start >= 0) {
+			details[`${stream}Range`] = [start, start + text.length]
+			continue
+		}
+		const size = Buffer.byteLength(JSON.stringify(text))
+		if (size <= remaining) {
+			details[stream] = text
+			remaining -= size
+			continue
+		}
+		// Byte-count the serialized prefix. JSON escapes and multibyte characters also consume the request budget.
+		let low = 0
+		let high = Math.min(text.length, Math.max(0, remaining))
+		while (low < high) {
+			const mid = Math.ceil((low + high) / 2)
+			if (Buffer.byteLength(JSON.stringify(text.slice(0, mid))) <= remaining) low = mid
+			else high = mid - 1
+		}
+		if (low && /[\uD800-\uDBFF]/.test(text.charAt(low - 1))) low--
+		details[stream] = text.slice(0, low)
+		details[`${stream}OriginalBytes`] = Buffer.byteLength(text)
+		remaining -= Buffer.byteLength(JSON.stringify(details[stream]))
+	}
+}
+
 /** Projects a parsed Claude content block into the daemon conversation-event contract. */
 export const transformClaudeContentBlock = (input: TransformClaudeContentBlockInput): CreateEventInput | null => {
 	const common = {
@@ -203,6 +242,14 @@ export const transformClaudeContentBlock = (input: TransformClaudeContentBlockIn
 					: input.browserToolResult && content !== undefined
 						? textOfBlocks(content)
 						: (JSON.stringify(content) ?? '')
+			const toolResultContent = result.includes('\0') ? `[binary content, ${result.length} bytes]` : result
+			const toolResultDetails: NonNullable<CreateEventInput['toolResultDetails']> = {
+				status,
+				exitCode:
+					typeof raw?.exitCode === 'number' && Number.isSafeInteger(raw.exitCode) ? raw.exitCode : undefined,
+			}
+			if (raw) includeNativeStreams(toolResultContent, toolResultDetails, raw)
+
 			return {
 				...common,
 				eventId:
@@ -217,16 +264,8 @@ export const transformClaudeContentBlock = (input: TransformClaudeContentBlockIn
 					),
 				eventType: 'tool_result',
 				toolResultForId: input.content.tool_use_id,
-				toolResultContent: result.includes('\0') ? `[binary content, ${result.length} bytes]` : result,
-				toolResultDetails: {
-					status,
-					stdout: typeof raw?.stdout === 'string' ? raw.stdout : undefined,
-					stderr: typeof raw?.stderr === 'string' ? raw.stderr : undefined,
-					exitCode:
-						typeof raw?.exitCode === 'number' && Number.isSafeInteger(raw.exitCode)
-							? raw.exitCode
-							: undefined,
-				},
+				toolResultContent,
+				toolResultDetails,
 			}
 		}
 		default:

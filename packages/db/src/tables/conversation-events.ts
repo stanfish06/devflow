@@ -96,6 +96,7 @@ export const conversationEvents = pgTable(
 		),
 		index('conversation_events_org_task_session_idx').on(t.organization_id, t.task_id, t.session_id),
 		index('conversation_events_session_id_idx').on(t.session_id),
+		index('conversation_events_session_time_idx').on(t.session_id, t.created_at, t.id),
 		index('conversation_events_tool_correlation_idx')
 			.on(t.session_id, t.event_type, t.tool_result_for_id, t.tool_call_id, t.created_at)
 			.where(

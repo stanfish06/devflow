@@ -44,6 +44,7 @@ export const CreateTaskV2InputSchema = z
 		sessionId: z.uuidv7().optional(),
 		eventId: z.uuidv7().optional(),
 		projectId: z.uuidv7(),
+		durableWorker: z.boolean().optional(),
 		name: z.string().min(1),
 		slug: z
 			.string()

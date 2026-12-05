@@ -204,6 +204,12 @@ export function BoardPage({ layout, onLayout }: { layout: BoardLayout; onLayout:
 		closeSidebarOnNarrow()
 		// A draft has no thread yet: it opens in the composer it was written in, to edit or Start.
 		if (task.is_draft) void navigate({ to: '/', search: { task: task.id } })
+		else if (task.worker_session_id)
+			void navigate({
+				to: '/tasks/$taskId',
+				params: { taskId: task.id },
+				search: { session: task.worker_session_id },
+			})
 		else void navigate({ to: '/tasks/$taskId', params: { taskId: task.id } })
 	}
 	const onCreate = (status: TaskStatus) => void navigate({ to: '/', search: { status } })
@@ -343,7 +349,6 @@ function ExecutionState({ row, agentState }: { row: TaskRow; agentState: ReturnT
 	if (!worker) return <AgentStateLabel state={agentState} />
 	const session = row.sessions.find((entry) => entry.id === row.task.worker_session_id)
 	let workerLabel: string = worker
-	if (worker === 'running' && session?.status === 'ready_for_input') workerLabel = 'completed'
 	if (worker === 'running' && session?.status === 'lost') workerLabel = 'recovering'
 	if (worker === 'running' && session?.status === 'failed') workerLabel = 'failed'
 	if (worker === 'running' && session?.status === 'interrupted') workerLabel = 'stopped'
@@ -380,7 +385,7 @@ function WorkerActions(props: { row: TaskRow; run: CardControls['controlWorker']
 	const { task } = props.row
 	const paused = task.worker_state === 'paused'
 	const primary = props.row.sessions.find((entry) => entry.id === task.worker_session_id)
-	const canContinue = paused || primary?.status === 'failed' || primary?.status === 'interrupted'
+	const canContinue = primary && (paused || primary.status === 'failed' || primary.status === 'interrupted')
 	const awaitingPause = paused && primary && ACTIVE_AGENT_STATES.has(primary.status)
 	const act = async (action: WorkerAction) => {
 		if (action === 'kill' && !window.confirm(`Kill worker "${task.name}"? It cannot be resumed.`)) return

@@ -137,7 +137,12 @@ export const updateSessionApiProcedure = apiBaseOrgRequired.sessions.update.hand
 					return { success: true, txid }
 				}
 
-				if (session.task_id && (changedFields.includes('taskId') || changedFields.includes('hostId'))) {
+				if (
+					session.task_id &&
+					(changedFields.includes('taskId') ||
+						changedFields.includes('hostId') ||
+						(changedFields.includes('archived') && input.archived === true))
+				) {
 					const [worker] = await tx
 						.select({ id: tasks.id })
 						.from(tasks)
@@ -145,8 +150,7 @@ export const updateSessionApiProcedure = apiBaseOrgRequired.sessions.update.hand
 					if (worker)
 						throw errors.BAD_REQUEST({
 							data: {
-								message:
-									'A worker keeps its primary session on the original host and in the assigned project.',
+								message: 'Use the worker board controls to manage its primary session.',
 							},
 						})
 				}

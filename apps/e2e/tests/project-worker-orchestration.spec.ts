@@ -1,14 +1,13 @@
 import { execFileSync } from 'node:child_process'
 import { randomInt, randomUUID } from 'node:crypto'
-import { writeFileSync } from 'node:fs'
+import { mkdirSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
 import { expect, test } from '@playwright/test'
 
-import { DEVFLOW_HOME } from './helpers'
 import { withProjectWorker } from './project-worker-harness'
-import type { FixtureInput, FixtureModel, FixtureReply } from './worker-native-fixture'
+import { workerSqliteFile, type FixtureInput, type FixtureModel, type FixtureReply } from './worker-native-fixture'
 
 const count = 100
 const source = `export default async function (job) {
@@ -171,7 +170,8 @@ type SavedJob = {
 	checkpoints: { version: number; state: Progress; output: number }[]
 }
 function savedJob(workerId: string, jobId: string, file?: string): SavedJob | null {
-	const root = process.env.DEVFLOW_WORKER_STATE_DIR ?? join(DEVFLOW_HOME, 'workers')
+	const selected = workerSqliteFile(workerId, file)
+	if (!selected) return null
 	const data = execFileSync(
 		'python3',
 		[
@@ -179,22 +179,18 @@ function savedJob(workerId: string, jobId: string, file?: string): SavedJob | nu
 			`
 import glob,json,sqlite3,sys
 from pathlib import Path
-for path in ([sys.argv[4]] if sys.argv[4] else glob.glob(sys.argv[1]+'/**/devflow-supervised-task-v1/*.sqlite',recursive=True)):
-    with sqlite3.connect(Path(path).as_uri()+'?mode=ro',uri=True) as db:
-        names={r[0] for r in db.execute("select name from sqlite_schema where type='table'")}
-        if not {'worker_identity','worker_script_jobs'} <= names: continue
-        if not db.execute('select 1 from worker_identity where task_id=?',(sys.argv[2],)).fetchone(): continue
-        job=db.execute('select status,version,attempts,result_json from worker_script_jobs where job_id=?',(sys.argv[3],)).fetchone()
-        if not job: continue
-        rows=[{'version':v,'state':json.loads(s),'output':json.loads(o)} for v,s,o in db.execute('select version,state_json,output_json from worker_script_checkpoints where job_id=? order by version',(sys.argv[3],))]
+with sqlite3.connect(Path(sys.argv[1]).resolve().as_uri()+'?mode=ro',uri=True) as db:
+    path=sys.argv[1]
+    if not db.execute("select 1 from sqlite_schema where name='worker_script_jobs'").fetchone(): print('null')
+    else:
+        job=db.execute('select status,version,attempts,result_json from worker_script_jobs where job_id=?',(sys.argv[2],)).fetchone()
+        if not job: print('null'); sys.exit(0)
+        rows=[{'version':v,'state':json.loads(s),'output':json.loads(o)} for v,s,o in db.execute('select version,state_json,output_json from worker_script_checkpoints where job_id=? order by version',(sys.argv[2],))]
         print(json.dumps(dict(file=path,status=job[0],version=job[1],attempts=job[2],result=json.loads(job[3]) if job[3] else None,checkpoints=rows)))
-        break
-else: print('null')
+
 `,
-			root,
-			workerId,
+			selected,
 			jobId,
-			file ?? '',
 		],
 		{ encoding: 'utf8' },
 	)
@@ -253,6 +249,7 @@ test('a task agent inspects and resumes its child’s durable script after a bli
 			await expect.poll(() => task.error || task.submitted?.jobId, { timeout: 40_000 }).toMatch(/^[0-9a-f-]{36}$/)
 			const { workerId, jobId } = task.submitted!
 			await expect(card.locator('[data-worker-agent]')).toHaveAttribute('data-worker-agent', 'ready_for_input')
+			await expect(card.locator('[data-worker-state]')).toHaveAttribute('data-worker-state', 'running')
 			await expect
 				.poll(() => Array.from(task.childTurns).sort(), { timeout: 30_000 })
 				.toEqual(['followup', 'initial'])
@@ -278,6 +275,10 @@ test('a task agent inspects and resumes its child’s durable script after a bli
 			const interrupted = savedJob(workerId, jobId!, file)!
 			expect(interrupted.version).toBeLessThan(count)
 			const last = interrupted.checkpoints.at(-1)!
+			// The resumed agent must rebuild its own thread before discovering the child's checkpoint.
+			renameSync(fixture.profile, join(fixture.run, 'lost-native-profile'))
+			mkdirSync(fixture.profile)
+			writeFileSync(join(fixture.profile, 'config.toml'), fixture.config)
 			restart()
 			progress('sending only resume to the restarted native parent')
 			await card.getByRole('button', { name: new RegExp('^' + task.model.prompt) }).click()

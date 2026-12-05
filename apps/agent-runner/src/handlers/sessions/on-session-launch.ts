@@ -23,6 +23,7 @@ import {
 import type { SessionChangeMessage } from '@/collections/types'
 import { workspaceSetupStateAllowsSessionLaunch } from '@/lib/workspace/ledger'
 import logger from '@/logger'
+import { workerRunContext } from '@/orpc/worker-run'
 
 /**
  * Select the executor for a launchable agent. Exhaustive by design: `Match.exhaustive` stops
@@ -93,7 +94,17 @@ export interface WorkspaceLaunchGate {
  * Handler for when a session is detected to be launched.
  * Receives DaemonServices via dependency injection from subscriptions.ts.
  */
-export async function handleLaunchSession(
+export function handleLaunchSession(
+	change: SessionLaunchChange,
+	services: DaemonServices,
+	workspaceLaunchGate?: WorkspaceLaunchGate,
+) {
+	return workerRunContext.run(change.value.worker_run_id ?? change.value.id, () =>
+		handleLaunchSessionRun(change, services, workspaceLaunchGate),
+	)
+}
+
+async function handleLaunchSessionRun(
 	change: SessionLaunchChange,
 	services: DaemonServices,
 	workspaceLaunchGate?: WorkspaceLaunchGate,

@@ -3,14 +3,39 @@ import { sessions } from '@devflow/db/tables/sessions'
 import { tasks } from '@devflow/db/tables/tasks'
 import { workspaces } from '@devflow/db/tables/workspaces'
 import { ORPCError } from '@orpc/server'
-import { eq } from 'drizzle-orm'
+import { and, eq } from 'drizzle-orm'
 
+import { projectReadableByActor } from '../effects/project-workspace/project-authorization'
 import type { PostgresDbClient } from '../effects/services/postgres/postgres-db.service'
 import { workerRuntime } from './worker-journal'
 import { executeWorkerScript } from './worker-script-executor'
 import { WorkerRuntimeHttpError, type ScriptSubmission, type startWorkerRuntime } from './worker-supervisor-runtime'
 
 type Runtime = Awaited<ReturnType<typeof startWorkerRuntime>>
+
+export async function workerProjectAvailable(
+	db: PostgresDbClient,
+	task: Pick<typeof tasks.$inferSelect, 'project_id' | 'workspace_id' | 'organization_id' | 'resource_owner_user_id'>,
+) {
+	if (!task.project_id || !task.workspace_id) return false
+	const [scope] = await db
+		.select({ id: projects.id })
+		.from(projects)
+		.innerJoin(workspaces, eq(workspaces.project_id, projects.id))
+		.where(
+			and(
+				eq(projects.id, task.project_id),
+				eq(workspaces.id, task.workspace_id),
+				projectReadableByActor({ organizationId: task.organization_id, userId: task.resource_owner_user_id }),
+				eq(workspaces.organization_id, task.organization_id),
+				eq(workspaces.resource_owner_user_id, task.resource_owner_user_id),
+				eq(projects.archived, false),
+				eq(workspaces.archived, false),
+			),
+		)
+		.for('share')
+	return !!scope
+}
 
 export function submitWorkerScript(workerId: string, submission: ScriptSubmission) {
 	return workerRuntime().submitScript(workerId, submission)
@@ -31,14 +56,18 @@ export async function resumeWorkerScript(workerId: string, jobId: string) {
 
 export async function inspectWorkerScripts(
 	workerId: string,
-	options: { jobId?: string; after?: number; afterJobId?: string },
+	options: { jobId?: string; after?: number; afterJobId?: string; limit?: number },
 ) {
 	const runtime = workerRuntime()
 	if (!options.jobId) return { jobs: await runtime.listScripts(workerId, options.afterJobId) }
 	const job = await runtime.readScript(workerId, options.jobId)
 	if (!job) throw new ORPCError('NOT_FOUND', { message: 'Unknown worker script' })
-	const checkpoints = await runtime.scriptCheckpoints(workerId, job.jobId, options.after ?? 0)
-	return { job, checkpoints }
+	const checkpoints =
+		options.after === undefined
+			? []
+			: await runtime.scriptCheckpoints(workerId, job.jobId, options.after, options.limit)
+	// Treat the first read as the snapshot boundary while checkpoints continue to arrive.
+	return { job, checkpoints: checkpoints.filter((entry) => entry.version <= job.version) }
 }
 
 export async function syncWorkerScriptMode(db: PostgresDbClient, runtime: Runtime, workerId: string) {
@@ -48,13 +77,13 @@ export async function syncWorkerScriptMode(db: PostgresDbClient, runtime: Runtim
 			.select({
 				state: tasks.worker_state,
 				archived: tasks.archived,
-				workspaceArchived: workspaces.archived,
-				projectArchived: projects.archived,
+				project_id: tasks.project_id,
+				workspace_id: tasks.workspace_id,
+				organization_id: tasks.organization_id,
+				resource_owner_user_id: tasks.resource_owner_user_id,
 				sessionArchived: sessions.archived,
 			})
 			.from(tasks)
-			.leftJoin(workspaces, eq(workspaces.id, tasks.workspace_id))
-			.leftJoin(projects, eq(projects.id, tasks.project_id))
 			.leftJoin(sessions, eq(sessions.id, tasks.worker_session_id))
 			.where(eq(tasks.id, workerId))
 			.for('share', { of: tasks })
@@ -62,8 +91,7 @@ export async function syncWorkerScriptMode(db: PostgresDbClient, runtime: Runtim
 		if (!task || task.state === 'killed') mode = 'killed'
 		else if (
 			task.archived ||
-			task.workspaceArchived ||
-			task.projectArchived ||
+			!(await workerProjectAvailable(tx, task)) ||
 			task.sessionArchived ||
 			task.state === 'paused' ||
 			task.state === 'draft'

@@ -15,6 +15,7 @@ import { getTxId } from '../../../db/get-tx-id'
 import { rejectPendingApprovals } from '../../../db/reject-pending-approvals'
 import { canWriteTaskForSession } from '../../../db/task-auth'
 import { workerBlocksSession } from '../../../devflow/worker-control'
+import { checkWorkerRun } from '../../../devflow/worker-run'
 import { buildAttributedPrompt } from '../../../lib/session-prompt-attribution'
 import logger from '../../../logger'
 import { daemonBase } from '../../base'
@@ -93,6 +94,7 @@ export const updateSessionProcedure = daemonBase.sessions.update.handler(async (
 					model_usage: sessions.model_usage,
 					applied_usage_report_keys: sessions.applied_usage_report_keys,
 					status: sessions.status,
+					workerRunId: sessions.worker_run_id,
 				})
 				.from(sessions)
 				.where(and(eq(sessions.id, input.sessionId), eq(sessions.organization_id, organizationId)))
@@ -126,8 +128,15 @@ export const updateSessionProcedure = daemonBase.sessions.update.handler(async (
 				})
 			}
 
+			checkWorkerRun(session.workerRunId, context.headers)
 			const workerStopped =
 				input.status !== undefined && (await workerBlocksSession(tx, session.task_id, session.id))
+			if (
+				workerStopped &&
+				(input.status === 'launching' || input.status === 'running' || input.status === 'waiting_for_workspace')
+			) {
+				throw new ORPCError('CONFLICT', { message: 'The worker stopped before this execution was claimed.' })
+			}
 			// Build update object with only provided fields
 			const updateFields: Record<string, unknown> = {}
 			if (input.codingAgentSessionId !== undefined) {
@@ -136,9 +145,11 @@ export const updateSessionProcedure = daemonBase.sessions.update.handler(async (
 			if (input.status !== undefined) {
 				// A late daemon report must not re-enable a paused or killed supervisor.
 				if (workerStopped) {
-					updateFields.status = ['interrupted', 'lost', 'failed', 'ready_for_input'].includes(input.status)
-						? 'interrupted'
-						: 'interrupt_requested'
+					updateFields.status =
+						session.status === 'interrupted' ||
+						['interrupted', 'failed', 'ready_for_input'].includes(input.status)
+							? 'interrupted'
+							: 'interrupt_requested'
 				} else {
 					updateFields.status = input.status
 				}

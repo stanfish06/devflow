@@ -62,9 +62,6 @@ export const continueSessionV2Procedure = effectOrpcBaseOrganizationRequired.ses
 					)
 					return { kind: 'rejected' as const, reason: 'not_found' as const }
 				}
-				if (yield* tx.run(() => workerBlocksSession(tx.client, session.task_id, sessionId))) {
-					return { kind: 'rejected' as const, reason: 'forbidden' as const }
-				}
 				previousStatus = session.status
 
 				const { accessLevel, multiplayerPromptingActive } = yield* getSessionPromptingAccess(
@@ -80,6 +77,9 @@ export const continueSessionV2Procedure = effectOrpcBaseOrganizationRequired.ses
 							reason: 'forbidden',
 						}),
 					)
+					return { kind: 'rejected' as const, reason: 'forbidden' as const }
+				}
+				if (yield* tx.run(() => workerBlocksSession(tx.client, session.task_id, sessionId))) {
 					return { kind: 'rejected' as const, reason: 'forbidden' as const }
 				}
 				const authorDisplayName = multiplayerPromptingActive ? yield* resolveUserDisplayName(userId) : null

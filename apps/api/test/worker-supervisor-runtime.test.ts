@@ -23,17 +23,40 @@ test('workerd reopens a task alarm and enforces its saved recovery cooldown afte
 		expect(first.mock.calls.filter(([, policy]) => policy === 'recover')).toHaveLength(1)
 		await runtime.stop()
 		runtime = await startWorkerRuntime(directory, second, 100)
-		await runtime.enroll(id)
 		await vi.waitFor(() => expect(second).toHaveBeenCalledWith(id, 'cooldown'))
 		await delay(250)
 		expect(second).toHaveBeenCalledTimes(1)
 		await runtime.enroll(id)
-		await vi.waitFor(() => expect(second).toHaveBeenCalledWith(id, 'recover'))
+		await vi.waitFor(() => expect(second).toHaveBeenCalledWith(id, 'recover', expect.any(String)))
 	} finally {
 		await runtime?.stop()
 		await rm(directory, { recursive: true, force: true })
 	}
 }, 15_000)
+
+test('a newer enrollment survives an in-flight inactive reply', async () => {
+	const dir = await mkdtemp(join(tmpdir(), 'devflow-worker-reenroll-'))
+	const id = randomUUID()
+	const first = Promise.withResolvers<'inactive'>()
+	const reconcile = vi
+		.fn<Reconcile>()
+		.mockImplementationOnce(() => first.promise)
+		.mockResolvedValue('inactive')
+	const runtime = await startWorkerRuntime(dir, reconcile, 100)
+	try {
+		await runtime.enroll(id)
+		await vi.waitFor(() => expect(reconcile).toHaveBeenCalledTimes(1))
+		await runtime.enroll(id)
+		first.resolve('inactive')
+		await vi.waitFor(() => expect(reconcile).toHaveBeenCalledTimes(2))
+		await delay(250)
+		expect(reconcile).toHaveBeenCalledTimes(2)
+	} finally {
+		first.resolve('inactive')
+		await runtime.stop()
+		await rm(dir, { recursive: true, force: true })
+	}
+})
 
 test('workerd journals complete Bash results and restores their order after the task becomes inactive and workerd restarts', async () => {
 	const directory = await mkdtemp(join(tmpdir(), 'devflow-worker-journal-'))
@@ -96,7 +119,7 @@ test('workerd journals complete Bash results and restores their order after the 
 		])
 		expect(await runtime.appendJournal(task, large)).toBe(3)
 		await runtime.enroll(task)
-		await vi.waitFor(() => expect(reconcile).toHaveBeenCalledWith(task, 'recover'))
+		await vi.waitFor(() => expect(reconcile).toHaveBeenCalledWith(task, 'recover', expect.any(String)))
 		await delay(200)
 		await runtime.stop()
 		const state = join(directory, 'state', 'devflow-supervised-task-v1')
@@ -157,7 +180,12 @@ test('an active alarm reads bounded SQLite recovery context including the latest
 			toolInputJson: { command },
 		})
 		for (let i = 0; i < 10; i++) {
-			await runtime.appendJournal(task, { ...insert, eventId: randomUUID(), content: 'x'.repeat(4000) })
+			await runtime.appendJournal(task, {
+				...insert,
+				eventId: randomUUID(),
+				role: i === 0 ? 'user' : 'assistant',
+				content: i === 0 ? 'Use the updated target.' : 'x'.repeat(4000),
+			})
 		}
 		const output = 'head' + 'x'.repeat(2_000_000) + 'tail'
 		await runtime.appendJournal(task, {
@@ -173,6 +201,7 @@ test('an active alarm reads bounded SQLite recovery context including the latest
 		await vi.waitFor(() => expect(tail).toBeDefined(), { timeout: 4000 })
 		expect(JSON.stringify(tail).length).toBeLessThanOrEqual(3200)
 		expect(tail?.find((row) => row.seq === 1)?.event.toolInputJson).toEqual({ command })
+		expect(tail?.find((row) => row.seq === 2)?.event.content).toBe('Use the updated target.')
 		expect(tail?.find((row) => row.seq === 12)?.event.toolResultContent).toMatch(/^head.*omitted.*tail$/s)
 		expect(tail?.at(-1)?.event.content).toBe('latest')
 		expect(tail?.map((row) => row.seq)).toEqual(tail?.map((row) => row.seq).sort((a, b) => a - b))

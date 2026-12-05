@@ -41,6 +41,7 @@ export function shouldResumeAfterInterrupt(change: SessionChangeMessage): {
  */
 export function subscribeToSessionInterrupt(options: {
 	sessionId: string
+	workerRunId?: string | null
 	interruptState: InterruptStateService
 	eventIterator: { interrupt: () => Promise<unknown> } | undefined
 	closeInputStream: (() => void) | undefined
@@ -51,6 +52,8 @@ export function subscribeToSessionInterrupt(options: {
 	const subscription = sessionsCollection.subscribeChanges(
 		async (changes) => {
 			for (const change of changes) {
+				if (options.workerRunId !== undefined && (change.value.worker_run_id ?? null) !== options.workerRunId)
+					continue
 				if (isInterruptRequestedEvent(change, sessionId)) {
 					logger.info({ sessionId }, 'Interrupt requested, calling query.interrupt()')
 					await Effect.runPromise(

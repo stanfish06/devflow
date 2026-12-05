@@ -55,13 +55,6 @@ export const sendNowQueuedMessageEffectProcedure =
 					// no read access -> 404
 					if (!sessionToSendQueuedMessagesInto) return yield* new ORPCNotFoundError()
 
-					if (
-						yield* tx.run(() =>
-							workerBlocksSession(tx.client, sessionToSendQueuedMessagesInto.task_id, input.sessionId),
-						)
-					) {
-						return yield* new ORPCForbiddenError()
-					}
 					// Interrupt-and-send-now is prompt-level, like interrupt: the session
 					// creator, or any active Multiplayer Prompting collaborator, may deliver a
 					// queued message. Read-but-not-prompt is a 403; no read access stays a 404.
@@ -75,6 +68,13 @@ export const sendNowQueuedMessageEffectProcedure =
 						return yield* new ORPCForbiddenError()
 					}
 
+					if (
+						yield* tx.run(() =>
+							workerBlocksSession(tx.client, sessionToSendQueuedMessagesInto.task_id, input.sessionId),
+						)
+					) {
+						return yield* new ORPCForbiddenError()
+					}
 					// pull user settings so we can respect the user's batch-delivery preferences
 					const [userSettingsRow] = yield* tx.query(
 						tx.client

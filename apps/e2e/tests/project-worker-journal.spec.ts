@@ -18,19 +18,19 @@ async function withRunningWorker(
 	verify: (worker: ProjectWorker) => Promise<void>,
 ) {
 	await withProjectWorker(page, launch, async (worker) => {
-		const { fixture, client, sessionId, card } = worker
+		const { fixture, client, taskId, sessionId, card } = worker
 		worker.progress('waiting for native Bash and its SQLite commit')
 		await expect.poll(() => fixture.firstOutput, { timeout: 45_000 }).toContain(fixture.receipt)
 		await expect
 			.poll(
 				() =>
-					workerJournal(sessionId)?.rows.some(
+					workerJournal(taskId, sessionId)?.rows.some(
 						(entry) => entry.event_type === 'tool_result' && entry.payload.includes(fixture.receipt),
 					),
 				{ timeout: 45_000, intervals: [500, 1000] },
 			)
 			.toBe(true)
-		const journal = workerJournal(sessionId)!
+		const journal = workerJournal(taskId, sessionId)!
 		expect(
 			journal.rows.some((entry) => entry.event_type === 'tool_call' && entry.payload.includes('bash -c')),
 		).toBe(true)
@@ -164,7 +164,9 @@ test('a project worker recovers the real Bash result after its daemon and native
 				timeout: 10_000,
 			})
 			progress('recovering from SQLite with a fresh native profile')
-			expect(workerJournal(sessionId, journal.file)!.rows.slice(0, journal.rows.length)).toEqual(journal.rows)
+			expect(workerJournal(taskId, sessionId, journal.file)!.rows.slice(0, journal.rows.length)).toEqual(
+				journal.rows,
+			)
 			fixture.beginRecovery()
 			restart()
 			await expect.poll(() => fixture.recoveredPrompt, { timeout: 90_000 }).toContain(fixture.receipt)
@@ -185,7 +187,7 @@ test('a project worker recovers the real Bash result after its daemon and native
 			await expect
 				.poll(
 					() =>
-						workerJournal(sessionId, journal.file)?.rows.filter(
+						workerJournal(taskId, sessionId, journal.file)?.rows.filter(
 							(entry) => entry.event_type === 'tool_result',
 						).length,
 				)
@@ -215,7 +217,7 @@ test('a project worker recovers the real Bash result after its daemon and native
 						firstThread: beforeThread,
 						restoredThread: afterThread,
 						sqlite: journal.file,
-						rows: workerJournal(sessionId, journal.file)!.rows,
+						rows: workerJournal(taskId, sessionId, journal.file)!.rows,
 					},
 					null,
 					2,

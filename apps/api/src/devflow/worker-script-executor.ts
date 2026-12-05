@@ -11,7 +11,12 @@ import { fileURLToPath } from 'node:url'
 
 import { Schema } from 'effect'
 
-import type { ScriptClaim, ScriptJson, startWorkerRuntime } from './worker-supervisor-runtime'
+import {
+	WorkerRuntimeHttpError,
+	type ScriptClaim,
+	type ScriptJson,
+	type startWorkerRuntime,
+} from './worker-supervisor-runtime'
 
 type Runtime = Awaited<ReturnType<typeof startWorkerRuntime>>
 const checkpointBody = Schema.decodeUnknownSync(
@@ -165,8 +170,14 @@ export async function executeWorkerScript(
 			response.writeHead(403).end()
 			return
 		}
+		let checkpoint
 		try {
-			const checkpoint = checkpointBody(await readLimited(request, bodyLimit))
+			checkpoint = checkpointBody(await readLimited(request, bodyLimit))
+		} catch {
+			response.writeHead(400).end()
+			return
+		}
+		try {
 			await runtime.checkpointScript(
 				workerId,
 				claim.jobId,
@@ -177,8 +188,14 @@ export async function executeWorkerScript(
 			)
 			idle.refresh()
 			response.writeHead(204).end()
-		} catch {
-			response.writeHead(409).end()
+		} catch (error) {
+			if (error instanceof WorkerRuntimeHttpError && error.status === 400) {
+				response.writeHead(400).end()
+				return
+			}
+			// An expired lease or unknown acknowledgement may already have advanced durable state.
+			interrupt()
+			response.writeHead(503).end()
 		}
 	})
 	let child: ReturnType<typeof spawn> | undefined
@@ -191,6 +208,7 @@ export async function executeWorkerScript(
 		const checkpointPort = (bridge.address() as AddressInfo).port
 		const config = `using Workerd = import "/workerd/workerd.capnp";
 const config :Workerd.Config = (
+  v8Flags = ["--max-old-space-size=128"],
   services = [
     (name="runner", worker=(
       compatibilityDate="2026-11-27", globalOutbound="offline",
@@ -265,7 +283,8 @@ const config :Workerd.Config = (
 			})
 			if (startup.aborted) cancelled()
 		}).catch(async (error) => {
-			if (!controller.signal.aborted) {
+			// Workerd names the rejected JavaScript module in compiler diagnostics.
+			if (!controller.signal.aborted && /(?:script\.js|entry\.js)/.test(diagnostic)) {
 				await runtime.finishScript(workerId, claim.jobId, claim.lease, {
 					error: String(error instanceof Error ? error.message : error).slice(-2000),
 				})
@@ -310,9 +329,22 @@ const config :Workerd.Config = (
 		clearTimeout(idle)
 		stop.removeEventListener('abort', interrupt)
 		child?.stdin?.end()
-		await exited
 		bridge.closeAllConnections()
 		bridge.close()
+		const escalation = setTimeout(() => {
+			if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return
+			try {
+				process.kill(process.platform === 'win32' ? child.pid : -child.pid, 'SIGKILL')
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== 'ESRCH')
+					console.error('Could not kill script attempt', error)
+			}
+		}, 2000)
+		try {
+			await exited
+		} finally {
+			clearTimeout(escalation)
+		}
 		await rm(directory, { recursive: true, force: true })
 	}
 }

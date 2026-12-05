@@ -1,7 +1,9 @@
 import { Effect, Layer, Option } from 'effect'
 import * as Schema from 'effect/Schema'
+import { uuidv7 } from 'uuidv7'
 
 import type { ORPCClient } from '@/agents/claudecode/types'
+import { workerRunRequest } from '@/orpc/worker-run'
 
 import {
 	DaemonAgentCommandsReportError,
@@ -30,6 +32,12 @@ const RepositoryStatusChangedEnvelope = Schema.Struct({
 	data: Schema.Struct({ snapshot: Schema.Unknown }),
 })
 
+const capabilityError = (cause: unknown) => {
+	const message = cause instanceof Error ? cause.message : 'Worker API request failed'
+	const code = cause instanceof Error && 'code' in cause ? cause.code : undefined
+	return new DaemonTaskCapabilityError({ cause, message: typeof code === 'string' ? `${code}: ${message}` : message })
+}
+
 const NotFoundEnvelope = Schema.Struct({ code: Schema.Literal('NOT_FOUND') })
 const RepositoryStatusUnavailableEnvelope = Schema.Struct({
 	code: Schema.Literals(['NOT_FOUND', 'UNAUTHORIZED', 'FORBIDDEN', 'BAD_REQUEST']),
@@ -57,16 +65,23 @@ export const DaemonApiLive = (client: ORPCClient) =>
 			),
 		updateSession: (input) =>
 			reportDaemonApiFailure(
-				Effect.tryPromise({
+				workerRunRequest({
 					try: (signal) => client.sessions.update(input, { signal }),
 					catch: (cause) => new DaemonSessionUpdateError({ cause }),
 				}),
 			),
 		orchestrateWorker: (input) =>
 			reportDaemonApiFailure(
-				Effect.tryPromise({
+				workerRunRequest({
 					try: (signal) => client.workers.orchestrate(input, { signal }),
-					catch: (cause) => new DaemonTaskCapabilityError({ cause }),
+					catch: capabilityError,
+				}),
+			),
+		workerRecoveryContext: (input) =>
+			reportDaemonApiFailure(
+				workerRunRequest({
+					try: (signal) => client.workers.recoveryContext(input, { signal }),
+					catch: capabilityError,
 				}),
 			),
 		updateWorkspaceSetup: (input) =>
@@ -83,17 +98,15 @@ export const DaemonApiLive = (client: ORPCClient) =>
 					catch: (cause) => new DaemonTaskCapabilityError({ cause }),
 				}),
 			),
-		createConversationEvent: (input) =>
-			reportDaemonApiFailure(
-				Effect.tryPromise({
-					try: (signal) =>
-						client.sessions.events.create(
-							{ ...input, eventId: input.eventId ?? crypto.randomUUID() },
-							{ signal },
-						),
+		createConversationEvent: (input) => {
+			const event = { ...input, eventId: input.eventId ?? uuidv7() }
+			return reportDaemonApiFailure(
+				workerRunRequest({
+					try: (signal) => client.sessions.events.create(event, { signal }),
 					catch: (cause) => new DaemonConversationEventCreateError({ cause }),
 				}),
-			),
+			)
+		},
 		recordUsage: (input) =>
 			reportDaemonApiFailure(
 				Effect.tryPromise({

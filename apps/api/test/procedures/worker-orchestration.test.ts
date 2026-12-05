@@ -22,6 +22,7 @@ import { setWorkerJournalRuntime } from '../../src/devflow/worker-journal'
 import { flushPendingWorkerScripts } from '../../src/devflow/worker-script-outbox'
 import { startWorkerRuntime } from '../../src/devflow/worker-supervisor-runtime'
 import { orchestrateWorkersProcedure } from '../../src/orpc/daemon/workers/orchestrate'
+import { workerRecoveryContextProcedure } from '../../src/orpc/daemon/workers/recovery-context'
 import { createMockDaemonContext, createMockS3Service } from '../mocks'
 import { requireExternalTestServices } from '../utils/external-test-services'
 import { createTestDb, type TestDb } from '../utils/test-db'
@@ -102,12 +103,16 @@ async function projectTask() {
 	})
 	return { projectId, taskId, sessionId }
 }
-function run(sessionId: string, action: WorkerAction, auth = actor) {
+function run(sessionId: string, action: WorkerAction, auth = actor, runId?: string) {
 	const context = createMockDaemonContext({
 		auth,
 		services: { db: fixture.db, dbReadReplica: fixture.db, s3: createMockS3Service() },
 	})
-	return call(orchestrateWorkersProcedure, { sessionId, action }, { context })
+	return call(
+		orchestrateWorkersProcedure,
+		{ sessionId, action },
+		{ context: { ...context, headers: runId ? { 'x-devflow-worker-run': runId } : undefined } },
+	)
 }
 
 test('a project agent spawns one child, inherits its settings, delivers followups and reads the reply', async () => {
@@ -177,14 +182,38 @@ test('a project agent spawns one child, inherits its settings, delivers followup
 	expect(await fixture.db.select().from(sessions).where(eq(sessions.id, primary))).toMatchObject([
 		{
 			status: 'resuming',
-			prompt: expect.stringContaining('Next instruction from the parent task:\nApply the review'),
+			prompt: 'Apply the review',
 		},
 	])
+	expect(await run(sessionId, { kind: 'status', workerId: workerId.toUpperCase() })).toMatchObject({
+		workerId,
+		lastReply: 'Review finished.',
+	})
+	await expect(run(sessionId, { kind: 'prompt', key: 'bad\0key', workerId, prompt: 'hi' })).rejects.toMatchObject({
+		code: 'BAD_REQUEST',
+	})
+	await expect(run(sessionId, { kind: 'spawn', key: 'invalid', prompt: 'hi\0there' })).rejects.toMatchObject({
+		code: 'BAD_REQUEST',
+	})
 	const other = await projectTask()
 	await expect(run(other.sessionId, { kind: 'status', workerId })).rejects.toMatchObject({ code: 'NOT_FOUND' })
 	await expect(run(sessionId, spawn, { ...actor, hostId: uuidv7() })).rejects.toMatchObject({ code: 'NOT_FOUND' })
 	await fixture.db.update(tasks).set({ worker_state: 'killed' }).where(eq(tasks.id, workerId))
 	await expect(run(sessionId, { ...deliver, key: 'after-kill' })).rejects.toMatchObject({ code: 'CONFLICT' })
+	// A committed receipt is readable after the submitting turn ends.
+	await fixture.db.update(sessions).set({ status: 'ready_for_input' }).where(eq(sessions.id, sessionId))
+	expect(await run(sessionId, spawn)).toEqual(first)
+	expect(await run(sessionId, deliver)).toMatchObject({ delivery: 'queued' })
+	await fixture.db.delete(tasks).where(eq(tasks.id, workerId))
+	await fixture.db.update(sessions).set({ status: 'running' }).where(eq(sessions.id, sessionId))
+	await expect(run(sessionId, spawn)).rejects.toMatchObject({ code: 'NOT_FOUND' })
+	expect((await run(sessionId, { kind: 'list' })).workers).toEqual([])
+	expect(
+		await fixture.db
+			.select()
+			.from(commands)
+			.where(and(eq(commands.parent_task_id, taskId), eq(commands.request_key, spawn.key))),
+	).toHaveLength(1)
 })
 
 test('a script-only request survives a fresh parent session and has no child model session', async () => {
@@ -221,14 +250,44 @@ test('a script-only request survives a fresh parent session and has no child mod
 	expect(await run(fresh, { kind: 'status', afterJobId: result.jobId })).toMatchObject({
 		scripts: { jobs: [], nextAfterJobId: null },
 	})
+	await expect(run(fresh, { kind: 'status', after: 0 })).rejects.toMatchObject({ code: 'BAD_REQUEST' })
+	await expect(run(fresh, { kind: 'status', jobId: result.jobId, afterJobId: result.jobId })).rejects.toMatchObject({
+		code: 'BAD_REQUEST',
+	})
+	expect(await run(fresh, { kind: 'status', jobId: result.jobId?.toUpperCase() })).toMatchObject({
+		scripts: { job: { jobId: result.jobId } },
+	})
 	await expect(run(fresh, { kind: 'resume_script', jobId: uuidv7() })).rejects.toMatchObject({ code: 'NOT_FOUND' })
 	const claim = await runtime.claimScript(taskId)
 	if (!claim || claim.jobId !== result.jobId) throw new Error('Script claim did not match the accepted job')
 	for (let step = 1; step <= 51; step++)
 		await runtime.checkpointScript(taskId, claim.jobId, claim.lease, step, { step }, step)
-	expect(await run(fresh, { kind: 'status', jobId: claim.jobId })).toMatchObject({ scripts: { nextAfter: 50 } })
+	expect(await run(fresh, { kind: 'status', jobId: claim.jobId })).toMatchObject({
+		scripts: { job: { version: 51 }, checkpoints: [], nextAfter: null },
+	})
+	expect(await run(fresh, { kind: 'status', jobId: claim.jobId, after: 0 })).toMatchObject({
+		scripts: { nextAfter: 50 },
+	})
 	expect(await run(fresh, { kind: 'status', jobId: claim.jobId, after: 50 })).toMatchObject({
 		scripts: { checkpoints: [{ version: 51, state: { step: 51 }, output: 51 }], nextAfter: null },
+	})
+	// Commit another step between the status and history reads to exercise the snapshot boundary.
+	setWorkerJournalRuntime({
+		...runtime,
+		scriptCheckpoints: async (...parameters) => {
+			await runtime.checkpointScript(taskId, claim.jobId, claim.lease, 52, { step: 52 }, 52)
+			return runtime.scriptCheckpoints(...parameters)
+		},
+	})
+	try {
+		expect(await run(fresh, { kind: 'status', jobId: claim.jobId, after: 50 })).toMatchObject({
+			scripts: { job: { version: 51 }, checkpoints: [{ version: 51 }], nextAfter: null },
+		})
+	} finally {
+		setWorkerJournalRuntime(runtime)
+	}
+	expect(await run(fresh, { kind: 'status', jobId: claim.jobId, after: 51 })).toMatchObject({
+		scripts: { job: { version: 52 }, checkpoints: [{ version: 52 }] },
 	})
 	await runtime.finishScript(taskId, claim.jobId, claim.lease, { result: 7 })
 	await expect(run(fresh, { kind: 'resume_script', jobId: claim.jobId })).rejects.toMatchObject({ code: 'CONFLICT' })
@@ -238,6 +297,26 @@ test('a script-only request survives a fresh parent session and has no child mod
 	)
 	await fixture.db.update(sessions).set({ status: 'interrupted' }).where(eq(sessions.id, fresh))
 	await expect(run(fresh, { ...dispatch, key: 'late' })).rejects.toMatchObject({ code: 'CONFLICT' })
+	await fixture.db
+		.update(tasks)
+		.set({ worker_state: 'running', worker_session_id: sessionId })
+		.where(eq(tasks.id, taskId))
+	await expect(run(fresh, { kind: 'status' })).rejects.toMatchObject({ code: 'NOT_FOUND' })
+	expect(await run(sessionId, { kind: 'status', jobId: claim.jobId })).toMatchObject({
+		scripts: { job: { status: 'completed' } },
+	})
+	const token = uuidv7()
+	await fixture.db.update(sessions).set({ worker_run_id: token }).where(eq(sessions.id, sessionId))
+	await expect(run(sessionId, { ...dispatch, key: 'stale' }, actor, uuidv7())).rejects.toMatchObject({
+		code: 'CONFLICT',
+	})
+	expect(await run(sessionId, { kind: 'status', jobId: claim.jobId }, actor, uuidv7())).toMatchObject({
+		scripts: { job: { status: 'completed' } },
+	})
+	expect(await run(sessionId, { ...dispatch, key: 'authorized' }, actor, token)).toMatchObject({
+		workerId: taskId,
+		scripts: { status: 'queued' },
+	})
 })
 
 test('the outbox binds a job to its target and survives both an unavailable runtime and a lost acknowledgement', async () => {
@@ -278,6 +357,19 @@ test('the outbox binds a job to its target and survives both an unavailable runt
 	expect(await runtime.readScript(child.workerId, jobId)).toMatchObject({ jobId, status: 'queued' })
 	expect(await runtime.readScript(taskId, jobId)).toBeNull()
 	expect((await fixture.db.select().from(commands).where(key))[0]?.pending_script).toBeTruthy()
+	const claim = await runtime.claimScript(child.workerId)
+	if (!claim) throw new Error('Missing accepted child job')
+	await runtime.checkpointScript(child.workerId, jobId, claim.lease, 1, { step: 1 }, 'first')
+	expect(await run(sessionId, { kind: 'status', workerId: child.workerId, jobId, after: 0 })).toMatchObject({
+		scripts: {
+			job: { version: 1, status: 'running' },
+			checkpoints: [{ version: 1, state: { step: 1 }, output: 'first' }],
+		},
+	})
+	await fixture.db
+		.update(tasks)
+		.set({ worker_state: 'killed', worker_session_id: sessionId })
+		.where(eq(tasks.id, taskId))
 	await fixture.db.execute(sql`DROP TRIGGER lose_ack ON worker_orchestration_commands`)
 	// A fresh supervisor scan, without another tool call, redelivers this exact ID and clears the outbox.
 	await runtime.stop()
@@ -288,10 +380,125 @@ test('the outbox binds a job to its target and survives both an unavailable runt
 		.set({ script_due_at: new Date(0) })
 		.where(key)
 	await flushPendingWorkerScripts(fixture.db)
-	expect(await runtime.listScripts(child.workerId)).toMatchObject([{ jobId, status: 'queued', attempts: 0 }])
+	expect(await runtime.listScripts(child.workerId)).toMatchObject([{ jobId, version: 1, attempts: 1 }])
 	expect((await fixture.db.select().from(commands).where(key))[0]).toMatchObject({
 		pending_script: null,
 		script_due_at: null,
 		script_delivery_error: null,
 	})
+})
+
+test('missing native threads recover the actual composer instruction on the assigned worker host', async () => {
+	const parent = await projectTask()
+	const worker = await run(parent.sessionId, { kind: 'spawn', key: 'recover', prompt: 'Update the tests' })
+	const sessionId = worker.sessionId!
+	const read = (id: string, auth = actor) =>
+		call(
+			workerRecoveryContextProcedure,
+			{ sessionId: id },
+			{
+				context: createMockDaemonContext({
+					auth,
+					services: { db: fixture.db, dbReadReplica: fixture.db, s3: createMockS3Service() },
+				}),
+			},
+		)
+	await expect(read(parent.sessionId)).rejects.toMatchObject({ code: 'NOT_FOUND' })
+	await expect(read(sessionId, { ...actor, hostId: uuidv7() })).rejects.toMatchObject({ code: 'NOT_FOUND' })
+	await fixture.db.insert(conversationEvents).values({
+		session_id: sessionId,
+		task_id: worker.workerId,
+		organization_id: actor.organizationId,
+		resource_owner_user_id: actor.userId,
+		role: 'user',
+		event_type: 'message',
+		user_id: actor.userId,
+		content: 'resume',
+	})
+	const { prompt } = await read(sessionId)
+	expect(prompt).toContain('Update the tests')
+	expect(prompt).toMatch(/Latest user instruction:\nresume$/)
+})
+
+test('outbox terminates a malformed receipt and reconciles a previously paused worker before submitting the next job', async () => {
+	const { sessionId, taskId } = await projectTask()
+	const dispatch = { kind: 'run_script', key: 'first', source: 'export default () => 42' } as const
+	setWorkerJournalRuntime(undefined)
+	try {
+		await run(sessionId, dispatch)
+		await run(sessionId, { ...dispatch, key: 'second' })
+	} finally {
+		setWorkerJournalRuntime(runtime)
+	}
+	await fixture.db
+		.update(commands)
+		.set({
+			pending_script: sql`jsonb_set(${commands.pending_script}, '{definitionJson}', to_jsonb('invalid'::text))`,
+		})
+		.where(and(eq(commands.parent_task_id, taskId), eq(commands.request_key, 'first')))
+	await fixture.db
+		.update(commands)
+		.set({ script_due_at: new Date(0) })
+		.where(eq(commands.parent_task_id, taskId))
+	await runtime.setScriptMode(taskId, 'paused')
+	await flushPendingWorkerScripts(fixture.db)
+	const receipts = await fixture.db
+		.select()
+		.from(commands)
+		.where(eq(commands.parent_task_id, taskId))
+		.orderBy(commands.request_key)
+	expect(receipts).toMatchObject([
+		{ pending_script: null, script_due_at: null, script_delivery_error: 'Stored script definition is invalid.' },
+		{ pending_script: null, script_due_at: null, script_delivery_error: null },
+	])
+	expect(await runtime.listScripts(taskId)).toMatchObject([{ jobId: receipts[1]?.result_id, status: 'queued' }])
+})
+
+test('inspection preserves full large checkpoint values through bounded JSON slices', async () => {
+	const { sessionId, taskId } = await projectTask()
+	const { jobId } = await run(sessionId, { kind: 'run_script', key: 'large', source: 'export default () => 1' })
+	const claim = await runtime.claimScript(taskId)
+	if (!jobId || !claim) throw new Error('Missing test job')
+	const large = '📐'.repeat(3_177)
+	await runtime.checkpointScript(taskId, jobId, claim.lease, 1, large, large)
+	await runtime.finishScript(taskId, jobId, claim.lease, { result: large })
+	const json = JSON.stringify(large)
+	const reference = { characters: json.length }
+	expect(await run(sessionId, { kind: 'status', jobId })).toMatchObject({
+		scripts: {
+			job: { state: null, result: null, omitted: { state: reference, result: reference } },
+			checkpoints: [],
+		},
+	})
+	expect(await run(sessionId, { kind: 'status', jobId, after: 0 })).toMatchObject({
+		scripts: {
+			checkpoints: [{ version: 1, state: null, output: null, omitted: { state: reference, output: reference } }],
+		},
+	})
+	for (const field of ['state', 'output', 'result'] as const) {
+		let offset = 0
+		while (offset < json.length) {
+			const fragment = json.slice(offset, offset + 2048)
+			const end = offset + fragment.length
+			const slice = { field, version: field === 'result' ? undefined : 1, offset }
+			expect(await run(sessionId, { kind: 'status', jobId, slice })).toMatchObject({
+				scripts: {
+					slice: {
+						field,
+						offset,
+						text: fragment,
+						characters: json.length,
+						nextOffset: end === json.length ? null : end,
+					},
+				},
+			})
+			offset = end
+		}
+	}
+	await expect(run(sessionId, { kind: 'status', jobId, slice: { field: 'output' } })).rejects.toMatchObject({
+		code: 'BAD_REQUEST',
+	})
+	await expect(
+		run(sessionId, { kind: 'status', jobId, slice: { field: 'result', version: 1 } }),
+	).rejects.toMatchObject({ code: 'BAD_REQUEST' })
 })

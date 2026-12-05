@@ -1,7 +1,10 @@
 import { execFileSync, spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import {
 	appendFileSync,
+	accessSync,
+	constants,
+	readFileSync,
 	closeSync,
 	existsSync,
 	mkdirSync,
@@ -13,9 +16,10 @@ import {
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 
-import { API_URL, DEVFLOW_HOME, REPO_ROOT } from './helpers'
+import { API_PORT, API_URL, DEVFLOW_HOME, REPO_ROOT } from './helpers'
 
 export type FixtureInput = {
 	type?: string
@@ -52,7 +56,11 @@ export async function nativeFixture(userId: string, organizationId: string, mode
 	const fixtureBin = join(run, 'bin')
 	mkdirSync(fixtureBin)
 	const codex = process.env.DEVFLOW_CODEX_BIN ?? (existsSync(currentCodex) ? currentCodex : null)
-	if (codex) symlinkSync(codex, join(fixtureBin, 'codex'))
+	if (codex) {
+		const absolute = resolve(codex)
+		accessSync(absolute, constants.X_OK)
+		symlinkSync(absolute, join(fixtureBin, 'codex'))
+	}
 	writeFileSync(join(devHome, 'host_id_worker-fixture'), hostId)
 	writeFileSync(join(repository, 'issue-18.txt'), receipt + '\n')
 	const git = (...args: string[]) =>
@@ -111,7 +119,9 @@ export async function nativeFixture(userId: string, organizationId: string, mode
 						typeof content === 'string' ? content : (content ?? []).map((part) => part.text).join('\n')
 					// Derive the second command's input solely from what the replacement model receives.
 					const entries: { event: { eventType: string; toolResultDetails?: { output?: string } } }[] =
-						JSON.parse(recoveredPrompt.trimEnd().split('\n').at(-1) ?? '[]')
+						JSON.parse(
+							recoveredPrompt.split('Recent journal entries, oldest first:\n')[1]?.split('\n')[0] ?? '[]',
+						)
 					const recorded = entries.findLast(({ event }) => event.eventType === 'tool_result')?.event
 						.toolResultDetails?.output
 					if (!recorded?.trim() || !recoveredPrompt.includes(prompt)) {
@@ -177,8 +187,16 @@ base_url = "http://127.0.0.1:${(server.address() as AddressInfo).port}/v1"
 wire_api = "responses"
 supports_websockets = false
 `
-	writeFileSync(join(profile, 'config.toml'), config)
+	try {
+		writeFileSync(join(profile, 'config.toml'), config)
+	} catch (error) {
+		server.close()
+		throw error
+	}
+	let groupStopped = true
 	function startDaemon() {
+		if (!groupStopped) throw new Error('The previous fixture process group has not stopped')
+		groupStopped = false
 		const logfile = openSync(join(run, 'daemon.log'), 'a', 0o600)
 		const app = new URL(API_URL)
 		const sync = new URL(API_URL)
@@ -221,9 +239,32 @@ supports_websockets = false
 		return {
 			daemon,
 			async crash() {
-				if (daemon.pid && daemon.exitCode === null && daemon.signalCode === null)
-					process.kill(-daemon.pid, 'SIGKILL')
+				if (groupStopped) return
+				const pid = daemon.pid
+				if (pid) {
+					// A daemon leader may already be dead while Codex still owns the fixture process group.
+					const groupAlive = () =>
+						execFileSync('ps', ['-ax', '-o', 'pgid=,stat='], { encoding: 'utf8' })
+							.split('\n')
+							.some((line) => {
+								const [group, state] = line.trim().split(/\s+/)
+								return Number(group) === pid && state && !state.startsWith('Z')
+							})
+					if (groupAlive()) {
+						try {
+							process.kill(-pid, 'SIGKILL')
+						} catch (error) {
+							if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error
+						}
+					}
+					const deadline = Date.now() + 5000
+					while (groupAlive()) {
+						if (Date.now() >= deadline) throw new Error('Fixture process group did not stop: ' + pid)
+						await delay(100)
+					}
+				}
 				await exited
+				groupStopped = true
 			},
 		}
 	}
@@ -259,34 +300,73 @@ supports_websockets = false
 	}
 }
 
-/** Query the task's actual durable SQLite file read-only, including committed WAL entries. */
+const workerFiles = new Map<string, string>()
+
+/** Inspect only the current launcher's SQLite namespace, verifying the task identity inside each candidate. */
+export function workerSqliteFile(taskId: string, known?: string): string | undefined {
+	if (known) return known
+	const cached = workerFiles.get(taskId)
+	if (cached) return cached
+	let root = process.env.DEVFLOW_WORKER_STATE_DIR
+	if (!root) {
+		const stacks = join(DEVFLOW_HOME, 'workers')
+		const port = 47432 + (Number(new URL(API_URL).port) - 47443)
+		const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 24)
+		const pointer = join(stacks, '.database-' + digest(['127.0.0.1', String(port), '/electric']))
+		const directory = existsSync(pointer)
+			? readFileSync(pointer, 'utf8')
+			: digest(['postgresql://postgres@127.0.0.1:' + port + '/electric?sslmode=disable', String(API_PORT)])
+		if (!/^[0-9a-f]{24}$/.test(directory)) throw new Error('Invalid fixture stack state directory')
+		root = join(stacks, directory)
+	}
+	const file = execFileSync(
+		'python3',
+		[
+			'-c',
+			`
+import sqlite3, sys
+from pathlib import Path
+for path in sorted(Path(sys.argv[1]).resolve().glob('state/devflow-supervised-task-v1/*.sqlite')):
+    try:
+        with sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=0.05) as db:
+            if db.execute('SELECT 1 FROM worker_identity WHERE task_id=?',(sys.argv[2],)).fetchone():
+                print(path)
+                break
+    except sqlite3.OperationalError:
+        continue
+`,
+			root,
+			taskId,
+		],
+		{ encoding: 'utf8' },
+	).trim()
+	if (file) workerFiles.set(taskId, file)
+	return file || undefined
+}
+
 export function workerJournal(
+	taskId: string,
 	sessionId: string,
 	selected?: string,
 ): { file: string; rows: { seq: number; event_type: string; payload: string }[] } | undefined {
-	const root = process.env.DEVFLOW_WORKER_STATE_DIR ?? join(DEVFLOW_HOME, 'workers')
+	const file = workerSqliteFile(taskId, selected)
+	if (!file) return undefined
 	const output = execFileSync(
 		'python3',
 		[
 			'-c',
 			`
-import glob,json,sqlite3,sys
+import json, sqlite3, sys
 from pathlib import Path
-files = [sys.argv[3]] if sys.argv[3] else glob.glob(sys.argv[1] + '/**/devflow-supervised-task-v1/*.sqlite', recursive=True)
-for f in files:
-    with sqlite3.connect(Path(f).as_uri() + '?mode=ro', uri=True, timeout=1) as db:
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='worker_journal'").fetchone(): continue
-        db.row_factory = sqlite3.Row
-        rows = [dict(r) for r in db.execute('SELECT seq,event_type,payload FROM worker_journal WHERE session_id=? ORDER BY seq', (sys.argv[2],))]
-        if rows:
-            print(json.dumps({'file': f, 'rows': rows}))
-            break
+with sqlite3.connect(Path(sys.argv[1]).resolve().as_uri()+'?mode=ro',uri=True) as db:
+    db.row_factory=sqlite3.Row
+    rows=db.execute('SELECT seq,event_type,payload FROM worker_transcript WHERE session_id=? ORDER BY seq',(sys.argv[2],))
+    print(json.dumps([dict(row) for row in rows]))
 `,
-			root,
+			file,
 			sessionId,
-			selected ?? '',
 		],
 		{ encoding: 'utf8' },
 	)
-	return output ? JSON.parse(output) : undefined
+	return { file, rows: JSON.parse(output) }
 }

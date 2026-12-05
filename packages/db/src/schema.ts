@@ -41,6 +41,7 @@ import { teams } from './tables/teams'
 import { userIdentities } from './tables/user-identities'
 import { userSettings } from './tables/user-settings'
 import { userShardPreferences } from './tables/user-shard-preferences'
+import { workerJournalEvents } from './tables/worker-journal-events'
 import { workerOrchestrationCommands } from './tables/worker-orchestration-commands'
 import { workspaceLocationsForUserForHost } from './tables/workspace-locations-for-user-for-host'
 import { workspaceRepositoryStatusForUserForHost } from './tables/workspace-repository-status-for-user-for-host'
@@ -92,6 +93,7 @@ export * from './tables/user-shard-preferences'
 export * from './tables/workspace-locations-for-user-for-host'
 export * from './tables/workspace-repository-status-for-user-for-host'
 export * from './tables/worker-orchestration-commands'
+export * from './tables/worker-journal-events'
 export * from './tables/workspaces'
 
 export const applicationTables = [
@@ -104,6 +106,7 @@ export const applicationTables = [
 	repositoryLocationsForUserForHost,
 	workspaces,
 	workerOrchestrationCommands,
+	workerJournalEvents,
 	workspaceLocationsForUserForHost,
 	workspaceRepositoryStatusForUserForHost,
 	tasks,

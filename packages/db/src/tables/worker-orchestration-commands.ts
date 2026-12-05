@@ -12,9 +12,8 @@ export const workerOrchestrationCommands = pgTable(
 			.references(() => tasks.id, { onDelete: 'cascade' }),
 		request_key: text().notNull(),
 		operation: text().notNull().$type<'spawn' | 'prompt_queued' | 'prompt_resuming' | 'run_script'>(),
-		worker_id: uuid()
-			.notNull()
-			.references(() => tasks.id, { onDelete: 'cascade' }),
+		// Retain the authorized ID and command key after an operator deletes the child.
+		worker_id: uuid().notNull(),
 		request_hash: text().notNull(),
 		result_id: uuid().notNull(),
 		pending_script: jsonb().$type<{

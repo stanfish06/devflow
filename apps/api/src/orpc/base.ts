@@ -101,7 +101,7 @@ export const apiBaseNoOrg = os
 		if (!auth) throw errors.UNAUTHORIZED()
 
 		return next({
-			context: { auth, services: context.services },
+			context: { auth, services: context.services, headers: context.headers },
 		})
 	})
 	// Log unexpected errors
@@ -247,6 +247,7 @@ export type { DaemonAuthContext } from '../auth/context'
  * Daemon context including auth and injectable services.
  */
 export type DaemonContext = {
+	headers?: Headers | Record<string, string | undefined>
 	auth: DaemonAuthContext | null
 	services: Services
 }
@@ -259,7 +260,7 @@ export const daemonBase = daemonOs
 		if (!auth) throw errors.UNAUTHORIZED()
 
 		return next({
-			context: { auth, services: context.services },
+			context: { auth, services: context.services, headers: context.headers },
 		})
 	})
 	// Log unexpected errors

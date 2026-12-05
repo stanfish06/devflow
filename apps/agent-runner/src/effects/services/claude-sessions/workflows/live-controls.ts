@@ -11,12 +11,15 @@ import type { ClaudeSdkSession } from '../sdk/claude-sdk-session.service'
 
 export function observeLiveSessionControls(input: {
 	readonly sessionId: string
+	readonly workerRunId?: string | null
 	readonly collections: DaemonCollectionsService
 	readonly sdkSession: ClaudeSdkSession
 	readonly interruptState: InterruptStateService
 }) {
 	return input.collections.streamSessionChanges(input.sessionId).pipe(
 		Stream.runForEach((change) => {
+			if (input.workerRunId !== undefined && (change.value.worker_run_id ?? null) !== input.workerRunId)
+				return Effect.void
 			if (isInterruptRequestedEvent(change, input.sessionId)) {
 				const replacementPrompt = shouldResumeAfterInterrupt(change).newPrompt
 				return input.interruptState.markInterrupted(replacementPrompt).pipe(

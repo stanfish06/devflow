@@ -1,3 +1,4 @@
+import { DraftLaunchSchema } from '@devflow/api-contract/api/tasks/draft-launch'
 import type { CreateTaskV2Input } from '@devflow/api-contract/api/tasks/v2/create'
 import { taskWorkspaceRoot, taskWorkspaceSessionDirectory } from '@devflow/api-contract/lib/task-workspace-path'
 import { artifacts } from '@devflow/db/tables/artifacts'
@@ -71,7 +72,8 @@ export const createTaskV2 = Effect.fn('project_workspace.create_task_v2')(functi
 							eq(projects.archived, false),
 						),
 					)
-					.limit(1),
+					.limit(1)
+					.for('share'),
 			)
 			if (!project) return yield* new ProjectNotFound({ projectId: input.projectId })
 
@@ -172,7 +174,11 @@ export const createTaskV2 = Effect.fn('project_workspace.create_task_v2')(functi
 				existingTask?.resource_owner_user_id === input.actor.userId &&
 				existingTask.is_draft &&
 				!existingTask.archived
-			if (existingTask?.worker_state === 'draft' && existingTask.project_id !== input.projectId) {
+			if (
+				existingTask?.resource_owner_user_id === input.actor.userId &&
+				existingTask.worker_state &&
+				existingTask.project_id !== input.projectId
+			) {
 				return yield* new ProjectNotFound({ projectId: input.projectId })
 			}
 			if (existingTask && !promotableDraft) {
@@ -180,6 +186,7 @@ export const createTaskV2 = Effect.fn('project_workspace.create_task_v2')(functi
 				if (
 					existingTask.resource_owner_user_id === input.actor.userId &&
 					existingTask.worker_session_id &&
+					existingTask.project_id === input.projectId &&
 					existingTask.workspace_id
 				) {
 					return {
@@ -222,6 +229,9 @@ export const createTaskV2 = Effect.fn('project_workspace.create_task_v2')(functi
 							and(
 								eq(workspaces.id, workspaceId),
 								eq(workspaces.organization_id, input.actor.organizationId),
+								eq(workspaces.resource_owner_user_id, input.actor.userId),
+								eq(workspaces.project_id, input.projectId),
+								eq(workspaces.archived, false),
 							),
 						)
 						.limit(1),
@@ -240,8 +250,10 @@ export const createTaskV2 = Effect.fn('project_workspace.create_task_v2')(functi
 							.set({
 								...taskValues,
 								status: input.status ?? existingTask.status,
-								worker_state: existingTask.worker_state === 'draft' ? 'running' : null,
-								worker_session_id: existingTask.worker_state === 'draft' ? sessionId : null,
+								worker_state:
+									existingTask.worker_state === 'draft' || input.durableWorker ? 'running' : null,
+								worker_session_id:
+									existingTask.worker_state === 'draft' || input.durableWorker ? sessionId : null,
 							})
 							.where(
 								and(
@@ -257,7 +269,13 @@ export const createTaskV2 = Effect.fn('project_workspace.create_task_v2')(functi
 				: yield* transaction.query(
 						transaction.client
 							.insert(tasks)
-							.values({ id: taskId, ...taskValues, status: input.status ?? 'in_progress' })
+							.values({
+								id: taskId,
+								...taskValues,
+								status: input.status ?? 'in_progress',
+								worker_state: input.durableWorker ? 'running' : null,
+								worker_session_id: input.durableWorker ? sessionId : null,
+							})
 							.onConflictDoUpdate({
 								target: tasks.id,
 								set: input.status ? { ...taskValues, status: input.status } : taskValues,
@@ -273,18 +291,8 @@ export const createTaskV2 = Effect.fn('project_workspace.create_task_v2')(functi
 					)
 
 			if (!task) {
-				const [claimedTask] = yield* transaction.query(
-					transaction.client
-						.select({ id: tasks.id })
-						.from(tasks)
-						.where(and(eq(tasks.id, taskId), eq(tasks.organization_id, input.actor.organizationId)))
-						.limit(1),
-				)
-				if (claimedTask) {
-					const txId = yield* getTransactionId(transaction)
-					return { result: 'already-exists' as const, transactionId: txId, taskId, workspaceId, sessionId }
-				}
-				return yield* new ProjectPersistenceUnavailable({ operation: 'create_task' })
+				// A concurrent draft save won insertion after the first lookup. Roll back the new workspace.
+				return yield* new ProjectPersistenceUnavailable({ operation: 'concurrent_task_create' })
 			}
 
 			const location = yield* ensureWorkspacePlacementWithExecutor(transaction, {
@@ -398,11 +406,16 @@ export const createTaskV2 = Effect.fn('project_workspace.create_task_v2')(functi
 			}
 
 			// An explicit account pick lands before the session does, so the daemon's first resolve sees it.
-			if (input.githubAccountId !== undefined) {
+			let selectedAccount = input.githubAccountId
+			if (selectedAccount === undefined && existingTask?.worker_state === 'draft') {
+				const saved = DraftLaunchSchema.safeParse(existingTask.draft_launch)
+				if (saved.success) selectedAccount = saved.data.githubAccountId
+			}
+			if (selectedAccount !== undefined) {
 				yield* writeTaskGithubAccountChoice(transaction, {
 					actor: input.actor,
 					taskId,
-					accountId: input.githubAccountId,
+					accountId: selectedAccount,
 				})
 			}
 

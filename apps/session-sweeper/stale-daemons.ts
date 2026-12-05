@@ -1,7 +1,9 @@
 import { approvals } from '@devflow/db/tables/approvals'
 import { onlineHosts } from '@devflow/db/tables/online-hosts'
+import { projects } from '@devflow/db/tables/projects'
 import { DAEMON_ACTIVE_SESSION_STATUSES, sessions } from '@devflow/db/tables/sessions'
 import { tasks } from '@devflow/db/tables/tasks'
+import { workspaces } from '@devflow/db/tables/workspaces'
 import { and, asc, eq, exists, inArray, lt, notExists, or } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 
@@ -106,6 +108,8 @@ export async function sweepStaleDaemonBatch(db: Database, cutoff: bigint): Promi
 						tx
 							.select({ id: tasks.id })
 							.from(tasks)
+							.innerJoin(projects, eq(projects.id, tasks.project_id))
+							.innerJoin(workspaces, eq(workspaces.id, tasks.workspace_id))
 							.where(
 								and(
 									eq(tasks.id, sessions.task_id),
@@ -113,6 +117,8 @@ export async function sweepStaleDaemonBatch(db: Database, cutoff: bigint): Promi
 									eq(tasks.worker_state, 'running'),
 									eq(tasks.worker_session_id, sessions.id),
 									eq(tasks.archived, false),
+									eq(projects.archived, false),
+									eq(workspaces.archived, false),
 								),
 							),
 					),

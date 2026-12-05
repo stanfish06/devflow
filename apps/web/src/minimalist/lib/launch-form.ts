@@ -153,8 +153,9 @@ export function toDraftLaunch(
 		attachments: readonly AttachmentMetadata[]
 	},
 ): DraftLaunch {
+	const vmVersion = state.vmCpus !== undefined || state.vmMemoryGiB !== undefined ? 2 : 1
 	return {
-		version: state.vmCpus !== undefined || state.vmMemoryGiB !== undefined ? 2 : 1,
+		version: state.durableWorker ? 3 : vmVersion,
 		durableWorker: state.durableWorker || undefined,
 		githubAccountId: state.durableWorker ? state.githubAccountId : undefined,
 		prompt: state.text,

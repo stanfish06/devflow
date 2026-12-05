@@ -64,12 +64,6 @@ export const resolveApprovalEffectProcedure = effectOrpcBaseOrganizationRequired
 					)
 				}
 
-				// Idempotent: if already resolved, return success to prevent client-side errors
-				if (pendingApproval.status !== 'pending') {
-					const txid = yield* getTransactionId(tx)
-					return { success: true, txid }
-				}
-
 				// 2. Check session access permissions
 				const accessLevel = yield* getSessionAccessControlLevel(
 					tx,
@@ -80,6 +74,18 @@ export const resolveApprovalEffectProcedure = effectOrpcBaseOrganizationRequired
 					return yield* Effect.fail(errors.FORBIDDEN())
 				}
 
+				// A lock wait can outlive the original join snapshot. Read the decision again.
+				const [locked] = yield* tx.query(
+					tx.client
+						.select({ status: approvals.status })
+						.from(approvals)
+						.where(eq(approvals.id, approvalId))
+						.for('no key update'),
+				)
+				if (locked?.status !== 'pending') {
+					const txid = yield* getTransactionId(tx)
+					return { success: true, txid }
+				}
 				if (yield* tx.run(() => workerBlocksSession(tx.client, pendingApproval.task_id, sessionId))) {
 					return yield* Effect.fail(errors.FORBIDDEN())
 				}

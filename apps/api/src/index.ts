@@ -32,7 +32,6 @@ async function main(): Promise<void> {
 		if (shuttingDown) return
 		shuttingDown = true
 		let failed = false
-		await stopWorkerSupervisor()
 		await new Promise<void>((resolve) => {
 			server.close((error) => {
 				if (error) {
@@ -42,6 +41,7 @@ async function main(): Promise<void> {
 				resolve()
 			})
 		})
+		await stopWorkerSupervisor()
 		await appRuntime.dispose()
 		if (failed) process.exitCode = 1
 	}

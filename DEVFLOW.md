@@ -37,7 +37,7 @@ In the minimalist sidebar, open a project's menu and choose **New worker**. You 
 
 The card shows the worker and its primary agent separately. Open it to read the conversation or respond to an approval. **Pause worker** requests an interrupt. After the agent acknowledges it, **Resume worker** continues the assignment on the same board card. **Kill worker** requests cancellation and permanently disables supervision for that worker. Its task, conversation and worktree remain available for inspection.
 
-Each started worker has a workerd SQLite database at `$DEVFLOW_HOME/workers/<stack>/state/devflow-supervised-task-v1/<object>.sqlite`. The default `DEVFLOW_HOME` is `~/.devflow`. The `worker_identity` table holds the board task ID. The ordered journal includes the assignment, agent messages, tool calls, and reported results. Bash entries contain the command, call ID, output and exit information supplied by the provider. Codex supplies combined output. Claude can supply separate stdout and stderr. PostgreSQL holds the board card and agent status.
+Each started worker has a workerd SQLite database at `$DEVFLOW_HOME/workers/<stack>/state/devflow-supervised-task-v1/<object>.sqlite`. The default `DEVFLOW_HOME` is `~/.devflow`. The API remembers the worker directory for its PostgreSQL database across listener-port changes. When deploying the API container, mount a named volume at `/home/hono/.devflow/workers` and reattach it when replacing the container. To select an existing directory explicitly, set `DEVFLOW_WORKER_STATE_DIR` to its stack path. The `worker_identity` table holds the board task ID. The ordered journal includes the assignment, agent messages, tool calls, and reported results. Bash entries contain the command, call ID, output and exit information supplied by the provider. Codex supplies combined output. Claude can supply separate stdout and stderr. PostgreSQL holds the board card and agent status. Its `worker_journal_events` table retains reported provider payloads alongside committed board events until delivery to SQLite, and keeps them available for rebuilding the journal.
 
 From the DevFlow checkout, pass the task ID from the card URL to print the SQLite file path and its ordered journal. The command opens the database read-only and works while the API is offline.
 
@@ -47,11 +47,11 @@ bun run scripts/inspect-worker.ts <board-task-uuid>
 
 The `worker_transcript` SQLite view reassembles large payloads. Its `tool_call_id` and `tool_result_for_id` columns match commands to results.
 
-On recovery, the host reopens the native conversation when available. If the transcript is missing, the runner starts a new native conversation on the same DevFlow session using the original assignment and recent journal entries. The recovery prompt reserves space for the latest completed tool and its input. The SQLite file retains the full reported payload. If a call has no recorded result, the agent must inspect the worktree or remote operation before retrying it. A completed turn stays idle.
+On recovery, the host reopens the native conversation when available. If the transcript is missing, the runner starts a new native conversation on the same DevFlow session using the original assignment and recent journal entries. The recovery prompt reserves space for the latest completed tool and its input. SQLite retains the reported payload. Results that exceed the daemon’s request limit carry a truncation marker. A native command can begin before its notification is saved. After a crash the agent must inspect the worktree or remote operation before retrying work with an unknown outcome. A completed turn stays idle.
 
 ### Delegate from a task agent
 
-Start a project task and ask, for example, “Spawn a worker to resolve issue #42. When it has a draft PR, ask it to update the tests.” Claude and Codex can create a child worker, send it follow-up prompts, and list or inspect their workers. Each child gets a board card in the same project. Start a fresh Codex task to use these tools if its native thread predates the upgrade.
+Start a project task and ask, for example, “Spawn a worker to resolve issue #42. When it has a draft PR, ask it to update the tests.” Claude and Codex can create a child worker, send it follow-up prompts, and list or inspect their workers. Each child gets a board card in the same project. Once a job is accepted by the child, pausing or killing the parent leaves that job under the child’s controls. Start a fresh Codex task to use these tools if its native thread predates the upgrade.
 
 For checkpointed work, the agent can call `devflow_run_worker_script` with a JavaScript module and JSON input. Omitting the worker ID runs the job on the current task. The module runs in a separate workerd process with access to its checkpoint and input. Repository files and network services are available through the project agent according to its permissions. A script can record its next position and a corresponding output in one transaction:
 
@@ -71,7 +71,7 @@ The per-worker SQLite database stores job definitions, lease attempts and curren
 On an existing installation, run `bun install` and `bun run devflow setup` before starting the updated stack. With the stack running, exercise the board controls and native recovery with local fixtures:
 
 ```sh
-PLAYWRIGHT_BROWSERS_PATH="${DEVFLOW_HOME:-$HOME/.devflow}/browsers" bun run devflow e2e project-workers.spec.ts project-worker-journal.spec.ts project-worker-orchestration.spec.ts
+DEVFLOW_E2E_BROWSER_CHANNEL=chromium PLAYWRIGHT_BROWSERS_PATH="${DEVFLOW_HOME:-$HOME/.devflow}/browsers" bun run devflow e2e project-workers.spec.ts project-worker-journal.spec.ts project-worker-orchestration.spec.ts
 ```
 
 ## Agent VMs
