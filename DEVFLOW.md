@@ -49,10 +49,29 @@ The `worker_transcript` SQLite view reassembles large payloads. Its `tool_call_i
 
 On recovery, the host reopens the native conversation when available. If the transcript is missing, the runner starts a new native conversation on the same DevFlow session using the original assignment and recent journal entries. The recovery prompt reserves space for the latest completed tool and its input. The SQLite file retains the full reported payload. If a call has no recorded result, the agent must inspect the worktree or remote operation before retrying it. A completed turn stays idle.
 
+### Delegate from a task agent
+
+Start a project task and ask, for example, “Spawn a worker to resolve issue #42. When it has a draft PR, ask it to update the tests.” Claude and Codex can create a child worker, send it follow-up prompts, and list or inspect their workers. Each child gets a board card in the same project. Start a fresh Codex task to use these tools if its native thread predates the upgrade.
+
+For checkpointed work, the agent can call `devflow_run_worker_script` with a JavaScript module and JSON input. Omitting the worker ID runs the job on the current task. The module runs in a separate workerd process with access to its checkpoint and input. Repository files and network services are available through the project agent according to its permissions. A script can record its next position and a corresponding output in one transaction:
+
+```js
+export default async function (job) {
+  for (let n = (job.checkpoint?.n ?? 0) + 1; n <= job.input.target; n++) {
+    await job.commit({ n }, n)
+  }
+  return job.checkpoint
+}
+```
+
+After an interruption, say **resume**. The agent can use `devflow_list_workers` and `devflow_inspect_worker` to discover the job ID, read the last committed state and page through its outputs. By default an interrupted script pauses when its lease expires. The agent calls `devflow_resume_worker_script` to run the module again with that state. A script submitted with `onInterrupt: "retry"` requeues automatically. An operation between checkpoints can run again. Use the same request key when retrying a submission or child prompt.
+
+The per-worker SQLite database stores job definitions, lease attempts and current state in `worker_script_jobs`. Each row of `worker_script_checkpoints` contains a job ID, version, state and optional output. PostgreSQL’s `worker_orchestration_commands` records the parent task, request key, target and job or prompt ID. It retains a pending script until the supervisor confirms delivery to SQLite.
+
 On an existing installation, run `bun install` and `bun run devflow setup` before starting the updated stack. With the stack running, exercise the board controls and native recovery with local fixtures:
 
 ```sh
-PLAYWRIGHT_BROWSERS_PATH="${DEVFLOW_HOME:-$HOME/.devflow}/browsers" bun run devflow e2e project-workers.spec.ts project-worker-journal.spec.ts
+PLAYWRIGHT_BROWSERS_PATH="${DEVFLOW_HOME:-$HOME/.devflow}/browsers" bun run devflow e2e project-workers.spec.ts project-worker-journal.spec.ts project-worker-orchestration.spec.ts
 ```
 
 ## Agent VMs

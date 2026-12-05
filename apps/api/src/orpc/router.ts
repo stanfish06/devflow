@@ -249,6 +249,7 @@ import { syncDaemonSessionsProcedure } from './daemon/sync/sessions'
 import { syncDaemonTaskWorkspaceSetupForHostProcedure } from './daemon/sync/task-workspace-setup-for-host'
 import { syncDaemonTasksProcedure } from './daemon/sync/tasks'
 import { setGithubIdentityProcedure } from './daemon/users/set-github-identity.effect'
+import { orchestrateWorkersProcedure } from './daemon/workers/orchestrate'
 import { updateDaemonWorkspaceSetupProcedure } from './daemon/workspace-setup/update'
 
 export const apiRouter = os.router({
@@ -578,6 +579,7 @@ export const apiRouter = os.router({
 })
 
 export const daemonRouter = daemonBase.router({
+	workers: { orchestrate: orchestrateWorkersProcedure },
 	workspaceSetup: { update: updateDaemonWorkspaceSetupProcedure },
 	providerLogin: { update: updateDaemonProviderLoginProcedure },
 	hosts: {

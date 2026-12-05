@@ -62,6 +62,13 @@ export const DaemonApiLive = (client: ORPCClient) =>
 					catch: (cause) => new DaemonSessionUpdateError({ cause }),
 				}),
 			),
+		orchestrateWorker: (input) =>
+			reportDaemonApiFailure(
+				Effect.tryPromise({
+					try: (signal) => client.workers.orchestrate(input, { signal }),
+					catch: (cause) => new DaemonTaskCapabilityError({ cause }),
+				}),
+			),
 		updateWorkspaceSetup: (input) =>
 			reportDaemonApiFailure(
 				Effect.tryPromise({

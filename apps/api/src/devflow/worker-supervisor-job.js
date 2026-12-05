@@ -1,5 +1,7 @@
 import { DurableObject } from 'cloudflare:workers'
 
+import { WorkerScripts, scriptActions } from './scripts.js'
+
 const identityFields = ['eventId', 'sessionId', 'eventType', 'role', 'toolCallId', 'toolResultForId']
 
 // Keep both ends of output so a recovery turn sees the command's final diagnostic or exit status.
@@ -33,6 +35,7 @@ function recoveryExcerpt(event, payload, maxChars) {
 
 const recoveryColumns = 'seq, COALESCE(recovery_payload, payload) AS context'
 const journalActions = {
+	...Object.fromEntries(scriptActions.map((action) => ['script-' + action, ['POST']])),
 	'': ['PUT'],
 	journal: ['PUT', 'GET'],
 	'journal-tail': ['GET'],
@@ -43,6 +46,7 @@ export class Job extends DurableObject {
 	constructor(ctx, env) {
 		super(ctx, env)
 		this.sql = ctx.storage.sql
+		this.scripts = new WorkerScripts(ctx.storage, Number(env.LEASE_MS))
 		this.sql.exec('CREATE TABLE IF NOT EXISTS worker_identity (task_id TEXT PRIMARY KEY)')
 		this.sql.exec(`CREATE TABLE IF NOT EXISTS worker_journal (
 			seq INTEGER PRIMARY KEY, event_id TEXT NOT NULL UNIQUE, session_id TEXT NOT NULL,
@@ -209,9 +213,22 @@ export class Job extends DurableObject {
 		const storage = this.ctx.storage
 		const url = new URL(request.url)
 		const [, taskId, route] = url.pathname.split('/')
-		if (request.method === 'PUT' && !this.identified) {
+		if ((request.method === 'PUT' || route === 'script-submit') && !this.identified) {
 			this.sql.exec('INSERT OR IGNORE INTO worker_identity(task_id) VALUES (?)', taskId)
 			this.identified = true
+		}
+		if (route?.startsWith('script-')) {
+			const action = route.slice(7)
+			const args = action === 'claim' ? {} : await request.json()
+			if (action === 'mode' && args.mode === this.scripts.mode()) return new Response(null, { status: 204 })
+			if (action === 'submit' || action === 'resume' || action === 'mode') {
+				// Arm the wakeup before acknowledging durable work. Fence idle-alarm cleanup while changing the queue.
+				return this.ctx.blockConcurrencyWhile(async () => {
+					await storage.setAlarm(Date.now())
+					return this.scripts.handle(action, args)
+				})
+			}
+			return this.scripts.handle(action, args)
 		}
 		if (route === 'journal-tail') return this.readJournalTail(url)
 		if (route === 'journal-missing') return this.missingJournalEvents(await request.json())
@@ -220,7 +237,7 @@ export class Job extends DurableObject {
 			return this.appendJournal(await request.json(), url.searchParams.get('onlyIfMissing') === 'true')
 		}
 		await storage.transaction(async (tx) => {
-			if ((await tx.getAlarm()) !== null) return
+			if ((await tx.get('taskId')) === taskId && (await tx.getAlarm()) !== null) return
 			await tx.put('taskId', taskId)
 			await tx.setAlarm(Date.now())
 		})
@@ -229,11 +246,41 @@ export class Job extends DurableObject {
 
 	async alarm() {
 		const storage = this.ctx.storage
+		const poll = Number(this.env.POLL_MS)
+		await storage.setAlarm(Date.now() + poll)
 		const taskId = await storage.get('taskId')
-		if (!taskId) return
+		this.scripts.expire(Date.now())
+		const due = this.scripts.nextWake()
+		const actions = []
+		if (due !== null && due <= Date.now()) {
+			const { task_id: workerId } = this.sql.exec('SELECT task_id FROM worker_identity').one()
+			actions.push(
+				this.env.API.fetch('http://supervisor/scripts/' + workerId, {
+					method: 'POST',
+					headers: { authorization: 'Bearer ' + this.env.TOKEN },
+				}).then((response) => {
+					if (!response.ok) throw new Error('Script dispatch returned ' + response.status)
+				}),
+			)
+		}
+		if (taskId) actions.push(this.reconcileAgent(taskId))
+		const outcomes = await Promise.allSettled(actions)
+		await this.ctx.blockConcurrencyWhile(async () => {
+			const watching = await storage.get('taskId')
+			const next = this.scripts.nextWake()
+			if (!watching && next === null) await storage.deleteAlarm()
+			else {
+				const nextPoll = Date.now() + poll
+				await storage.setAlarm(
+					Math.min(watching ? nextPoll : Infinity, next === null ? Infinity : Math.max(nextPoll, next)),
+				)
+			}
+		})
+		for (const outcome of outcomes) if (outcome.status === 'rejected') throw outcome.reason
+	}
 
-		// Persist the next wakeup before calling the API. The task/session locks fence stale alarms.
-		await storage.setAlarm(Date.now() + Number(this.env.POLL_MS))
+	async reconcileAgent(taskId) {
+		const storage = this.ctx.storage
 		const budget = (await storage.get('budget')) ?? { attempts: 0, next: 0 }
 		let policy = 'recover'
 		if (budget.attempts >= 3) policy = 'exhausted'
@@ -247,7 +294,6 @@ export class Job extends DurableObject {
 		if (result === 'inactive') {
 			await storage.transaction(async (tx) => {
 				await tx.delete(['taskId', 'budget'])
-				await tx.deleteAlarm()
 			})
 		} else if (result === 'recovered') {
 			await storage.put('budget', { attempts: budget.attempts + 1, next: Date.now() + 60_000 })

@@ -23,6 +23,7 @@ import type {
 	DaemonWorkspaceSessionSetupNotFound,
 } from './daemon-api.errors'
 
+type WorkerOrchestrate = ORPCClient['workers']['orchestrate']
 type SettingsGet = ORPCClient['settings']['get']
 type ContextShardsListEnabled = ORPCClient['contextShards']['listEnabled']
 type SessionUpdate = ORPCClient['sessions']['update']
@@ -61,6 +62,9 @@ export class DaemonApi extends Context.Service<
 		readonly updateSession: (
 			input: Parameters<SessionUpdate>[0],
 		) => Effect.Effect<Awaited<ReturnType<SessionUpdate>>, DaemonSessionUpdateError>
+		readonly orchestrateWorker: (
+			input: Parameters<WorkerOrchestrate>[0],
+		) => Effect.Effect<Awaited<ReturnType<WorkerOrchestrate>>, DaemonTaskCapabilityError>
 		readonly updateWorkspaceSetup: (
 			input: Parameters<WorkspaceSetupUpdate>[0],
 		) => Effect.Effect<Awaited<ReturnType<WorkspaceSetupUpdate>>, DaemonTaskCapabilityError>

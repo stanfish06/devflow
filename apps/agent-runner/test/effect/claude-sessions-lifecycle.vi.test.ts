@@ -57,6 +57,7 @@ function makeClaudeSessionsTestLayer(
 			}),
 		),
 		Layer.succeed(DaemonApi, {
+			orchestrateWorker: () => Effect.die('unused'),
 			updateProviderLogin: () => Effect.die('unused'),
 			getWorkspaceRepositoryStatus: () => Effect.die('unused'),
 			reportWorkspaceRepositoryResult: () => Effect.die('unused'),

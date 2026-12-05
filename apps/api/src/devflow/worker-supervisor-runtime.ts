@@ -15,6 +15,16 @@ import type { RecoveryPolicy } from './worker-control'
 
 export type Reconcile = (taskId: string, policy: RecoveryPolicy) => Promise<'watching' | 'recovered' | 'inactive'>
 
+export class WorkerRuntimeHttpError extends Error {
+	constructor(
+		readonly status: number,
+		method: string,
+		path: string,
+	) {
+		super('Worker supervisor ' + method + ' ' + path + ' returned ' + status)
+	}
+}
+
 const JournalEvent = Schema.StructWithRest(
 	Schema.Struct({
 		eventId: Schema.String,
@@ -32,12 +42,69 @@ const journalSequence = Schema.decodeUnknownSync(Schema.Int)
 export type WorkerJournalEvent = typeof JournalEvent.Type
 export type WorkerJournalEntry = typeof JournalEntry.Type
 
-export async function startWorkerRuntime(directory: string, reconcile: Reconcile, pollMs = 5_000) {
+const scriptStatus = Schema.Struct({
+	jobId: Schema.String,
+	status: Schema.Literals(['queued', 'running', 'paused', 'completed', 'failed', 'killed']),
+	onInterrupt: Schema.Literals(['pause', 'retry']),
+	version: Schema.Int,
+	attempts: Schema.Int,
+	state: Schema.Json,
+	result: Schema.Json,
+	error: Schema.NullOr(Schema.String),
+})
+const scriptClaim = Schema.Struct({
+	jobId: Schema.String,
+	lease: Schema.String,
+	source: Schema.String,
+	input: Schema.Json,
+	version: Schema.Int,
+	state: Schema.Json,
+})
+const scriptCheckpoint = Schema.Struct({ version: Schema.Int, state: Schema.Json, output: Schema.Json })
+const decodeStatus = Schema.decodeUnknownSync(scriptStatus)
+const decodeOptionalStatus = Schema.decodeUnknownSync(Schema.NullOr(scriptStatus))
+const decodeJobPage = Schema.decodeUnknownSync(Schema.Array(scriptStatus))
+const decodeClaim = Schema.decodeUnknownSync(Schema.NullOr(scriptClaim))
+const decodeCheckpoints = Schema.decodeUnknownSync(Schema.Array(scriptCheckpoint))
+
+export type ScriptJson = typeof Schema.Json.Type
+export type ScriptStatus = typeof scriptStatus.Type
+export type ScriptClaim = typeof scriptClaim.Type
+export type ScriptCheckpoint = typeof scriptCheckpoint.Type
+export interface ScriptSubmission {
+	jobId: string
+	source: string
+	input: ScriptJson
+	onInterrupt?: 'pause' | 'retry'
+}
+
+export async function startWorkerRuntime(
+	directory: string,
+	reconcile: Reconcile,
+	pollMs = 5_000,
+	dispatchScripts?: (taskId: string) => Promise<void>,
+	leaseMs = 30_000,
+) {
+	if (!Number.isSafeInteger(pollMs) || pollMs < 1 || !Number.isSafeInteger(leaseMs) || leaseMs < 1) {
+		throw new Error('Invalid worker scheduling interval')
+	}
 	const token = randomBytes(32).toString('hex')
 	const bridge = createServer(async (request, response) => {
 		const taskId = request.url?.slice(1)
 		if (request.headers.authorization !== 'Bearer ' + token) {
 			response.writeHead(403).end()
+			return
+		}
+		const scriptWorker = /^\/scripts\/([0-9a-f-]{36})$/i.exec(request.url ?? '')?.[1]
+		if (request.method === 'POST' && scriptWorker) {
+			try {
+				if (!dispatchScripts) throw new Error('Worker script dispatcher unavailable')
+				await dispatchScripts(scriptWorker)
+				response.writeHead(204).end()
+			} catch (error) {
+				console.error('Worker script dispatch failed', scriptWorker, error)
+				response.writeHead(503).end()
+			}
 			return
 		}
 		const policy = request.headers['x-recovery-policy']
@@ -59,7 +126,10 @@ export async function startWorkerRuntime(directory: string, reconcile: Reconcile
 	})
 	const binary = (createRequire(import.meta.url)('workerd') as { default: string }).default
 	const host = fileURLToPath(new URL('./worker-supervisor-host.mjs', import.meta.url))
-	const source = await readFile(new URL('./worker-supervisor-job.js', import.meta.url), 'utf8')
+	const [source, scripts] = await Promise.all([
+		readFile(new URL('./worker-supervisor-job.js', import.meta.url), 'utf8'),
+		readFile(new URL('./worker-supervisor-scripts.js', import.meta.url), 'utf8'),
+	])
 	await mkdir(join(directory, 'state'), { recursive: true, mode: 0o700 })
 	await new Promise<void>((resolve, reject) => {
 		bridge.once('error', reject)
@@ -75,12 +145,13 @@ const config :Workerd.Config = (
   services = [
     (name = "supervisor", worker = (
       compatibilityDate = "2026-11-27",
-      modules = [(name = "job.js", esModule = ${JSON.stringify(source)})],
+      modules = [(name = "job.js", esModule = ${JSON.stringify(source)}), (name = "scripts.js", esModule = ${JSON.stringify(scripts)})],
       bindings = [
         (name = "JOBS", durableObjectNamespace = "Job"),
         (name = "API", service = "api"),
         (name = "TOKEN", text = "${token}"),
-        (name = "POLL_MS", text = "${pollMs}")
+        (name = "POLL_MS", text = "${pollMs}"),
+        (name = "LEASE_MS", text = "${leaseMs}")
       ],
       durableObjectNamespaces = [(className = "Job", uniqueKey = "devflow-supervised-task-v1", enableSql = true)],
       durableObjectStorage = (localDisk = "state")
@@ -134,7 +205,7 @@ const config :Workerd.Config = (
 				})
 				if (!response.ok) {
 					await response.body?.cancel()
-					throw new Error('Worker supervisor ' + method + ' ' + path + ' returned ' + response.status)
+					throw new WorkerRuntimeHttpError(response.status, method, path)
 				}
 				return response.status === 204 ? null : response.json()
 			}
@@ -161,6 +232,59 @@ const config :Workerd.Config = (
 				},
 				async readJournal(taskId: string, after = 0, limit = 100): Promise<WorkerJournalEntry[]> {
 					return journalEntries(await request(taskId, `/journal?after=${after}&limit=${limit}`, 'GET'))
+				},
+				async submitScript(taskId: string, submission: ScriptSubmission): Promise<ScriptStatus> {
+					return decodeStatus(await request(taskId, '/script-submit', 'POST', JSON.stringify(submission)))
+				},
+				async readScript(taskId: string, jobId: string): Promise<ScriptStatus | null> {
+					return decodeOptionalStatus(
+						await request(taskId, '/script-read', 'POST', JSON.stringify({ jobId })),
+					)
+				},
+				async listScripts(taskId: string, afterJobId = '', limit = 50) {
+					return decodeJobPage(
+						await request(taskId, '/script-list', 'POST', JSON.stringify({ afterJobId, limit })),
+					)
+				},
+				async claimScript(taskId: string): Promise<ScriptClaim | null> {
+					return decodeClaim(await request(taskId, '/script-claim', 'POST'))
+				},
+				async renewScript(taskId: string, jobId: string, lease: string) {
+					await request(taskId, '/script-renew', 'POST', JSON.stringify({ jobId, lease }))
+				},
+				async checkpointScript(
+					taskId: string,
+					jobId: string,
+					lease: string,
+					version: number,
+					state: ScriptJson,
+					output: ScriptJson,
+				) {
+					await request(
+						taskId,
+						'/script-checkpoint',
+						'POST',
+						JSON.stringify({ jobId, lease, version, state, output }),
+					)
+				},
+				async finishScript(
+					taskId: string,
+					jobId: string,
+					lease: string,
+					outcome: { result: ScriptJson } | { error: string },
+				) {
+					await request(taskId, '/script-finish', 'POST', JSON.stringify({ jobId, lease, ...outcome }))
+				},
+				async scriptCheckpoints(taskId: string, jobId: string, after = 0, limit = 50) {
+					return decodeCheckpoints(
+						await request(taskId, '/script-history', 'POST', JSON.stringify({ jobId, after, limit })),
+					)
+				},
+				async resumeScript(taskId: string, jobId: string): Promise<ScriptStatus> {
+					return decodeStatus(await request(taskId, '/script-resume', 'POST', JSON.stringify({ jobId })))
+				},
+				async setScriptMode(taskId: string, mode: 'running' | 'paused' | 'killed') {
+					await request(taskId, '/script-mode', 'POST', JSON.stringify({ mode }))
 				},
 				async stop() {
 					child.stdin.end()

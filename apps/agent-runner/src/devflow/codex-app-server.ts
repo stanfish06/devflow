@@ -11,13 +11,14 @@
  * Mapping to devflow's conversation events:
  *   agentMessage -> assistant message; reasoning -> thinking; commandExecution -> `bash` tool call
  *   and result; fileChange -> `apply_patch` call and result per file; mcpToolCall -> `mcp__s__t`;
- *   dynamicToolCall of a task browser tool -> `mcp__browser__<tool>`, as Claude names it.
+ *   dynamicToolCall -> `mcp__browser__<tool>` or `mcp__devflow__<tool>`, as Claude names it.
  * With the user's agentBrowserEnabled experiment, a task's new thread gets the task browser as
  * dynamic tools (browser/codex-adapter.ts); their `item/tool/call` requests run without approval.
  * A commandExecution whose output shows GitHub refusing the session's account stops the turn, and
  * the session fails with the reason the API gives (see GithubCredentials.reportRejection).
  * The Codex thread id is stored as the session's coding_agent_session_id and resumed from there.
  */
+
 import type { ChildProcess } from 'node:child_process'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -35,12 +36,14 @@ import { Effect } from 'effect'
 
 import { getWorkflowRoutingContext } from '@/agents/claudecode/hooks/workflow-routing-hook'
 import { handleInterruptOutcome, subscribeToSessionInterrupt } from '@/agents/claudecode/interrupts'
+import { callWorkerTool } from '@/agents/shared/devflow-tools/worker-tools'
 import type { ForkMeta, SessionContext, SessionExecutor, SessionForExecution } from '@/agents/shared/run-session'
 import type { BrowserToolContext } from '@/browser/browser-tools'
 import {
 	codexToolFailure,
 	isCodexBrowserTool,
 	recordedBrowserToolCall,
+	recordedDynamicToolCall,
 	runCodexBrowserTool,
 	toDynamicTools,
 } from '@/browser/codex-adapter'
@@ -68,6 +71,8 @@ import { normalizePath } from '@/lib/utils'
 import { isInGitWorktree } from '@/lib/workspace/detect-worktree'
 import logger from '@/logger'
 import { ensureRpiPluginOnDisk } from '@/plugins/ensure-plugin'
+
+import { codexWorkerTool, codexWorkerToolSpecs } from './codex-worker-tools'
 
 export function isCodexAppServerSession(session: Pick<SessionForExecution, 'provider'>): boolean {
 	return session.provider === 'codex'
@@ -618,6 +623,7 @@ export async function executeCodexAppServer(
 	const sandboxTask = session.task_id
 		? await waitForTaskSandbox((id) => services.collections.tasks.get(id), session.task_id)
 		: null
+	const projectId = session.task_id ? services.collections.tasks.get(session.task_id)?.project_id : null
 	const sandbox = sessionSandbox(sandboxTask)
 	const inVm = isVmSandbox(sandbox)
 	const continuing = resumeSessionId !== undefined
@@ -702,8 +708,16 @@ export async function executeCodexAppServer(
 	client.onRequest(async (method, params) => {
 		const itemId = String(params.itemId ?? '')
 		// Every browser tool is allowed, so its calls never ask for approval.
-		if (method === 'item/tool/call' && isCodexBrowserTool(params.tool)) {
-			return callBrowserTool(params.tool, params.arguments)
+		if (method === 'item/tool/call') {
+			if (isCodexBrowserTool(params.tool)) return callBrowserTool(params.tool, params.arguments)
+			const spec = codexWorkerTool(params.tool)
+			if (spec) {
+				if (!projectId) return codexToolFailure('Worker tools require a project task.')
+				const result = await callWorkerTool(spec, params.arguments, (action) =>
+					orpc.workers.orchestrate({ sessionId: session.id, action }),
+				)
+				return { success: result.success, contentItems: [{ type: 'inputText', text: result.text }] }
+			}
 		}
 		if (method === 'item/commandExecution/requestApproval') {
 			const result = await services.daemonRuntime.runPromise(
@@ -785,9 +799,9 @@ export async function executeCodexAppServer(
 			}
 			case 'commandExecution':
 				enqueue(async () => {
-					const output = String(item.aggregatedOutput ?? '')
-					const exit =
-						item.exitCode === null || item.exitCode === undefined ? '' : `\n[exit code ${item.exitCode}]`
+					const output = typeof item.aggregatedOutput === 'string' ? item.aggregatedOutput : ''
+					const exitCode = typeof item.exitCode === 'number' ? item.exitCode : undefined
+					const exit = exitCode === undefined ? '' : `\n[exit code ${exitCode}]`
 					await emit({
 						eventType: 'tool_result',
 						role: 'user',
@@ -795,7 +809,7 @@ export async function executeCodexAppServer(
 						toolResultContent: `${output}${exit}`,
 						toolResultDetails: {
 							status: typeof item.status === 'string' ? item.status : 'completed',
-							exitCode: typeof item.exitCode === 'number' ? item.exitCode : undefined,
+							exitCode,
 							output,
 						},
 					})
@@ -843,7 +857,10 @@ export async function executeCodexAppServer(
 				})
 				break
 			case 'dynamicToolCall': {
-				const call = recordedBrowserToolCall(item)
+				const workerTool = codexWorkerTool(item.tool)
+				const call = workerTool
+					? recordedDynamicToolCall(item, 'mcp__devflow__' + workerTool.name, 'The worker tool call failed.')
+					: recordedBrowserToolCall(item)
 				if (!call) break
 				enqueue(async () => {
 					await emit({
@@ -945,8 +962,12 @@ export async function executeCodexAppServer(
 			}
 			if (!threadId) {
 				// Undefined is left out of the request.
-				const dynamicTools = browserEnabled ? toDynamicTools() : undefined
-				const started = (await client.request('thread/start', { ...threadSettings, dynamicTools })) as {
+				const dynamicTools = browserEnabled ? toDynamicTools() : []
+				if (projectId) dynamicTools.push(...codexWorkerToolSpecs())
+				const started = (await client.request('thread/start', {
+					...threadSettings,
+					dynamicTools: dynamicTools.length ? dynamicTools : undefined,
+				})) as {
 					thread: { id: string }
 				}
 				threadId = started.thread.id

@@ -182,3 +182,95 @@ test('an active alarm reads bounded SQLite recovery context including the latest
 		await rm(directory, { recursive: true, force: true })
 	}
 }, 15_000)
+
+test('script checkpoints fence expired executors, preserve committed output and resume under the same ID after restart', async () => {
+	const directory = await mkdtemp(join(tmpdir(), 'devflow-script-jobs-'))
+	const taskId = randomUUID()
+	const jobId = 'scan-branches'
+	const submission = { jobId, source: 'export default async ({input}) => input', input: { target: 'project' } }
+	const reconcile = vi.fn<Reconcile>().mockResolvedValue('inactive')
+	const dispatch = vi.fn(async (_id: string) => {})
+	let runtime = await startWorkerRuntime(directory, reconcile, 40, dispatch, 600)
+	try {
+		const saved = await runtime.submitScript(taskId, submission)
+		expect(saved).toMatchObject({ jobId, status: 'queued', onInterrupt: 'pause', version: 0, state: null })
+		await vi.waitFor(() => expect(dispatch).toHaveBeenCalledWith(taskId))
+		const claim = await runtime.claimScript(taskId)
+		expect(claim).toMatchObject({ jobId, version: 0, input: submission.input, source: submission.source })
+		const lease = claim!.lease
+		await runtime.submitScript(taskId, submission)
+		await expect(runtime.submitScript(taskId, { ...submission, source: 'changed source' })).rejects.toThrow('409')
+		expect(await runtime.claimScript(taskId)).toBeNull()
+		await runtime.checkpointScript(taskId, jobId, lease, 1, { cursor: 3 }, { stdout: 'created' })
+		await runtime.checkpointScript(taskId, jobId, lease, 1, { cursor: 3 }, { stdout: 'created' })
+		await expect(
+			runtime.checkpointScript(taskId, jobId, lease, 1, { cursor: 4 }, { stdout: 'created' }),
+		).rejects.toThrow('409')
+		await expect(runtime.checkpointScript(taskId, jobId, lease, 3, { cursor: 9 }, null)).rejects.toThrow('409')
+		await runtime.stop()
+		await delay(650)
+		runtime = await startWorkerRuntime(directory, reconcile, 40, dispatch, 600)
+		expect(await runtime.readScript(taskId, jobId)).toMatchObject({
+			status: 'paused',
+			version: 1,
+			state: { cursor: 3 },
+			attempts: 1,
+		})
+		expect(await runtime.claimScript(taskId)).toBeNull()
+		expect(await runtime.scriptCheckpoints(taskId, jobId)).toEqual([
+			{ version: 1, state: { cursor: 3 }, output: { stdout: 'created' } },
+		])
+		await runtime.resumeScript(taskId, jobId)
+		const next = await runtime.claimScript(taskId)
+		expect(next?.lease).not.toBe(lease)
+		expect(next).toMatchObject({ version: 1, state: { cursor: 3 } })
+		await expect(runtime.checkpointScript(taskId, jobId, lease, 2, { cursor: 5 }, null)).rejects.toThrow('409')
+		await expect(runtime.finishScript(taskId, jobId, lease, { result: 'stale result' })).rejects.toThrow('409')
+		await runtime.renewScript(taskId, jobId, next!.lease)
+		await runtime.checkpointScript(taskId, jobId, next!.lease, 2, { cursor: 5 }, 'follow-up')
+		await runtime.finishScript(taskId, jobId, next!.lease, { result: { total: 5 } })
+		await runtime.finishScript(taskId, jobId, next!.lease, { result: { total: 5 } })
+		expect(await runtime.scriptCheckpoints(taskId, jobId, 1, 1)).toEqual([
+			{ version: 2, state: { cursor: 5 }, output: 'follow-up' },
+		])
+		expect(await runtime.listScripts(taskId)).toEqual([
+			expect.objectContaining({ status: 'completed', version: 2, result: { total: 5 }, attempts: 2 }),
+		])
+		expect(await runtime.readScript(randomUUID(), jobId)).toBeNull()
+		expect(reconcile).not.toHaveBeenCalled()
+	} finally {
+		await runtime.stop()
+		await rm(directory, { recursive: true, force: true })
+	}
+}, 15_000)
+
+test('queued scripts redispatch after a workerd restart while the primary agent is idle', async () => {
+	const directory = await mkdtemp(join(tmpdir(), 'devflow-script-schedule-'))
+	const taskId = randomUUID()
+	const first = vi.fn(async (_task: string) => {})
+	const reopened = vi.fn(async (_task: string) => {})
+	const agent = vi.fn<Reconcile>().mockResolvedValue('inactive')
+	let runtime = await startWorkerRuntime(directory, agent, 70, first, 700)
+	try {
+		await runtime.enroll(taskId)
+		await vi.waitFor(() => expect(agent).toHaveBeenCalled())
+		await runtime.submitScript(taskId, { jobId: 'a', source: '(x) => x', input: 0 })
+		await vi.waitFor(() => expect(first).toHaveBeenCalled())
+		await runtime.stop()
+		runtime = await startWorkerRuntime(directory, agent, 70, reopened, 700)
+		await vi.waitFor(() => expect(reopened).toHaveBeenCalledWith(taskId), { timeout: 3000 })
+		const a = await runtime.claimScript(taskId)
+		await runtime.submitScript(taskId, { jobId: 'b', source: '(x) => x', input: 1 })
+		await runtime.setScriptMode(taskId, 'paused')
+		await expect(runtime.renewScript(taskId, 'a', a!.lease)).rejects.toThrow('409')
+		expect(await runtime.claimScript(taskId)).toBeNull()
+		await runtime.setScriptMode(taskId, 'running')
+		expect(await runtime.claimScript(taskId)).toMatchObject({ jobId: 'a', version: 0 })
+		await runtime.setScriptMode(taskId, 'killed')
+		await expect(runtime.setScriptMode(taskId, 'running')).rejects.toThrow('409')
+		expect((await runtime.listScripts(taskId, 'a', 1))[0]).toMatchObject({ jobId: 'b', status: 'killed' })
+	} finally {
+		await runtime.stop()
+		await rm(directory, { recursive: true, force: true })
+	}
+}, 15_000)

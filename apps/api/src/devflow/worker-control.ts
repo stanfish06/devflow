@@ -9,7 +9,8 @@ import { validateHostOwnership } from '../db/host-auth'
 import { rejectPendingApprovals } from '../db/reject-pending-approvals'
 import { isSessionActive } from '../db/session-statuses'
 import type { PostgresDbClient } from '../effects/services/postgres/postgres-db.service'
-import { syncWorkerJournal, workerRecoveryPrompt } from './worker-journal'
+import { syncWorkerJournal, workerRecoveryPrompt, workerRuntime } from './worker-journal'
+import { syncWorkerScriptMode } from './worker-scripts'
 
 type Actor = { organizationId: string; userId: string }
 
@@ -132,7 +133,7 @@ export async function controlWorker(
 	taskId: string,
 	action: 'pause' | 'resume' | 'kill',
 ) {
-	return db.transaction(async (tx) => {
+	const result = await db.transaction(async (tx) => {
 		const worker = await lockWorker(tx, taskId, actor)
 		if (!worker) throw new ORPCError('NOT_FOUND')
 		const { task, session } = worker
@@ -176,6 +177,8 @@ export async function controlWorker(
 		}
 		return { success: true as const, transactionId: await getTxId(tx) }
 	})
+	await syncWorkerScriptMode(db, workerRuntime(), taskId)
+	return result
 }
 
 /** With the session locked, a concurrent lifecycle change must wait for the caller to commit. */

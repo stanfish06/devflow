@@ -10,6 +10,9 @@ import { db } from '../db/db'
 import { requireEnvironment } from '../lib/environment'
 import { recoverLostWorker } from './worker-control'
 import { setWorkerJournalRuntime } from './worker-journal'
+import { reapScriptAttempts } from './worker-script-executor'
+import { flushPendingWorkerScripts } from './worker-script-outbox'
+import { createScriptDispatcher } from './worker-scripts'
 import { startWorkerRuntime } from './worker-supervisor-runtime'
 
 const scanIntervalMs = 5_000
@@ -21,6 +24,8 @@ export function workerSupervisorHealthy() {
 
 export function startWorkerSupervisor() {
 	let runtime: Awaited<ReturnType<typeof startWorkerRuntime>> | undefined
+	const scripts = createScriptDispatcher(db)
+	void reapScriptAttempts().catch((error) => console.error('Worker script directory inspection failed', error))
 	let stopped = false
 	let timer: ReturnType<typeof setTimeout>
 	// Keep the same alarms across credential rotation; separate local API stacks may listen on different ports.
@@ -37,9 +42,17 @@ export function startWorkerSupervisor() {
 	async function scan() {
 		try {
 			if (!runtime?.running) {
-				runtime = await startWorkerRuntime(directory, (id, policy) => recoverLostWorker(db, id, policy))
+				runtime = await startWorkerRuntime(
+					directory,
+					(id, policy) => recoverLostWorker(db, id, policy),
+					scanIntervalMs,
+					async (id) => {
+						if (runtime?.running && !stopped) scripts.dispatch(id, runtime)
+					},
+				)
 				setWorkerJournalRuntime(runtime)
 			}
+			await flushPendingWorkerScripts(db)
 			let cursor: string | undefined
 			// Keyset pagination bounds query size and allows later-created workers to join on the next scan.
 			do {
@@ -81,6 +94,7 @@ export function startWorkerSupervisor() {
 		stopped = true
 		clearTimeout(timer)
 		await scanning
+		await scripts.stop()
 		setWorkerJournalRuntime(undefined)
 		await runtime?.stop()
 		healthyUntil = 0

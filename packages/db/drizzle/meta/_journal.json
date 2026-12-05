@@ -1079,6 +1079,13 @@
       "when": 1796493663330,
       "tag": "0153_project_workers",
       "breakpoints": true
+    },
+    {
+      "idx": 154,
+      "version": "7",
+      "when": 1796498685082,
+      "tag": "0154_worker_orchestration",
+      "breakpoints": true
     }
   ]
 }

@@ -23,6 +23,7 @@ export function makeMockDaemonApi(overrides: Partial<DaemonApiShape> = {}): Daem
 		getSettings: unused('getSettings'),
 		listEnabledContextShards: unused('listEnabledContextShards'),
 		updateSession: unused('updateSession'),
+		orchestrateWorker: unused('orchestrateWorker'),
 		updateWorkspaceSetup: unused('updateWorkspaceSetup'),
 		updateProviderLogin: unused('updateProviderLogin'),
 		createConversationEvent: unused('createConversationEvent'),

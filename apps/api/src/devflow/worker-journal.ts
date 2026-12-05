@@ -15,14 +15,14 @@ export function setWorkerJournalRuntime(active: Journal | undefined) {
 	cursors.clear()
 }
 
-function journal() {
+export function workerRuntime() {
 	if (!runtime?.running) throw new Error('The worker execution journal is unavailable')
 	return runtime
 }
 
 // The session row lock orders historical imports, live events, and operator resumes.
 export async function syncWorkerJournal(db: PostgresDbClient, taskId: string, sessionId: string, full = false) {
-	const active = journal()
+	const active = workerRuntime()
 	let cursor = full ? undefined : cursors.get(sessionId)
 	for (;;) {
 		const page: Cursor[] = await db

@@ -115,14 +115,21 @@ export function runCodexBrowserTool(
 }
 
 /** The conversation events for a completed `dynamicToolCall` item, or null for other tools. */
-export function recordedBrowserToolCall(item: {
+interface RecordedDynamicItem {
 	readonly tool?: unknown
 	readonly arguments?: unknown
 	readonly contentItems?: unknown
 	readonly success?: unknown
-}): { readonly toolName: string; readonly input: unknown; readonly result: string } | null {
+}
+
+export function recordedBrowserToolCall(item: RecordedDynamicItem) {
 	const spec = codexBrowserTool(item.tool)
-	if (!spec) return null
+	return spec
+		? recordedDynamicToolCall(item, RECORDED_BROWSER_TOOL_PREFIX + spec.name, 'The browser tool call failed.')
+		: null
+}
+
+export function recordedDynamicToolCall(item: RecordedDynamicItem, toolName: string, failure: string) {
 	// Only the text is kept: a screenshot's data URL never reaches the stored events, and the text
 	// already references the screenshot's artifact.
 	const text = Array.isArray(item.contentItems)
@@ -133,9 +140,9 @@ export function recordedBrowserToolCall(item: {
 				.join('\n')
 		: ''
 	return {
-		toolName: `${RECORDED_BROWSER_TOOL_PREFIX}${spec.name}`,
+		toolName,
 		input: item.arguments ?? {},
 		// A call Codex could not complete (no reply, a protocol error) has no content.
-		result: text || (item.success === false ? 'The browser tool call failed.' : ''),
+		result: text || (item.success === false ? failure : ''),
 	}
 }

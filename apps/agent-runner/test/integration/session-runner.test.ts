@@ -68,6 +68,7 @@ describeRealClaude('Session Runner - Real SDK Integration', () => {
 				),
 			)
 			const TestApi = Layer.succeed(DaemonApi, {
+				orchestrateWorker: () => Effect.die('unused'),
 				updateProviderLogin: () => Effect.die('unused updateProviderLogin'),
 				getWorkspaceRepositoryStatus: () => Effect.die('unused getWorkspaceRepositoryStatus'),
 				reportWorkspaceRepositoryResult: () => Effect.die('unused reportWorkspaceRepositoryResult'),

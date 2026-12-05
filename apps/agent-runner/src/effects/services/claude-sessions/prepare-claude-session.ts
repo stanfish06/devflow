@@ -433,6 +433,9 @@ export function prepareClaudeRun(input: ExecuteClaudeSessionInput, configuration
 		const appServer = createMcpServer(toolsApi, {
 			taskId: session.task_id,
 			enableLibraryResearcher: effectiveSettings.experimentalSubagentsEnabled,
+			dispatchWorker: taskRecord?.project_id
+				? (action) => runApproval(api.orchestrateWorker({ sessionId, action }))
+				: undefined,
 		})
 		// The task browser, behind the user's agentBrowserEnabled experiment. It reaches the agent's
 		// localhost in every sandbox (browser/network-bridge.ts).

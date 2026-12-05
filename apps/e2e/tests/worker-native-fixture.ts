@@ -1,6 +1,15 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+	appendFileSync,
+	closeSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	openSync,
+	symlinkSync,
+	writeFileSync,
+} from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { homedir } from 'node:os'
@@ -8,8 +17,22 @@ import { join } from 'node:path'
 
 import { API_URL, DEVFLOW_HOME, REPO_ROOT } from './helpers'
 
+export type FixtureInput = {
+	type?: string
+	name?: string
+	role?: string
+	call_id?: string
+	output?: unknown
+	content?: { text?: string }[] | string
+}
+export type FixtureReply = { tool: string; args: object } | { text: string } | null
+export interface FixtureModel {
+	prompt: string
+	respond: (input: FixtureInput[]) => FixtureReply | Promise<FixtureReply>
+}
+
 /** Run the actual daemon and Codex CLI with a private profile, Git remote and loopback inference. */
-export async function nativeFixture(userId: string, organizationId: string) {
+export async function nativeFixture(userId: string, organizationId: string, model?: FixtureModel) {
 	const parent = join(DEVFLOW_HOME, 'e2e', 'worker-journal')
 	mkdirSync(parent, { recursive: true, mode: 0o700 })
 	const run = mkdtempSync(join(parent, 'run-'))
@@ -20,7 +43,7 @@ export async function nativeFixture(userId: string, organizationId: string) {
 	const receipt = randomUUID()
 	const remote = 'git@devflow.test:' + hostId + '.git'
 	const identity = 'devflow.test/' + hostId
-	const prompt = 'Resolve issue #18 and record its receipt for ' + hostId.slice(0, 8)
+	const prompt = model?.prompt ?? 'Resolve issue #18 and record its receipt for ' + hostId.slice(0, 8)
 	for (const directory of [profile, devHome, repository, join(run, 'logs')]) mkdirSync(directory)
 	const currentCodex = join(
 		process.env.CODEX_HOME ?? join(homedir(), '.codex'),
@@ -67,53 +90,60 @@ export async function nativeFixture(userId: string, organizationId: string) {
 		try {
 			const chunks: Buffer[] = []
 			for await (const chunk of req) chunks.push(Buffer.from(chunk))
-			const body = JSON.parse(Buffer.concat(chunks).toString()) as {
-				input: { type?: string; role?: string; output?: string; content?: { text?: string }[] | string }[]
-			}
-			const input = body.input
-			const latest = input.at(-1)
+			const body = JSON.parse(Buffer.concat(chunks).toString()) as { input: FixtureInput[] }
 			const id = randomUUID()
-			let command: string | undefined
-			if (!recovering) {
-				if (latest?.type === 'function_call_output') {
-					firstOutput = String(latest.output)
-					// Leave the model response open while the test crashes the daemon mid-turn.
-					return
+			const input = body.input
+			let reply: FixtureReply
+			if (model) reply = await model.respond(input)
+			else {
+				const latest = input.at(-1)
+				let command: string | undefined
+				if (!recovering) {
+					if (latest?.type === 'function_call_output') {
+						firstOutput = String(latest.output)
+						// Leave the model response open while the test crashes the daemon mid-turn.
+						return
+					}
+					command = firstCommand
+				} else if (latest?.type !== 'function_call_output') {
+					const content = input.filter((item) => item.role === 'user').at(-1)?.content
+					recoveredPrompt =
+						typeof content === 'string' ? content : (content ?? []).map((part) => part.text).join('\n')
+					// Derive the second command's input solely from what the replacement model receives.
+					const entries: { event: { eventType: string; toolResultDetails?: { output?: string } } }[] =
+						JSON.parse(recoveredPrompt.trimEnd().split('\n').at(-1) ?? '[]')
+					const recorded = entries.findLast(({ event }) => event.eventType === 'tool_result')?.event
+						.toolResultDetails?.output
+					if (!recorded?.trim() || !recoveredPrompt.includes(prompt)) {
+						res.writeHead(400).end('Recovery input is missing the assignment or a shell result')
+						return
+					}
+					command = 'printf "%s\\n" ' + quote(recorded.trimEnd()) + ' > issue-18.resolved'
 				}
-				command = firstCommand
-			} else if (latest?.type !== 'function_call_output') {
-				const content = input.filter((item) => item.role === 'user').at(-1)?.content
-				recoveredPrompt =
-					typeof content === 'string' ? content : (content ?? []).map((part) => part.text).join('\n')
-				// Derive the second command's input solely from what the replacement model receives.
-				const entries: { event: { eventType: string; toolResultDetails?: { output?: string } } }[] = JSON.parse(
-					recoveredPrompt.trimEnd().split('\n').at(-1) ?? '[]',
-				)
-				const recorded = entries.findLast(({ event }) => event.eventType === 'tool_result')?.event
-					.toolResultDetails?.output
-				if (!recorded?.trim() || !recoveredPrompt.includes(prompt)) {
-					res.writeHead(400).end('Recovery input is missing the assignment or a shell result')
-					return
-				}
-				command = 'printf "%s\\n" ' + quote(recorded.trimEnd()) + ' > issue-18.resolved'
+				// Keep the resumed turn active until the operator's kill reaches the native agent.
+				if (holdRecoveredResponse && latest?.type === 'function_call_output') return
+				if (command) commands++
+
+				reply = command
+					? { tool: 'exec_command', args: { cmd: command, yield_time_ms: 10000 } }
+					: { text: 'Resolved issue #18.' }
 			}
-			// Keep the resumed turn active until the operator's kill reaches the native agent.
-			if (holdRecoveredResponse && latest?.type === 'function_call_output') return
-			if (command) commands++
-			const item = command
-				? {
-						type: 'function_call',
-						name: 'exec_command',
-						call_id: id,
-						id: 'fc_' + id,
-						arguments: JSON.stringify({ cmd: command, yield_time_ms: 10000 }),
-					}
-				: {
-						type: 'message',
-						role: 'assistant',
-						id: 'msg_' + id,
-						content: [{ type: 'output_text', text: 'Resolved issue #18.' }],
-					}
+			if (!reply) return
+			const item =
+				'tool' in reply
+					? {
+							type: 'function_call',
+							name: reply.tool,
+							call_id: id,
+							id: 'fc_' + id,
+							arguments: JSON.stringify(reply.args),
+						}
+					: {
+							type: 'message',
+							role: 'assistant',
+							id: 'msg_' + id,
+							content: [{ type: 'output_text', text: reply.text }],
+						}
 			const events = [
 				{ type: 'response.created', response: { id, object: 'response', status: 'in_progress', output: [] } },
 				{ type: 'response.output_item.done', output_index: 0, item },
@@ -132,6 +162,7 @@ export async function nativeFixture(userId: string, organizationId: string) {
 				events.map((e) => 'data: ' + JSON.stringify(e) + '\n\n').join(''),
 			)
 		} catch (error) {
+			appendFileSync(join(run, 'inference-errors.log'), String(error) + '\n', { mode: 0o600 })
 			res.writeHead(400).end(String(error))
 		}
 	})
