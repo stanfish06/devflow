@@ -92,6 +92,18 @@ export async function automationRunCommand(
 			sessionId: prepared.sessionId,
 		})
 	}
+	return runPreparedAutomation(envName, envConfig, options, prepared)
+}
+
+/** Start a fresh bounded daemon for a prepared or continued session. */
+export async function runPreparedAutomation(
+	envName: EnvironmentName,
+	envConfig: EnvironmentConfig,
+	options: Pick<AutomationRunOptions, 'pat' | 'shutdownOn' | 'inactivity' | 'onFailure'>,
+	prepared: { sessionId: string; hostId: string; userId: string },
+): Promise<number> {
+	const hostId = prepared.hostId
+	const client = createApiORPCClient(envConfig.apiOrigin, options.pat)
 	const { token: launchToken } = await client.auth.daemon.launchToken.create({})
 	const { token: daemonToken } = await createUnauthenticatedApiORPCClient(
 		envConfig.apiOrigin,
