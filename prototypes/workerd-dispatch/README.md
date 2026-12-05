@@ -11,7 +11,7 @@ bun run prototypes/workerd-dispatch/verify.ts --claude-sdk
 ```
 
 The worker dispatches two live Haiku turns through the local SDK host. The Durable Object
-stores the Claude session ID in SQLite before dispatch. Claude Code writes its transcript
+stores a candidate Claude session ID before dispatch and confirms it after the SDK returns a successful turn. Claude Code writes its transcript
 on the host and executes Bash there. Each loop iteration commits one number to the
 worker's `numbers` table. The verifier kills workerd and the SDK host's process group
 mid-loop, starts both again on the same storage, and sends only `resume`. The worker
@@ -27,7 +27,7 @@ same evidence again without invoking a model, pass the printed run directory:
 
 While the job is running, `GET /jobs/<id>/inspect` returns the committed number,
 session ID, native transcript path once available, and recorded state reads.
-The verifier authenticates inspect and turn requests with a run-local bearer token. Its SDK bridge accepts one session ID for that run. Inspection leaves the state-read history untouched. `before-resume.json` and
+The verifier authenticates inspect and turn requests with a run-local bearer token. Its SDK bridge binds one job to one session. Each state read requires an active turn lease and records that turn’s ID. `before-resume.json` and
 `after-resume.json` capture that endpoint. The SDK host binds to loopback.
 Set `DEVFLOW_CLAUDE_PORT` to override its port or `DEVFLOW_CLAUDE_MODEL` to select a model.
 
@@ -45,7 +45,7 @@ worker connects via a loopback WebSocket, sends `thread/start`, saves the native
 thread ID and transcript path in SQLite, and sends the job as a turn.
 After both processes are killed, the verifier starts new processes and sends
 only `resume` to the worker. The worker uses `thread/resume` before starting
-that turn. Codex runs the shell tool and queries the job's state endpoint. Each counting process reads its turn-specific commit token at startup. A worker restart invalidates the old token, and the verifier checks that the original shell has exited before resuming.
+that turn. Codex runs the shell tool and queries the job's state endpoint. Each shell receives its turn’s immutable lease-file path. The verifier checks that the original counting shell exits. The offline verifier also releases a delayed first-turn shell after the resumed agent reads state and checks that its attempt to commit the next number returns HTTP 409.
 
 The run directory has `before-resume.json` and `after-resume.json`. Both include
 the native thread ID, transcript path, committed count and recorded state
@@ -70,8 +70,7 @@ The test kills workerd at an undisclosed intermediate count. The child's next
 write fails and the child exits. A fresh workerd opens the database, marks the
 unanswered tool call interrupted, and receives only `resume`. The transcript
 must show a state read and a new count call starting at the next number.
-The verifier also checks the two children's output files together contain
-exactly 1–100. The run directory contains `before-resume.json` and
+The verifier checks that the committed rows contain exactly 1–100. A lost host reply retries the same call ID so the host can report the original child’s exit. The run directory contains `before-resume.json` and
 `transcript.json`; the underlying SQLite tables are `transcript`,
 `pending`, and `numbers`.
 
