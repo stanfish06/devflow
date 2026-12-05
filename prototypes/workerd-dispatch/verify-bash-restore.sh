@@ -20,7 +20,11 @@ clean=(env -i "HOME=$run" "PATH=$PATH" "DMTCP_TMPDIR=$run/tmp")
 portfile="$run/port"
 cleanup() {
   if [[ -s "$portfile" ]]; then
-    "${clean[@]}" dmtcp_command -p "$(<"$portfile")" --quit >> coordinator.log 2>&1 || true
+    timeout -k 2 5 "${clean[@]}" dmtcp_command -p "$(<"$portfile")" --quit >> coordinator.log 2>&1 || true
+  fi
+  if [[ -n ${original:-} ]] && kill -0 "$original" 2>/dev/null; then
+    kill -KILL "$original" 2>/dev/null || true
+    wait "$original" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT
@@ -40,10 +44,15 @@ while [[ ! -s output ]] || (( $(wc -l < output) < 30 )); do
   (( SECONDS < deadline )) || { echo 'Timeout waiting for output'; exit 1; }
   sleep 0.1
 done
-"${clean[@]}" dmtcp_command -p "$(<"$portfile")" --kcheckpoint > checkpoint.log 2>&1 || [[ $? == 2 ]]
+timeout -k 2 30 "${clean[@]}" dmtcp_command -p "$(<"$portfile")" --kcheckpoint > checkpoint.log 2>&1 || [[ $? == 2 ]]
+deadline=$((SECONDS+10))
+while kill -0 "$original" 2>/dev/null; do
+  (( SECONDS < deadline )) || { echo "Checkpoint completed but original process did not exit" >&2; exit 1; }
+  sleep 0.1
+done
 wait "$original" || true
+original=
 rg -q "checkpointed and killed" checkpoint.log
-if kill -0 "$original" 2>/dev/null; then echo "Original process is still alive"; exit 1; fi
 cut=$(wc -l < output)
 ((cut > 0 && cut < 100))
 printf 'Original process stopped after %s lines.\n' "$cut"

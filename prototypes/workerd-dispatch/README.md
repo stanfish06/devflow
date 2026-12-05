@@ -1,5 +1,7 @@
 # Durable dispatch prototype
 
+Set `DEVFLOW_WORKER_OFFLINE=1` to install the pinned workerd binary exclusively from the Bun cache. The default dispatch, counter, hosted, and Codex verifiers can all run without an inference provider.
+
 ## Durable Object with the Claude Agent SDK
 
 From the DevFlow root, with workspace dependencies installed and Claude Code signed in, run:
@@ -25,7 +27,7 @@ same evidence again without invoking a model, pass the printed run directory:
 
 While the job is running, `GET /jobs/<id>/inspect` returns the committed number,
 session ID, native transcript path once available, and recorded state reads.
-Inspection leaves the state-read history untouched. `before-resume.json` and
+The verifier authenticates inspect and turn requests with a run-local bearer token. Its SDK bridge accepts one session ID for that run. Inspection leaves the state-read history untouched. `before-resume.json` and
 `after-resume.json` capture that endpoint. The SDK host binds to loopback.
 Set `DEVFLOW_CLAUDE_PORT` to override its port or `DEVFLOW_CLAUDE_MODEL` to select a model.
 
@@ -43,7 +45,7 @@ worker connects via a loopback WebSocket, sends `thread/start`, saves the native
 thread ID and transcript path in SQLite, and sends the job as a turn.
 After both processes are killed, the verifier starts new processes and sends
 only `resume` to the worker. The worker uses `thread/resume` before starting
-that turn. Codex runs the shell tool and queries the job's state endpoint.
+that turn. Codex runs the shell tool and queries the job's state endpoint. Each counting process reads its turn-specific commit token at startup. A worker restart invalidates the old token, and the verifier checks that the original shell has exited before resuming.
 
 The run directory has `before-resume.json` and `after-resume.json`. Both include
 the native thread ID, transcript path, committed count and recorded state

@@ -6,54 +6,90 @@ export class Job extends DurableObject {
 		const sql = storage.sql
 		sql.exec('CREATE TABLE IF NOT EXISTS numbers(n INTEGER PRIMARY KEY)')
 		sql.exec('CREATE TABLE IF NOT EXISTS reads(last_committed INTEGER)')
-		const last = sql.exec('SELECT coalesce(max(n),0) AS n FROM numbers').one().n
+		const last = () => sql.exec('SELECT coalesce(max(n),0) AS n FROM numbers').one().n
 		const path = new URL(request.url).pathname
-		if (request.method === 'GET') {
+		const route = path.split('/').at(-1)
+		const headers = { authorization: 'Bearer ' + this.env.TOKEN }
+		if ((route === 'inspect' || route === 'turn') && request.headers.get('authorization') !== headers.authorization)
+			return new Response(null, { status: 401 })
+		if (request.method === 'GET' && (route === 'state' || route === 'inspect')) {
 			if (path.endsWith('/state')) {
-				sql.exec('INSERT INTO reads VALUES (?)', last)
-				return Response.json({ last_committed: last })
+				sql.exec('INSERT INTO reads VALUES (?)', last())
+				return Response.json({ last_committed: last() })
 			}
-			const thread = await storage.get('thread')
+			let thread = await storage.get('thread')
+			const candidate = thread ?? (await storage.get('candidate'))
 			let transcript = await storage.get('transcript')
-			if (thread && !transcript && this.env.AGENT === 'claude-sdk') {
-				const response = await this.env.RUNNER.fetch('http://localhost/transcripts/' + thread)
+			if (candidate && !transcript && this.env.AGENT === 'claude-sdk') {
+				const response = await this.env.RUNNER.fetch('http://localhost/transcripts/' + candidate, {
+					headers,
+					signal: AbortSignal.timeout(3000),
+				})
 				if (response.ok) {
 					transcript = (await response.json()).transcript
-					await storage.put('transcript', transcript)
+					thread = candidate
+					await storage.put({ thread, transcript })
 				} else if (response.status !== 404) throw new Error('Transcript lookup failed: ' + response.status)
 			}
 			return Response.json({
-				last,
+				last: last(),
 				thread,
 				transcript,
 				reads: sql.exec('SELECT * FROM reads').toArray(),
 			})
 		}
-		if (request.method === 'PUT') {
+		if (request.method === 'PUT' && route === 'commit') {
 			const n = Number(await request.text())
-			if (!Number.isSafeInteger(n) || n !== last + 1) return new Response(null, { status: 409 })
+			if (
+				!this.lease ||
+				request.headers.get('x-step-lease') !== this.lease ||
+				!Number.isSafeInteger(n) ||
+				n !== last() + 1 ||
+				n > 100
+			)
+				return new Response(null, { status: 409 })
 			sql.exec('INSERT INTO numbers VALUES (?)', n)
 			return Response.json(n)
 		}
+		if (request.method !== 'POST' || route !== 'turn') return new Response(null, { status: 404 })
 		if (this.running) return new Response('Turn active', { status: 409 })
 		this.running = true
 		let ws
+		let removeDeadline
 		try {
-			const { message } = await request.json()
+			const body = await request.json().catch(() => null)
+			if (!body || typeof body.message !== 'string' || typeof body.lease !== 'string' || !body.lease)
+				return new Response(null, { status: 400 })
+			const { message } = body
+			this.lease = body.lease
 			if (this.env.AGENT === 'claude-sdk') {
 				const prior = await storage.get('thread')
-				const session = prior ?? crypto.randomUUID()
-				await storage.put('thread', session)
+				const session = prior ?? this.env.SDK_SESSION
+				await storage.put('candidate', session)
+				const lookup = await this.env.RUNNER.fetch('http://localhost/transcripts/' + session, {
+					headers,
+					signal: AbortSignal.timeout(3000),
+				})
+				if (!lookup.ok && lookup.status !== 404)
+					throw new Error('SDK transcript lookup failed: ' + lookup.status)
+				if (prior && !lookup.ok) throw new Error('The previously confirmed SDK transcript is missing')
 				const response = await this.env.RUNNER.fetch('http://localhost/turn', {
 					method: 'POST',
-					body: JSON.stringify({ session, message, resume: Boolean(prior) }),
+					headers,
+					signal: AbortSignal.timeout(85000),
+					body: JSON.stringify({ session, message, resume: lookup.ok }),
 				})
 				if (!response.ok) throw new Error(await response.text())
 				const result = await response.json()
 				if (result.thread !== session) throw new Error('SDK session changed')
+				await storage.put('thread', session)
 				return Response.json(result)
 			}
-			const conn = await this.env.RUNNER.fetch('http://localhost/', { headers: { Upgrade: 'websocket' } })
+			const deadline = AbortSignal.timeout(85000)
+			const conn = await this.env.RUNNER.fetch('http://localhost/', {
+				signal: deadline,
+				headers: { Upgrade: 'websocket' },
+			})
 			ws = conn.webSocket
 			if (!ws) throw new Error('Codex WebSocket handshake failed: ' + conn.status + ' ' + (await conn.text()))
 			ws.accept()
@@ -66,11 +102,14 @@ export class Job extends DurableObject {
 				for (const task of waiting.values()) task.reject(error)
 				finished.reject(error)
 			}
+			deadline.throwIfAborted()
+			deadline.addEventListener('abort', closed, { once: true })
+			removeDeadline = () => deadline.removeEventListener('abort', closed)
 			ws.addEventListener('close', closed)
 			ws.addEventListener('error', closed)
 			ws.addEventListener('message', (event) => {
 				const msg = JSON.parse(event.data)
-				const task = waiting.get(msg.id)
+				const task = msg.method === undefined ? waiting.get(msg.id) : undefined
 				if (task) {
 					waiting.delete(msg.id)
 					if (msg.error) task.reject(new Error(JSON.stringify(msg.error)))
@@ -112,15 +151,17 @@ export class Job extends DurableObject {
 		} catch (error) {
 			return new Response(String(error), { status: 502 })
 		} finally {
+			removeDeadline?.()
 			ws?.close()
+			this.lease = null
 			this.running = false
 		}
 	}
 }
 export default {
 	fetch(request, env) {
-		const [, jobs, id] = new URL(request.url).pathname.split('/')
-		if (jobs !== 'jobs' || !id) return new Response(null, { status: 404 })
-		return env.JOBS.getByName(id).fetch(request)
+		const match = /^\/jobs\/([\w-]+)\/(inspect|state|commit|turn)$/.exec(new URL(request.url).pathname)
+		if (!match) return new Response(null, { status: 404 })
+		return env.JOBS.getByName(match[1]).fetch(request)
 	},
 }

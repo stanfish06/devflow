@@ -5,12 +5,21 @@ import { join } from "node:path";
 
 const version = "1.20261203.1";
 const port = process.env.DEVFLOW_WORKER_PORT ?? "48741";
-const live = process.argv.includes("--claude");
-const claudeSdk = process.argv.includes("--claude-sdk");
-const codex = process.argv.includes("--codex");
-const hosted = process.argv.includes("--hosted");
-const counter = process.argv.includes("--counter");
-const checkStack = process.argv.includes("--check-stack");
+const flags = process.argv.slice(2);
+const modes: Record<string, string> = {
+  "": "dispatch", "--claude": "live-dispatch", "--check-stack": "check",
+  "--counter": "counter", "--claude --counter": "agent-counter",
+  "--codex": "codex", "--codex --live": "live-codex", "--claude-sdk": "claude-sdk",
+  "--hosted": "hosted", "--claude --hosted": "live-hosted",
+};
+const mode = modes[flags.sort().join(" ")];
+if (!Object.hasOwn(modes, flags.join(" "))) throw new Error("Invalid verifier flags. Supported combinations: " + Object.keys(modes).filter(Boolean).join(", "));
+const live = ["live-dispatch", "agent-counter", "live-hosted"].includes(mode);
+const claudeSdk = mode === "claude-sdk";
+const codex = mode === "codex" || mode === "live-codex";
+const hosted = mode === "hosted" || mode === "live-hosted";
+const counter = mode === "counter" || mode === "agent-counter";
+const checkStack = mode === "check";
 const pat = process.env.DEVFLOW_PAT;
 const repo = join(import.meta.dir, "../..");
 let runnerEnv = process.env;
@@ -68,7 +77,7 @@ await Bun.write(join(run, "package.json"), JSON.stringify({
   dependencies: { [packageName]: version },
 }));
 const install = Bun.spawn(
-  ["bun", "install", "--ignore-scripts"],
+  ["bun", "install", "--ignore-scripts", ...(process.env.DEVFLOW_WORKER_OFFLINE === "1" ? ["--offline"] : [])],
   { cwd: run, stdout: Bun.file(join(run, "install.stdout.log")), stderr: Bun.file(join(run, "install.stderr.log")) },
 );
 if (await install.exited !== 0) throw new Error(`Runtime install failed. See logs in ${run}`);
@@ -98,7 +107,7 @@ if (hosted) {
 
 if (counter && live) {
   const { verifyAgentCounter } = await import("./verify-agent-counter");
-  await verifyAgentCounter({ run, repo, port, runnerEnv, start, pat: pat! });
+  await verifyAgentCounter({ run, port, runnerEnv, start });
   process.exit(0);
 }
 
@@ -163,8 +172,9 @@ const url = `http://127.0.0.1:${port}/jobs/${id}`;
 const reportPath = join(run, "report.md");
 const metadataPath = join(run, "agent-session.json");
 const promptPath = join(run, "prompt.txt");
-const prompt = `Write a short Markdown report at ${reportPath} with the heading "# Worker recovery" and one sentence explaining what a checkpoint preserves. Write only that file and then exit.`;
-if (live) await Bun.write(promptPath, prompt);
+const gate = Promise.withResolvers<string>();
+const receipt = crypto.randomUUID();
+let atGate = false;
 
 type Job = {
   id: string;
@@ -180,7 +190,12 @@ let completion: Promise<void> | undefined;
 const bridge = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
+  idleTimeout: 120,
   async fetch(request) {
+    if (live && request.method === "GET" && new URL(request.url).pathname === `/gate/${id}`) {
+      atGate = true;
+      return new Response(await gate.promise);
+    }
     if (request.method !== "PUT" || new URL(request.url).pathname !== `/jobs/${id}`) {
       return Response.json({ stage: "failed", error: "Unknown runner job." }, { status: 404 });
     }
@@ -191,7 +206,7 @@ const bridge = Bun.serve({
         try {
           agent = Bun.spawn([
             "bun", join(repo, "apps/cli/src/index.ts"), "--local", "automation", "run",
-            "--pat", pat!, "--ensure-task", `workerd-${id}`, "--task-name", "Worker recovery prototype",
+            "--ensure-task", `workerd-${id}`, "--task-name", "Worker recovery prototype",
             "--session-name", `Worker recovery ${id}`, "--prompt-file", promptPath,
             "--metadata-file", metadataPath, "--model", process.env.DEVFLOW_CLAUDE_MODEL ?? "haiku",
             "--shutdown-on", "stop", "--on-failure", "stop", "--inactivity", "60s",
@@ -216,13 +231,17 @@ const bridge = Bun.serve({
         }
       }
     }
-    if (result.stage === "starting" && await Bun.file(metadataPath).exists()) {
+    if (result.stage === "starting" && atGate && await Bun.file(metadataPath).exists()) {
       // Completion can change the result while the metadata check is pending.
       if (result.stage === "starting") result = { stage: "running" };
     }
     return Response.json(result);
   },
 });
+if (live) {
+  const prompt = `Use Bash to run curl -fsS --max-time 110 http://127.0.0.1:${bridge.port}/gate/${id} and wait for its response. Write a short Markdown report at ${reportPath} with the heading "# Worker recovery", one sentence explaining a checkpoint and the returned receipt on a separate line. Write only that file and then exit.`;
+  await Bun.write(promptPath, prompt);
+}
 const config = await Bun.file(join(import.meta.dir, "workerd.capnp")).text();
 await Bun.write(join(run, "workerd.capnp"), config.replace("RUNNER_PORT", String(bridge.port)));
 
@@ -275,6 +294,7 @@ try {
   server.kill("SIGKILL");
   await server.exited;
   equal(server.signalCode, "SIGKILL");
+  gate.resolve(receipt);
   await record("killed", { workerdPid: server.pid, signal: server.signalCode });
   console.log(`Killed workerd PID ${server.pid} while the runner job was active.`);
 
@@ -289,6 +309,7 @@ try {
   equal(completed?.id, id);
   equal(completed?.report, await Bun.file(reportPath).text());
   if (!completed?.report?.includes("# Worker recovery")) throw new Error("Report heading is missing.");
+  if (live && !completed.report.includes(receipt)) throw new Error("Report is missing the post-crash receipt.");
   equal(launches, 1);
   await record("completed", {
     workerdPid: server.pid, runnerPid: agent?.pid, launches,
@@ -302,6 +323,7 @@ try {
   console.log(`Recovery evidence: ${evidencePath}`);
   console.log("The restarted worker finished the existing job. Duplicate dispatch returned the same result.");
 } finally {
+  gate.resolve(receipt);
   if (server.exitCode === null && server.signalCode === null) server.kill("SIGTERM");
   await server.exited;
   bridge.stop(true);

@@ -39,9 +39,18 @@ export class Job extends DurableObject {
 
 	async fetch(request) {
 		const url = new URL(request.url)
+		if (request.headers.get('authorization') !== 'Bearer ' + this.env.TOKEN)
+			return new Response(null, { status: 401 })
 		const [, , job, route, call] = url.pathname.split('/')
 		if (route === 'inspect' && request.method === 'GET') {
-			return Response.json({ history: this.history(), last: this.last() })
+			return Response.json({
+				history: this.history(),
+				last: this.last(),
+				numbers: this.sql
+					.exec('SELECT n FROM numbers ORDER BY n')
+					.toArray()
+					.map((row) => row.n),
+			})
 		}
 		if (route === 'commit' && request.method === 'PUT') {
 			const n = Number(await request.text())
@@ -63,6 +72,7 @@ export class Job extends DurableObject {
 			for (let step = 0; step < 6; step++) {
 				const reply = await this.env.RUNNER.fetch('http://host/model', {
 					method: 'POST',
+					headers: { authorization: 'Bearer ' + this.env.TOKEN },
 					body: JSON.stringify({ instructions, history: this.history() }),
 				})
 				if (!reply.ok) throw new Error(await reply.text())
@@ -85,11 +95,16 @@ export class Job extends DurableObject {
 					action.start <= action.end &&
 					action.end <= 10000
 				) {
-					const response = await this.env.RUNNER.fetch('http://host/count', {
-						method: 'POST',
-						body: JSON.stringify({ job, call_id, start: action.start, end: action.end }),
-					})
-					status = response.ok ? 'completed' : 'failed'
+					try {
+						const response = await this.env.RUNNER.fetch('http://host/count', {
+							method: 'POST',
+							headers: { authorization: 'Bearer ' + this.env.TOKEN },
+							body: JSON.stringify({ job, call_id, start: action.start, end: action.end }),
+						})
+						status = response.ok ? 'completed' : 'failed'
+					} catch {
+						status = 'interrupted'
+					}
 				}
 				this.ctx.storage.transactionSync(() => {
 					this.append('tool', { call_id, status })
@@ -105,8 +120,8 @@ export class Job extends DurableObject {
 
 export default {
 	fetch(request, env) {
-		const [, jobs, id] = new URL(request.url).pathname.split('/')
-		if (jobs !== 'jobs' || !id) return new Response(null, { status: 404 })
-		return env.JOBS.getByName(id).fetch(request)
+		const match = /^\/jobs\/([\w-]+)\/(?:inspect|turn|commit\/[\w-]+)$/.exec(new URL(request.url).pathname)
+		if (!match) return new Response(null, { status: 404 })
+		return env.JOBS.getByName(match[1]).fetch(request)
 	},
 }

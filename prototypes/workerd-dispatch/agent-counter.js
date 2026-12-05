@@ -30,8 +30,8 @@ export class Job extends DurableObject {
 
 export default {
   fetch(request, env) {
-    const [, jobs, id] = new URL(request.url).pathname.split("/");
-    if (jobs !== "jobs" || !id) return new Response(null, {status: 404});
-    return env.JOBS.getByName(id).fetch(request);
+    const match = /^\/jobs\/([A-Za-z0-9_-]+)\/(state|inspect|[1-9][0-9]{0,2})$/.exec(new URL(request.url).pathname);
+    if (!match) return new Response(null, {status: 404});
+    return env.JOBS.getByName(match[1]).fetch(request);
   },
 };

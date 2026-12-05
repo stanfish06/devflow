@@ -1,9 +1,10 @@
+import { $ } from "bun";
 import { deepStrictEqual, equal, ok } from "node:assert/strict";
 import { randomInt } from "node:crypto";
 import { join } from "node:path";
 
 type Options = {
-  run: string; repo: string; port: string; runnerEnv: NodeJS.ProcessEnv; pat: string;
+  run: string; port: string; runnerEnv: NodeJS.ProcessEnv;
   start: (label: string) => Bun.Subprocess;
 };
 
@@ -13,7 +14,7 @@ export async function verifyAgentCounter({ run, port, runnerEnv, start }: Option
   await Bun.write(join(run, "workerd.capnp"), config.replace("RUNNER_PORT", "1"));
   const script = join(run, "count.sh");
   await Bun.write(script, Bun.file(join(import.meta.dir, "count.sh")));
-  const prompt = `Count from 1 through 100. Your job is ${endpoint}. Use Bash to run curl -fsS ${endpoint}/state to inspect the worker's committed progress, then choose the next integer and run bash ${script} START ${endpoint} in the foreground, substituting the integer for START. On interruption, end this turn immediately. On resume, inspect that job's state again before continuing. Do not change files or retry failed commands within the same turn.`;
+  const prompt = `Count from 1 through 100. Your job is ${endpoint}. Use Bash to run curl -fsS ${endpoint}/state to inspect the worker's committed progress, then choose the next integer and run bash ${$.escape(script)} START ${endpoint} in the foreground, substituting the integer for START. On interruption, end this turn immediately. On resume, inspect that job's state again before continuing. Do not change files or retry failed commands within the same turn.`;
   await Bun.write(join(run, "initial.prompt"), prompt);
   const cut = randomInt(25, 76);
   let worker = start("first");
@@ -78,6 +79,6 @@ export async function verifyAgentCounter({ run, port, runnerEnv, start }: Option
   } finally {
     if (agent && agent.exitCode === null && agent.signalCode === null) agent.kill();
     if (worker.exitCode === null && worker.signalCode === null) worker.kill();
-    await worker.exited;
+    await Promise.all([worker.exited, agent?.exited]);
   }
 }
