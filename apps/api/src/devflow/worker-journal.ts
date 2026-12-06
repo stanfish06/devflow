@@ -10,6 +10,7 @@ import type { startWorkerRuntime, WorkerJournalEvent } from './worker-supervisor
 
 type Journal = Awaited<ReturnType<typeof startWorkerRuntime>>
 type Cursor = { id: string; createdAt: bigint }
+export const workerResumeInstruction = 'Resume the worker from its execution journal.'
 const cursors = new Map<string, Cursor>()
 let runtime: Journal | undefined
 let lastDeliverySession: string | undefined

@@ -120,9 +120,14 @@ test('a project worker keeps its project, prompt and session across board contro
 		await expect(card.locator('[data-worker-state]')).toContainText(/running/i)
 		const {
 			rows: [resumed],
-		} = await client.query('SELECT coding_agent_session_id,prompt FROM sessions WHERE id=$1', [session.id])
+		} = await client.query(
+			'SELECT coding_agent_session_id,prompt,worker_run_id,worker_recovery_run_id FROM sessions WHERE id=$1',
+			[session.id],
+		)
 		expect(resumed.coding_agent_session_id).toBe(threadId)
-		expect(resumed.prompt).toMatch(/resume|continue/i)
+		expect(resumed.prompt).toBe(session.prompt)
+		expect(resumed.worker_run_id).toBeTruthy()
+		expect(resumed.worker_recovery_run_id).toBe(resumed.worker_run_id)
 		await client.query("UPDATE sessions SET status='running' WHERE id=$1", [session.id])
 		await expect(card.locator('[data-worker-agent]')).toContainText(/running/i)
 		await testInfo.attach('running-worker', { body: await card.screenshot(), contentType: 'image/png' })

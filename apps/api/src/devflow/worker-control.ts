@@ -9,7 +9,7 @@ import { validateHostOwnership } from '../db/host-auth'
 import { rejectPendingApprovals } from '../db/reject-pending-approvals'
 import { isSessionActive } from '../db/session-statuses'
 import type { PostgresDbClient } from '../effects/services/postgres/postgres-db.service'
-import { syncWorkerJournal, workerRecoveryPrompt, workerRuntime } from './worker-journal'
+import { syncWorkerJournal, workerRecoveryPrompt, workerResumeInstruction, workerRuntime } from './worker-journal'
 import { syncWorkerScriptMode, workerProjectAvailable } from './worker-scripts'
 
 type Actor = { organizationId: string; userId: string }
@@ -90,7 +90,7 @@ async function resumeWorkerSession(
 		event_type: 'message',
 		role: 'user',
 		user_id: requestedBy,
-		content: 'Resume the worker from its execution journal.',
+		content: workerResumeInstruction,
 	})
 	await db
 		.update(sessions)

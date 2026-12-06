@@ -393,15 +393,18 @@ test('missing native threads recover the actual composer instruction on the assi
 	const parent = await projectTask()
 	const worker = await run(parent.sessionId, { kind: 'spawn', key: 'recover', prompt: 'Update the tests' })
 	const sessionId = worker.sessionId!
-	const read = (id: string, auth = actor) =>
+	const read = (id: string, auth = actor, generation?: string) =>
 		call(
 			workerRecoveryContextProcedure,
 			{ sessionId: id },
 			{
-				context: createMockDaemonContext({
-					auth,
-					services: { db: fixture.db, dbReadReplica: fixture.db, s3: createMockS3Service() },
-				}),
+				context: {
+					...createMockDaemonContext({
+						auth,
+						services: { db: fixture.db, dbReadReplica: fixture.db, s3: createMockS3Service() },
+					}),
+					headers: generation ? new Headers({ 'x-devflow-worker-run': generation }) : new Headers(),
+				},
 			},
 		)
 	await expect(read(parent.sessionId)).rejects.toMatchObject({ code: 'NOT_FOUND' })
@@ -421,6 +424,18 @@ test('missing native threads recover the actual composer instruction on the assi
 	const { prompt } = await read(sessionId)
 	expect(prompt).toContain('Update the tests')
 	expect(prompt.endsWith('Latest user instruction:\n' + batch)).toBe(true)
+	const [recovery] = await fixture.db
+		.update(sessions)
+		.set({ status: 'resuming' })
+		.where(eq(sessions.id, sessionId))
+		.returning({ run: sessions.worker_run_id })
+	const generation = recovery!.run!
+	await fixture.db.update(sessions).set({ worker_recovery_run_id: generation }).where(eq(sessions.id, sessionId))
+	const restarted = await read(sessionId, actor, generation)
+	expect(restarted.prompt).toContain('Input of the interrupted turn:\n' + batch)
+	expect(restarted.prompt.endsWith('Latest user instruction:\nResume the worker from its execution journal.')).toBe(
+		true,
+	)
 })
 
 test('outbox terminates a malformed receipt and reconciles a previously paused worker before submitting the next job', async () => {
