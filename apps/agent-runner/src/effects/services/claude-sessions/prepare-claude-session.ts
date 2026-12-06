@@ -430,13 +430,20 @@ export function prepareClaudeRun(input: ExecuteClaudeSessionInput, configuration
 								),
 							),
 					})
+		const canOrchestrate = !!session.task_id && !!(session.worker_run_id || taskRecord?.project_id)
+		if (canOrchestrate) {
+			systemPromptAdditions.push(
+				'When asked to spawn a worker, use mcp__devflow__spawn_worker to create a durable project board card. ' +
+					'Report the worker ID returned by the tool. If the tool is unavailable or fails, report that to the user. ' +
+					'The built-in Agent tool runs a subagent inside this task and cannot create a board worker.',
+			)
+		}
 		const appServer = createMcpServer(toolsApi, {
 			taskId: session.task_id,
 			enableLibraryResearcher: effectiveSettings.experimentalSubagentsEnabled,
-			dispatchWorker:
-				session.worker_run_id || taskRecord?.project_id
-					? (action) => runApproval(api.orchestrateWorker({ sessionId, action }))
-					: undefined,
+			dispatchWorker: canOrchestrate
+				? (action) => runApproval(api.orchestrateWorker({ sessionId, action }))
+				: undefined,
 		})
 		// The task browser, behind the user's agentBrowserEnabled experiment. It reaches the agent's
 		// localhost in every sandbox (browser/network-bridge.ts).

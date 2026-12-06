@@ -1,9 +1,9 @@
 import { expect, type Locator, type Page } from '@playwright/test'
 import type { Client } from 'pg'
 
-import { chooseModel } from './helpers'
+import { chooseModel, startTask } from './helpers'
 import { connectToStack } from './stack-database'
-import { nativeFixture, type FixtureModel } from './worker-native-fixture'
+import { nativeFixture, type ClaudeFixtureModel, type FixtureModel } from './worker-native-fixture'
 
 function fields(value: unknown): Record<string, unknown> {
 	return value && typeof value === 'object' && !Array.isArray(value) ? Object.fromEntries(Object.entries(value)) : {}
@@ -23,10 +23,13 @@ export type BoardWorker = {
 
 export async function withProjectWorker(
 	page: Page,
-	launch: 'draft' | 'direct',
+	launch: 'draft' | 'direct' | 'claude-task',
 	verify: (worker: BoardWorker) => Promise<void>,
-	model?: FixtureModel,
+	model?: FixtureModel | ClaudeFixtureModel,
 ) {
+	const ordinaryTask = launch === 'claude-task'
+	if (ordinaryTask !== Boolean(model && 'anthropicPort' in model))
+		throw new Error('Claude tasks require the local Anthropic fixture')
 	page.setDefaultTimeout(15_000)
 	const { config, client } = await connectToStack()
 	const cleanup: Array<() => Promise<unknown> | void> = [() => client.end()]
@@ -107,7 +110,7 @@ export async function withProjectWorker(
 					const sessionId = typeof first.id === 'string' ? first.id : ''
 					allowed =
 						input.projectId === projectId &&
-						input.durableWorker === true &&
+						(ordinaryTask ? input.durableWorker === undefined : input.durableWorker === true) &&
 						input.workspaceId === taskId &&
 						repository.repositoryIdentity === fixture.identity &&
 						repository.remoteUrl === fixture.remote &&
@@ -115,12 +118,14 @@ export async function withProjectWorker(
 						first.hostId === fixture.hostId &&
 						sessionId !== '' &&
 						sessionId === input.sessionId &&
-						first.codingAgent === 'codelayer' &&
-						first.provider === 'codex' &&
+						first.codingAgent === (ordinaryTask ? 'claude' : 'codelayer') &&
+						first.provider === (ordinaryTask ? 'anthropic' : 'codex') &&
 						first.permissionsMode === 'bypass' &&
-						first.intent === 'unknown' &&
-						typeof first.title === 'string' &&
-						first.title.length > 0 &&
+						(ordinaryTask
+							? first.intent === 'implementation'
+							: first.intent === 'unknown' &&
+								typeof first.title === 'string' &&
+								first.title.length > 0) &&
 						typeof first.text === 'string' &&
 						first.text.includes(fixture.prompt) &&
 						(await fixtureTask(taskId)) &&
@@ -193,14 +198,14 @@ export async function withProjectWorker(
 		await page.getByRole('button', { name: 'More for ' + project }).click()
 		await page
 			.getByRole('dialog', { name: 'Options' })
-			.getByRole('button', { name: 'New worker', exact: true })
+			.getByRole('button', { name: ordinaryTask ? 'New task in project' : 'New worker', exact: true })
 			.click()
-		await expect(page).toHaveURL(/worker=true/)
+		await expect(page).toHaveURL(ordinaryTask ? new RegExp('project=' + projectId) : /worker=true/)
 		// Both local daemons report the same physical hostname. Use the composer's host deep link.
 		const url = new URL(page.url())
 		url.searchParams.set('host', fixture.hostId)
 		await page.goto(url.href)
-		await chooseModel(page, /^GPT[- ]?\d/i)
+		if (!ordinaryTask) await chooseModel(page, /^GPT[- ]?\d/i)
 		const accounts = await client.query(
 			'SELECT EXISTS(SELECT 1 FROM github_accounts WHERE organization_id=$1 AND user_id=$2) AS available',
 			[config.organizationId, config.userId],
@@ -209,7 +214,7 @@ export async function withProjectWorker(
 			await page.getByRole('button', { name: /^GitHub account:/ }).click()
 			await page.getByRole('button', { name: /Host's own gh login/i }).click()
 		}
-		await page.getByRole('textbox', { name: 'Message the agent' }).fill(fixture.prompt)
+		if (!ordinaryTask) await page.getByRole('textbox', { name: 'Message the agent' }).fill(fixture.prompt)
 		if (launch === 'draft') {
 			await page.getByRole('button', { name: 'More ways to start' }).click()
 			await page.getByRole('button', { name: /Save as draft/ }).click()
@@ -218,19 +223,29 @@ export async function withProjectWorker(
 			await expect(draft.locator('[data-worker-state]')).toHaveAttribute('data-worker-state', 'draft')
 			await draft.hover()
 			await draft.getByRole('button', { name: /^Start / }).click()
+		} else if (ordinaryTask) {
+			await startTask(page, {
+				prompt: fixture.prompt,
+				size: 'Small',
+				model: /^Haiku/,
+				permission: 'Bypass permissions',
+			})
+			await page.goto('/board')
 		} else {
 			await page.getByRole('button', { name: 'Start worker', exact: true }).click()
 		}
 		expect(launchErrors).toEqual([])
 		await expect(page).toHaveURL(/\/board/, { timeout: 15_000 })
-		const card = page.locator('[data-task-id]').filter({ hasText: project }).filter({ hasText: fixture.prompt })
-		await expect(card.locator('[data-worker-state]')).toHaveAttribute('data-worker-state', 'running')
+		const card = page.locator(`[data-task-id="${scope.taskId}"]`)
+		await expect(card).toBeVisible()
+		if (ordinaryTask) await expect(card.locator('[data-worker-state]')).toHaveCount(0)
+		else await expect(card.locator('[data-worker-state]')).toHaveAttribute('data-worker-state', 'running')
 		const taskId = await card.getAttribute('data-task-id')
 		const {
 			rows: [session],
 		} = await client.query<{ id: string; host_id: string }>(
-			'SELECT s.id,s.host_id FROM sessions s JOIN tasks t ON t.worker_session_id=s.id WHERE t.id=$1',
-			[taskId],
+			'SELECT id,host_id FROM sessions WHERE task_id=$1 AND id=$2',
+			[taskId, scope.sessionId],
 		)
 		expect(session!.host_id).toBe(fixture.hostId)
 		expect({ taskId, sessionId: session!.id }).toEqual(scope)

@@ -36,8 +36,13 @@ export interface FixtureModel {
 	respond: (input: FixtureInput[]) => FixtureReply | Promise<FixtureReply>
 }
 
-/** Run the actual daemon and Codex CLI with a private profile, Git remote and loopback inference. */
-export async function nativeFixture(launcher: LauncherConfig, model?: FixtureModel) {
+export interface ClaudeFixtureModel {
+	prompt: string
+	anthropicPort: number
+}
+
+/** Run the daemon and native agent with a private profile, Git remote and loopback inference. */
+export async function nativeFixture(launcher: LauncherConfig, model?: FixtureModel | ClaudeFixtureModel) {
 	const { userId, organizationId } = launcher
 	const stateDirectory =
 		process.env.DEVFLOW_WORKER_STATE_DIR ||
@@ -108,6 +113,7 @@ export async function nativeFixture(launcher: LauncherConfig, model?: FixtureMod
 			const id = randomUUID()
 			const input = body.input
 			let reply: FixtureReply
+			if (model && 'anthropicPort' in model) throw new Error('A Claude fixture received a Codex request')
 			if (model) reply = await model.respond(input)
 			else {
 				const latest = input.at(-1)
@@ -219,6 +225,13 @@ supports_websockets = false
 				USER: process.env.USER,
 				LANG: 'C.UTF-8',
 				CODEX_HOME: profile,
+				...(model && 'anthropicPort' in model
+					? {
+							ANTHROPIC_BASE_URL: 'http://127.0.0.1:' + model.anthropicPort,
+							ANTHROPIC_AUTH_TOKEN: 'loopback-fixture',
+							CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+						}
+					: {}),
 				DEVFLOW_HOME: devHome,
 				DEVSTACK_ID: 'worker-fixture',
 				DEVFLOW_DAEMON_API_ORIGIN: API_URL,

@@ -1,3 +1,5 @@
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { Effect } from 'effect'
 import { describe, expect, test } from 'vitest'
 
@@ -36,4 +38,49 @@ describe('Claude diff comment tools', () => {
 	test('does not create task tools for a taskless session', () => {
 		expect(createMcpServer(makeApi(), { taskId: null, enableLibraryResearcher: false })).toBeNull()
 	})
+})
+
+test('Claude can discover and invoke DevFlow tools on a project task over MCP', async () => {
+	const calls: unknown[] = []
+	const workerId = crypto.randomUUID()
+	const server = createMcpServer(makeApi(), {
+		taskId: crypto.randomUUID(),
+		enableLibraryResearcher: false,
+		dispatchWorker: async (action) => {
+			calls.push(action)
+			return { workerId }
+		},
+	})!
+	const client = new Client({ name: 'project-task', version: '1' })
+	const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+	try {
+		await server.instance.connect(serverTransport)
+		await client.connect(clientTransport)
+		const { tools } = await client.listTools()
+		expect(tools.map((t) => t.name)).toEqual(
+			expect.arrayContaining([
+				'spawn_worker',
+				'prompt_worker',
+				'list_workers',
+				'run_worker_script',
+				'inspect_worker',
+				'resume_worker_script',
+				'get_diff_comments',
+				'get_artifact_comments',
+			]),
+		)
+		const assignment = { key: 'child', prompt: 'Review this change' }
+		const response = await client.callTool({ name: 'spawn_worker', arguments: assignment })
+		expect(response.content).toEqual([{ type: 'text', text: JSON.stringify({ workerId }) }])
+		for (const input of [null, 'text', 0, false, [], { items: [1, { nested: true }] }]) {
+			const args = { workerId, key: 'script', source: 'export default job => job.input', input }
+			const result = await client.callTool({ name: 'run_worker_script', arguments: args })
+			expect(result.isError).toBeFalsy()
+			expect(calls.at(-1)).toEqual({ kind: 'run_script', ...args })
+		}
+		expect(calls[0]).toEqual({ kind: 'spawn', ...assignment })
+	} finally {
+		await client.close()
+		await server.instance.close()
+	}
 })
