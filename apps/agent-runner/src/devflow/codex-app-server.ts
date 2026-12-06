@@ -36,7 +36,7 @@ import { uuidv7 } from 'uuidv7'
 
 import { getWorkflowRoutingContext } from '@/agents/claudecode/hooks/workflow-routing-hook'
 import { handleInterruptOutcome, subscribeToSessionInterrupt } from '@/agents/claudecode/interrupts'
-import { callWorkerTool } from '@/agents/shared/devflow-tools/worker-tools'
+import { callWorkerTool, canOrchestrateWorkers } from '@/agents/shared/devflow-tools/worker-tools'
 import type { ForkMeta, SessionContext, SessionExecutor, SessionForExecution } from '@/agents/shared/run-session'
 import type { BrowserToolContext } from '@/browser/browser-tools'
 import {
@@ -628,7 +628,7 @@ export async function executeCodexAppServer(
 		? await waitForTaskSandbox((id) => services.collections.tasks.get(id), session.task_id)
 		: null
 	const taskRecord = session.task_id ? services.collections.tasks.get(session.task_id) : undefined
-	const projectTools = Boolean(session.worker_run_id || taskRecord?.project_id)
+	const projectTools = canOrchestrateWorkers(taskRecord, session)
 	const generation = session.worker_run_id ?? session.id
 	const sandbox = sessionSandbox(sandboxTask)
 	const inVm = isVmSandbox(sandbox)

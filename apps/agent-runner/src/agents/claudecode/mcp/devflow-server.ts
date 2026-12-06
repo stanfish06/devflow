@@ -27,6 +27,8 @@ import type { ToolsApi } from '../../shared/devflow-tools/executors'
 import type { DispatchWorkerAction } from '../../shared/devflow-tools/worker-tools'
 import { createClaudeWorkerTools } from './worker-tools'
 
+export const DEVFLOW_MCP_SERVER = 'devflow'
+
 export interface McpToolsApi extends ToolsApi {
 	readonly runDiffCommentEffect: <A>(effect: Effect.Effect<A, DaemonTaskCapabilityError, DaemonApi>) => Promise<A>
 }
@@ -189,7 +191,7 @@ export function createMcpServer(
 
 	logger.info({ toolNames }, '[MCP] Creating devflow MCP server with tools')
 	return createSdkMcpServer({
-		name: 'devflow',
+		name: DEVFLOW_MCP_SERVER,
 		tools,
 	})
 }

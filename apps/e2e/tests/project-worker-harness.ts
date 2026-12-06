@@ -76,6 +76,17 @@ export async function withProjectWorker(
 			} catch {
 				return block('invalid JSON')
 			}
+			if (
+				[
+					'ticketProvider',
+					'ticketId',
+					'ticketUrl',
+					'githubConnectionId',
+					'ticketRepositoryId',
+					'ticketRepositoryFullName',
+				].some((key) => input[key] != null)
+			)
+				return block('external ticket')
 			let allowed = false
 			switch (path) {
 				case 'tasks/list':
@@ -133,6 +144,14 @@ export async function withProjectWorker(
 					if (allowed) {
 						scope.taskId = taskId
 						scope.sessionId = sessionId
+						// A null session title queues hosted metadata generation on the shared API.
+						if (ordinaryTask)
+							return route.continue({
+								postData: JSON.stringify({
+									...input,
+									firstSession: { ...first, title: fixture.prompt },
+								}),
+							})
 					}
 					break
 				}
@@ -236,25 +255,28 @@ export async function withProjectWorker(
 		}
 		expect(launchErrors).toEqual([])
 		await expect(page).toHaveURL(/\/board/, { timeout: 15_000 })
-		const card = page.locator(`[data-task-id="${scope.taskId}"]`)
+		const { taskId, sessionId } = scope
+		if (!taskId || !sessionId)
+			throw new Error('No project task and session IDs were captured during fixture launch')
+		const card = page.locator(`[data-task-id="${taskId}"]`)
 		await expect(card).toBeVisible()
 		if (ordinaryTask) await expect(card.locator('[data-worker-state]')).toHaveCount(0)
 		else await expect(card.locator('[data-worker-state]')).toHaveAttribute('data-worker-state', 'running')
-		const taskId = await card.getAttribute('data-task-id')
 		const {
 			rows: [session],
-		} = await client.query<{ id: string; host_id: string }>(
-			'SELECT id,host_id FROM sessions WHERE task_id=$1 AND id=$2',
-			[taskId, scope.sessionId],
+		} = await client.query<{ host_id: string; worker_session_id: string | null }>(
+			'SELECT s.host_id,t.worker_session_id FROM sessions s JOIN tasks t ON t.id=s.task_id WHERE t.id=$1 AND s.id=$2',
+			[taskId, sessionId],
 		)
-		expect(session!.host_id).toBe(fixture.hostId)
-		expect({ taskId, sessionId: session!.id }).toEqual(scope)
+		if (!session) throw new Error('The captured session does not belong to the launched project task')
+		expect(session.host_id).toBe(fixture.hostId)
+		expect(session.worker_session_id).toBe(ordinaryTask ? null : sessionId)
 		await verify({
 			client,
 			fixture,
 			projectId,
-			taskId: taskId!,
-			sessionId: session!.id,
+			taskId,
+			sessionId,
 			card,
 			crash: async () => {
 				const { pid, exitCode, signalCode } = daemon.daemon

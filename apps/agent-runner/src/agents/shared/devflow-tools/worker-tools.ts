@@ -9,13 +9,27 @@ import {
 	type WorkerAction,
 	type WorkerResponse,
 } from '@devflow/api-contract/daemon/workers/orchestrate'
+import type { Session } from '@devflow/db/tables/sessions'
+import type { Task } from '@devflow/db/tables/tasks'
+
+export const SPAWN_WORKER_TOOL_NAME = 'spawn_worker'
+
+export function canOrchestrateWorkers(
+	task: Pick<Task, 'project_id' | 'worker_state' | 'worker_session_id'> | undefined,
+	session: Pick<Session, 'id' | 'worker_run_id'>,
+) {
+	if (!task) return false
+	if ((task.worker_state || task.worker_session_id) && task.worker_session_id !== session.id) return false
+	// The API can publish the session's run ID before the task's worker metadata reaches the host.
+	return Boolean(task.project_id || session.worker_run_id)
+}
 
 /** Bind the authenticated session in the adapter, outside the tools' argument schemas. */
 export type DispatchWorkerAction = (action: WorkerAction) => Promise<WorkerResponse>
 
 export const WORKER_TOOLS = [
 	{
-		name: 'spawn_worker',
+		name: SPAWN_WORKER_TOOL_NAME,
 		kind: 'spawn',
 		description:
 			'Start a child agent on its own board card in this project. Supply its assignment and a stable key for this dispatch. Reuse the key on retries to return the same worker.',

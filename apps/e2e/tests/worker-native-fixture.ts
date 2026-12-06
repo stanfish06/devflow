@@ -15,7 +15,7 @@ import {
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { delimiter, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 
 import { findWorkerStateDirectory } from '../../api/src/devflow/worker-state-directory'
@@ -44,6 +44,19 @@ export interface ClaudeFixtureModel {
 /** Run the daemon and native agent with a private profile, Git remote and loopback inference. */
 export async function nativeFixture(launcher: LauncherConfig, model?: FixtureModel | ClaudeFixtureModel) {
 	const { userId, organizationId } = launcher
+	let claude: string | undefined
+	if (model && 'anthropicPort' in model) {
+		const search = ['.local/bin', '.claude/local', '.npm/bin', '.bun/bin'].map((bin) => join(homedir(), bin))
+		const configured = process.env.DEVFLOW_CLAUDE_PATH?.trim()
+		claude = resolve(
+			configured ||
+				execFileSync('sh', ['-c', 'command -v claude'], {
+					env: { PATH: [...search, '/usr/local/bin', '/opt/homebrew/bin', process.env.PATH].join(delimiter) },
+					encoding: 'utf8',
+				}).trim(),
+		)
+		accessSync(claude, constants.X_OK)
+	}
 	const stateDirectory =
 		process.env.DEVFLOW_WORKER_STATE_DIR ||
 		(await findWorkerStateDirectory(join(DEVFLOW_HOME, 'workers'), stackDatabaseUrl(launcher), String(API_PORT)))
@@ -227,6 +240,7 @@ supports_websockets = false
 				CODEX_HOME: profile,
 				...(model && 'anthropicPort' in model
 					? {
+							DEVFLOW_CLAUDE_PATH: claude,
 							ANTHROPIC_BASE_URL: 'http://127.0.0.1:' + model.anthropicPort,
 							ANTHROPIC_AUTH_TOKEN: 'loopback-fixture',
 							CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',

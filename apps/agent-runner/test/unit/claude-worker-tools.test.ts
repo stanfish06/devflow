@@ -1,6 +1,21 @@
 import { expect, test, vi } from 'vitest'
 
 import { createClaudeWorkerTools } from '@/agents/claudecode/mcp/worker-tools'
+import { canOrchestrateWorkers } from '@/agents/shared/devflow-tools/worker-tools'
+
+test('only project task sessions and the designated session on a durable worker can orchestrate', () => {
+	const project = { project_id: crypto.randomUUID(), worker_state: null, worker_session_id: null }
+	const owner = { id: crypto.randomUUID(), worker_run_id: crypto.randomUUID() }
+	const fork = { id: crypto.randomUUID(), worker_run_id: null }
+	const worker = { ...project, worker_state: 'running' as const, worker_session_id: owner.id }
+	expect(canOrchestrateWorkers(project, fork)).toBe(true)
+	expect(canOrchestrateWorkers(worker, owner)).toBe(true)
+	expect(canOrchestrateWorkers(worker, fork)).toBe(false)
+	expect(canOrchestrateWorkers({ ...project, project_id: null }, fork)).toBe(false)
+	expect(canOrchestrateWorkers({ ...project, project_id: null }, owner)).toBe(true)
+	expect(canOrchestrateWorkers(worker, { ...fork, worker_run_id: owner.worker_run_id })).toBe(false)
+	expect(canOrchestrateWorkers(undefined, owner)).toBe(false)
+})
 
 test('Claude offers project worker tools and passes only validated model arguments to the bound dispatcher', async () => {
 	const workerId = crypto.randomUUID()

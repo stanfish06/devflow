@@ -41,6 +41,7 @@ import { makeMockTaskWorkspaceContextLayer } from '../mocks/task-workspace-conte
 
 const projectTask = {
 	id: FIXTURE_TASK_ID,
+	project_id: 'project',
 	workspace_id: FIXTURE_WORKSPACE_ID,
 	slug: null,
 	ticket_id: null,
@@ -72,6 +73,7 @@ const openWithContext = (
 	context: ReturnType<typeof makeTaskWorkspaceContext> | null,
 	contextReads: string[],
 	recovery?: { id: string; prompt: string; opens: OpenClaudeSdkSessionInput[]; pauseOnClose?: boolean },
+	initialTaskReadsWithoutRow = 0,
 ) =>
 	Effect.gen(function* () {
 		const opened = yield* Deferred.make<OpenClaudeSdkSessionInput>()
@@ -83,7 +85,21 @@ const openWithContext = (
 		const collections = {
 			sessions: { get: () => session, subscribeChanges: () => ({ unsubscribe: () => {} }) },
 			approvals: { subscribeChanges: () => ({ unsubscribe: () => {} }) },
-			tasks: { toArray: [{ ...projectTask, worker_session_id: recovery && session.id }] },
+			tasks: {
+				get toArray() {
+					if (initialTaskReadsWithoutRow > 0) {
+						initialTaskReadsWithoutRow--
+						return []
+					}
+					return [
+						{
+							...projectTask,
+							worker_state: recovery ? 'running' : null,
+							worker_session_id: recovery && session.id,
+						},
+					]
+				},
+			},
 			workspaceSetup: { toArray: [] },
 		} as unknown as DaemonServices['collections']
 		const dependencies = Layer.mergeAll(
@@ -273,6 +289,16 @@ describe('Claude Code project workspace context', () => {
 			}
 			yield* openWithContext(directories.api, contextFor(directories), [], recovery)
 			expect(recovery.opens.map((input) => input.options.resume)).toEqual([recovery.id])
+		}).pipe(Effect.scoped),
+	)
+
+	it.live('advertises the worker tool when the project task syncs after its session', ({ expect }) =>
+		Effect.gen(function* () {
+			const directories = yield* makeWorkspaceDirectories
+			const options = yield* openWithContext(directories.api, contextFor(directories), [], undefined, 1)
+			expect(options.systemPrompt).toMatchObject({
+				append: expect.stringContaining('mcp__devflow__spawn_worker'),
+			})
 		}).pipe(Effect.scoped),
 	)
 

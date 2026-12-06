@@ -15,8 +15,9 @@ import { createSkillTaskUrlHook } from '@/agents/claudecode/hooks/skill-task-url
 import { createClaudeTaskDiffCaptureHook } from '@/agents/claudecode/hooks/task-diff-capture-hook'
 import { createWorkflowRoutingHook } from '@/agents/claudecode/hooks/workflow-routing-hook'
 import { createBrowserMcpServer } from '@/agents/claudecode/mcp/browser-server'
-import { createMcpServer } from '@/agents/claudecode/mcp/devflow-server'
+import { createMcpServer, DEVFLOW_MCP_SERVER } from '@/agents/claudecode/mcp/devflow-server'
 import { renderContextShardsPromptBlock } from '@/agents/shared/context-shards'
+import { canOrchestrateWorkers, SPAWN_WORKER_TOOL_NAME } from '@/agents/shared/devflow-tools/worker-tools'
 import type { InterruptStateService } from '@/agents/shared/interrupt-state.service'
 import { createScreenshotStore } from '@/browser/screenshot-store'
 import {
@@ -200,6 +201,7 @@ export function prepareClaudeRun(input: ExecuteClaudeSessionInput, configuration
 		let syncManager
 		let taskSlug: string | null = null
 		let taskRecord: Task | undefined
+		let sandboxTask: Awaited<ReturnType<typeof waitForTaskSandbox>> | null = null
 		let ticketProvider: string | null = null
 		let workflowType: TaskWorkflowType | null = null
 		let worktreeTiming: WorktreeTiming | null = null
@@ -209,6 +211,9 @@ export function prepareClaudeRun(input: ExecuteClaudeSessionInput, configuration
 			const taskId = session.task_id
 			const taskSync = yield* taskSyncService.ensureTaskSync({ taskId, workingDirectory: cwd })
 			syncManager = taskSync.createSessionManager(sessionId)
+			sandboxTask = yield* adaptTaskSandbox(() =>
+				waitForTaskSandbox((id) => currentCollections.tasks.toArray.find((task) => task.id === id), taskId),
+			)
 			taskRecord = currentCollections.tasks.toArray.find((task) => task.id === taskId)
 			taskSlug = taskRecord?.slug ?? taskSync.getTaskSlug()
 			ticketProvider = taskRecord?.ticket_provider ?? null
@@ -361,15 +366,6 @@ export function prepareClaudeRun(input: ExecuteClaudeSessionInput, configuration
 
 		const commitEnv = yield* readCommitAttributionEnvironment({ sessionId, workingDirectory: cwd })
 		const daemonApiContext = yield* Effect.context<DaemonApi>()
-		const sandboxTaskId = session.task_id
-		const sandboxTask = sandboxTaskId
-			? yield* adaptTaskSandbox(() =>
-					waitForTaskSandbox(
-						(id) => currentCollections.tasks.toArray.find((task) => task.id === id),
-						sandboxTaskId,
-					),
-				)
-			: null
 		const sandbox = sessionSandbox(sandboxTask)
 		// Held until the run's scope closes; null keeps the host's own gh login and env untouched.
 		const githubEnv = yield* readGithubCredentialEnvironment({
@@ -430,10 +426,10 @@ export function prepareClaudeRun(input: ExecuteClaudeSessionInput, configuration
 								),
 							),
 					})
-		const canOrchestrate = !!session.task_id && !!(session.worker_run_id || taskRecord?.project_id)
+		const canOrchestrate = canOrchestrateWorkers(taskRecord, session)
 		if (canOrchestrate) {
 			systemPromptAdditions.push(
-				'When asked to spawn a worker, use mcp__devflow__spawn_worker to create a durable project board card. ' +
+				`When asked to spawn a worker, use mcp__${DEVFLOW_MCP_SERVER}__${SPAWN_WORKER_TOOL_NAME} to create a durable project board card. ` +
 					'Report the worker ID returned by the tool. If the tool is unavailable or fails, report that to the user. ' +
 					'The built-in Agent tool runs a subagent inside this task and cannot create a board worker.',
 			)
@@ -457,7 +453,7 @@ export function prepareClaudeRun(input: ExecuteClaudeSessionInput, configuration
 			? createBrowserMcpServer(browser, { taskId: session.task_id, sessionId, screenshots }, runInDaemon)
 			: null
 		const mcpServers: NonNullable<BuildClaudeQueryOptionsInput['mcpServers']> = {}
-		if (appServer) mcpServers.devflow = appServer
+		if (appServer) mcpServers[DEVFLOW_MCP_SERVER] = appServer
 		if (browserServer) mcpServers.browser = browserServer
 		const postToolUseHooks: NonNullable<
 			NonNullable<ReturnType<typeof buildClaudeQueryOptions>['hooks']>['PostToolUse']

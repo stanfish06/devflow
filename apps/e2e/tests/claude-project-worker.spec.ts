@@ -35,28 +35,21 @@ test('an ordinary Claude project task spawns a separate durable worker card', as
 			const result = parts.find((part) => part.type === 'tool_result')
 			const text = parts.map((part) => part.text ?? '').join('\n')
 			const id = randomUUID()
-			let block: { type: 'tool_use'; id: string; name: string; input: object } | { type: 'text'; text: string }
 			if (result) {
 				if (result.is_error) throw new Error('spawn_worker returned a tool error')
 				const value = typeof result.content === 'string' ? result.content : result.content?.[0]?.text
 				const receipt = JSON.parse(value ?? '{}') as { workerId?: string }
 				if (!receipt.workerId) throw new Error('spawn_worker returned no workerId')
 				workerId = receipt.workerId
-				block = { type: 'text', text: 'Created worker ' + workerId }
-			} else if (text.includes(prompt)) {
-				if (!body.tools?.some((t) => t.name === spawn))
-					throw new Error('The task model did not receive ' + spawn)
-				block = {
-					type: 'tool_use',
-					id: 'toolu_' + id,
-					name: spawn,
-					input: { key: 'fixture-review', prompt: childPrompt },
-				}
-			} else {
-				if (text.includes(childPrompt)) childReceivedAssignment = true
-				block = { type: 'text', text: 'Fixture review complete.' }
+				// Hold both turns open so the API cannot schedule a next-step model call on completion.
+				return
 			}
-			const toolCall = block.type === 'tool_use'
+			if (text.includes(childPrompt)) {
+				childReceivedAssignment = true
+				return
+			}
+			if (!text.includes(prompt)) throw new Error('Unexpected Claude fixture request')
+			if (!body.tools?.some((t) => t.name === spawn)) throw new Error('The task model did not receive ' + spawn)
 			const events = [
 				{
 					type: 'message_start',
@@ -74,20 +67,20 @@ test('an ordinary Claude project task spawns a separate durable worker card', as
 				{
 					type: 'content_block_start',
 					index: 0,
-					content_block: toolCall ? { ...block, input: {} } : { type: 'text', text: '' },
+					content_block: { type: 'tool_use', id: 'toolu_' + id, name: spawn, input: {} },
 				},
 				{
 					type: 'content_block_delta',
 					index: 0,
-					delta:
-						block.type === 'tool_use'
-							? { type: 'input_json_delta', partial_json: JSON.stringify(block.input) }
-							: { type: 'text_delta', text: block.text },
+					delta: {
+						type: 'input_json_delta',
+						partial_json: JSON.stringify({ key: 'fixture-review', prompt: childPrompt }),
+					},
 				},
 				{ type: 'content_block_stop', index: 0 },
 				{
 					type: 'message_delta',
-					delta: { stop_reason: toolCall ? 'tool_use' : 'end_turn', stop_sequence: null },
+					delta: { stop_reason: 'tool_use', stop_sequence: null },
 					usage: { output_tokens: 8 },
 				},
 				{ type: 'message_stop' },
@@ -125,10 +118,7 @@ test('an ordinary Claude project task spawns a separate durable worker card', as
 				const child = page.locator(`[data-task-id="${workerId}"]`)
 				await expect(child).toBeVisible()
 				await expect(child.locator('[data-worker-state]')).toHaveAttribute('data-worker-state', 'running')
-				await expect(child.locator('[data-worker-agent]')).toHaveAttribute(
-					'data-worker-agent',
-					'ready_for_input',
-				)
+				await expect(child.locator('[data-worker-agent]')).toHaveAttribute('data-worker-agent', 'running')
 				await testInfo.attach('parent-and-worker', { body: await page.screenshot(), contentType: 'image/png' })
 			},
 			{ prompt, anthropicPort: (server.address() as AddressInfo).port },
