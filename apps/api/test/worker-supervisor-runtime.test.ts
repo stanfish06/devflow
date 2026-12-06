@@ -1,5 +1,6 @@
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
 import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -34,6 +35,80 @@ test('workerd reopens a task alarm and enforces its saved recovery cooldown afte
 		await rm(directory, { recursive: true, force: true })
 	}
 }, 15_000)
+
+test.each(['api', 'watcher'] as const)(
+	'the workerd process owns its directory through loss of its %s',
+	async (crash) => {
+		const directory = await mkdtemp(join(tmpdir(), 'devflow-owner-'))
+		const id = randomUUID()
+		const runtimeModule = new URL('../src/devflow/worker-supervisor-runtime.ts', import.meta.url).href
+		const fixture = spawn(
+			'bun',
+			[
+				'-e',
+				`
+		import { startWorkerRuntime } from ${JSON.stringify(runtimeModule)}
+		const [directory, id] = process.argv.slice(-2)
+		const runtime = await startWorkerRuntime(directory, async () => 'inactive')
+		await runtime.appendJournal(id, {sessionId:id, eventId:id, eventType:'message', role:'user', content:'saved'})
+		console.log('ready')
+		process.stdin.resume().on('end', async () => { await runtime.stop(); process.exit(0) })
+	`,
+				directory,
+				id,
+			],
+			{ stdio: ['pipe', 'pipe', 'inherit'] },
+		)
+		const exit = once(fixture, 'exit')
+		let restarted: Awaited<ReturnType<typeof startWorkerRuntime>> | undefined
+		try {
+			await Promise.race([
+				once(fixture.stdout, 'data'),
+				exit.then(() => {
+					throw new Error('Fixture exited before readiness')
+				}),
+			])
+			if (crash === 'watcher') {
+				// Select only the watch process under this fixture's actual workerd child.
+				const result = spawnSync('ps', ['-axo', 'pid=,ppid=,comm='], { encoding: 'utf8' })
+				expect(result.status).toBe(0)
+				const rows = result.stdout
+					.trim()
+					.split('\n')
+					.map((line) => line.trim().split(/\s+/))
+				const runtimes = rows.filter(
+					([, ppid, command]) => Number(ppid) === fixture.pid && command?.endsWith('workerd'),
+				)
+				expect(runtimes).toHaveLength(1)
+				const watchers = rows.filter(
+					([, ppid, command]) => ppid === runtimes[0]?.[0] && /python/i.test(command ?? ''),
+				)
+				expect(watchers).toHaveLength(1)
+				process.kill(Number(watchers[0]![0]), 'SIGKILL')
+				await expect(startWorkerRuntime(directory, async () => 'inactive')).rejects.toThrow(
+					'Worker supervisor process exited',
+				)
+				fixture.stdin.end()
+			} else {
+				fixture.kill('SIGKILL')
+			}
+			await exit
+			await vi.waitFor(
+				async () => {
+					restarted = await startWorkerRuntime(directory, async () => 'inactive')
+				},
+				{ timeout: 8000, interval: 200 },
+			)
+			expect((await restarted!.readJournal(id)).map(({ event }) => event.content)).toEqual(['saved'])
+		} finally {
+			fixture.stdin.end()
+			await restarted?.stop()
+			await exit
+			await rm(directory, { recursive: true, force: true })
+		}
+	},
+	20_000,
+)
 
 test('a newer enrollment survives an in-flight inactive reply', async () => {
 	const dir = await mkdtemp(join(tmpdir(), 'devflow-worker-reenroll-'))

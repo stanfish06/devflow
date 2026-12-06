@@ -22,6 +22,7 @@ RUN bun install --frozen-lockfile --production --filter @devflow/api
 
 # Stage 3: Final runtime image
 FROM node:24-slim AS runner
+RUN apt-get update && apt-get install -y --no-install-recommends python3-minimal && rm -rf /var/lib/apt/lists/*
 WORKDIR /usr/src/app/apps/api
 RUN groupadd --system --gid 1001 nodejs && useradd --system --create-home --uid 1001 hono
 

@@ -132,7 +132,7 @@ export async function startWorkerRuntime(
 		}
 	})
 	const binary = (createRequire(import.meta.url)('workerd') as { default: string }).default
-	const host = fileURLToPath(new URL('./worker-supervisor-host.mjs', import.meta.url))
+	const host = fileURLToPath(new URL('./worker-supervisor-exec.py', import.meta.url))
 	const [source, scripts] = await Promise.all([
 		readFile(new URL('./worker-supervisor-job.js', import.meta.url), 'utf8'),
 		readFile(new URL('./worker-supervisor-scripts.js', import.meta.url), 'utf8'),
@@ -171,7 +171,8 @@ const config :Workerd.Config = (
 	const configName = 'supervisor-' + randomBytes(16).toString('hex') + '.capnp'
 	try {
 		await writeFile(join(directory, configName), config, { mode: 0o600, flag: 'wx' })
-		const child = spawn(process.execPath, [host, binary, 'serve', configName, '--control-fd=1'], {
+		const child = spawn('python3', [host, binary, 'serve', configName, '--control-fd=1'], {
+			detached: true,
 			cwd: directory,
 			stdio: ['pipe', 'pipe', 'inherit'],
 		})
@@ -183,6 +184,16 @@ const config :Workerd.Config = (
 				resolve()
 			})
 		})
+		async function stop() {
+			child.stdin.end()
+			child.kill('SIGTERM')
+			const deadline = setTimeout(() => child.kill('SIGKILL'), 2_000)
+			try {
+				await exited
+			} finally {
+				clearTimeout(deadline)
+			}
+		}
 		const lines = createInterface({ input: child.stdout })
 		const ready = new Promise<number>((resolve, reject) => {
 			child.once('error', reject)
@@ -296,14 +307,10 @@ const config :Workerd.Config = (
 				async setScriptMode(taskId: string, mode: 'running' | 'paused' | 'killed') {
 					await request(taskId, '/script-mode', 'POST', JSON.stringify({ mode }))
 				},
-				async stop() {
-					child.stdin.end()
-					await exited
-				},
+				stop,
 			}
 		} catch (error) {
-			child.stdin.end()
-			await exited
+			await stop()
 			throw error
 		} finally {
 			timeout.abort()

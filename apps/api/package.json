@@ -8,7 +8,7 @@
     "./test-factory": "./test/test-factory.ts"
   },
   "scripts": {
-    "build": "bun build ./src/index.ts --outdir ./dist --target node --format esm --sourcemap=linked --minify --entry-naming '[name].mjs' && cp src/devflow/worker-supervisor-job.js src/devflow/worker-supervisor-scripts.js src/devflow/worker-supervisor-host.mjs dist/",
+    "build": "bun build ./src/index.ts --outdir ./dist --target node --format esm --sourcemap=linked --minify --entry-naming '[name].mjs' && cp src/devflow/worker-supervisor-job.js src/devflow/worker-supervisor-scripts.js src/devflow/worker-supervisor-host.mjs src/devflow/worker-supervisor-exec.py dist/",
     "dev": "bun --bun --env-file=../../.env run --watch src/index.ts",
     "dev:node-proxy": "bun --bun --env-file=../../.env run --watch src/index.ts",
     "build:macos": "bun run build",

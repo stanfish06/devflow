@@ -1,23 +1,9 @@
-// Tie workerd to the API's stdin pipe so an abrupt API exit also releases the SQLite directory.
+// Stop a script attempt when its API releases the stdin pipe.
 import { spawn } from 'node:child_process'
 import { unlinkSync, rmdirSync } from 'node:fs'
 import { basename, join } from 'node:path'
-import { createRequire } from 'node:module'
 
 const attempt = process.env.DEVFLOW_SCRIPT_ATTEMPT === '1'
-// Hold a filesystem lock until workerd exits. SQLite releases it automatically on process loss.
-let owner
-if (!attempt) {
-	const require = createRequire(import.meta.url)
-	const Database = process.versions.bun ? require('bun:sqlite').Database : require('node:sqlite').DatabaseSync
-	owner = new Database(join(process.cwd(), '.supervisor-owner.sqlite'))
-	try {
-		owner.exec('PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE')
-	} catch (error) {
-		console.error('Cannot acquire the worker state directory for this supervisor:', error.message)
-		process.exit(1)
-	}
-}
 const [binary, ...args] = process.argv.slice(2)
 // Apply the data-segment limit before workerd starts; the submitted code never runs in the API process.
 const runtime =
@@ -49,7 +35,6 @@ runtime.on('error', (error) => {
 	process.exit(1)
 })
 runtime.on('exit', (code, signal) => {
-	owner?.close()
 	clearTimeout(escalation)
 	if (process.env.DEVFLOW_SCRIPT_ATTEMPT === '1' && basename(process.cwd()).startsWith('devflow-script-')) {
 		// The API's finally block cannot run after SIGKILL; remove this attempt's own files.
