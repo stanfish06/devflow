@@ -183,6 +183,7 @@ import { syncV2TaskWorkspaceSetupForHostContract } from './api/sync/v2/task-work
 import { syncV2TasksContract } from './api/sync/v2/tasks'
 import { upsertTaskUserSettingsContract } from './api/task-user-settings/upsert'
 import { archiveTaskContract } from './api/tasks/archive'
+import { controlWorkerContract } from './api/tasks/controlWorker'
 import { createTaskContract } from './api/tasks/create'
 import { createTaskDraftContract } from './api/tasks/createDraft'
 import { deleteTaskContract } from './api/tasks/delete'
@@ -250,6 +251,8 @@ import { syncDaemonSessionsContract } from './daemon/sync/sessions'
 import { syncDaemonTaskWorkspaceSetupForHostContract } from './daemon/sync/task-workspace-setup-for-host'
 import { syncDaemonTasksContract } from './daemon/sync/tasks'
 import { setGithubIdentityContract } from './daemon/users/set-github-identity'
+import { orchestrateWorkersContract } from './daemon/workers/orchestrate'
+import { workerRecoveryContextContract } from './daemon/workers/recovery-context'
 import { updateDaemonWorkspaceSetupContract } from './daemon/workspace-setup/update'
 
 // Assemble the contract router in hierarchical structure
@@ -377,6 +380,7 @@ export const ApiContract = {
 		create: createTaskContract,
 		createDraft: createTaskDraftContract,
 		launchDraft: launchTaskDraftContract,
+		controlWorker: controlWorkerContract,
 		saveDraft: saveTaskDraftContract,
 		update: updateTaskContract,
 		reassignOwner: reassignTaskOwnerContract,
@@ -577,6 +581,7 @@ export const ApiContract = {
 }
 
 export const DaemonApiContract = {
+	workers: { orchestrate: orchestrateWorkersContract, recoveryContext: workerRecoveryContextContract },
 	hosts: {
 		heartbeat: heartbeatContract,
 		shutdown: shutdownContract,

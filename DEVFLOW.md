@@ -31,6 +31,55 @@ Other commands:
 | `bun run devflow vm [ls \| shell <name> \| stop <name> \| rm <name>]` | list the agent VMs, open a shell in one, stop or delete one |
 | `bun run devflow clean [--yes] [--force] [--days N] [--no-gh]` | show, then with `--yes` free, disk: worktrees (and VMs) of archived, done or merged tasks, `node_modules` of worktrees idle `N` days (default 7), logs older than 14 days. Worktrees with uncommitted or unpushed work or a running session are kept (`--force` drops the first two) |
 
+## Project workers
+
+In the minimalist sidebar, open a project's menu and choose **New worker**. You can also choose **Board → New worker** and select a project. Enter a prompt such as “Update PR #42 to address the review comments.” Select the agent, host, permissions and GitHub account as you would for a project task. **Start worker** opens its card on the board. The adjacent menu lets you **Save as draft** and start it later.
+
+The card shows the worker and its primary agent separately. Open it to read the conversation or respond to an approval. **Pause worker** requests an interrupt. After the agent acknowledges it, **Resume worker** continues the assignment on the same board card. **Kill worker** requests cancellation and permanently disables supervision for that worker. Its task, conversation and worktree remain available for inspection.
+
+Each started worker has its own SQLite database at `$DEVFLOW_HOME/workers/<stack>/state/devflow-supervised-task-v1/<object>.sqlite`. The default `DEVFLOW_HOME` is `~/.devflow`. The API remembers the directory for each PostgreSQL database across listener-port changes. The workerd process holds an exclusive lock on its stack directory. The API uses Python 3 on Linux and macOS to pass that lock through process startup and to stop workerd when the API exits. The Nix shell and API image include Python 3.
+
+In SQLite, `worker_identity` holds the board task ID. `worker_journal` and `worker_journal_chunks` hold the assignment, agent messages, tool calls and reported results. Bash results include the call ID, output and exit information supplied by the provider. Codex supplies combined output. Claude can supply separate stdout and stderr. The supervisor uses workerd’s internal `_cf_KV` storage for its task ID, enrollment, retry budget and recovery receipt. A job saves its own progress through `job.commit`.
+
+PostgreSQL holds the board card and agent status. Its `worker_journal_events` table retains reported provider payloads alongside committed board events so the supervisor can deliver them to SQLite and rebuild the journal. A recovery turn combines the journal with the full pending instruction, including messages the user queued together.
+
+For a container deployment, mount a named volume at `/home/hono/.devflow/workers` and reattach it when replacing the API. If an older container wrote journals into its own filesystem, stop it and copy that directory into the volume before starting its replacement. If an upgrade changes the database login or API port before a mapping exists, set `DEVFLOW_WORKER_STATE_DIR` to the existing stack directory.
+
+From the DevFlow checkout, pass the task ID from the card URL to print the SQLite file path and its ordered journal. The command opens the database read-only and works while the API is offline.
+
+```sh
+bun run scripts/inspect-worker.ts <board-task-uuid>
+```
+
+The `worker_transcript` SQLite view reassembles large payloads. Its `tool_call_id` and `tool_result_for_id` columns match commands to results.
+
+On recovery, the host reopens the native conversation when available. If the transcript is missing, the runner starts a new native conversation on the same DevFlow session using the original assignment and recent journal entries. The recovery prompt reserves space for the latest completed tool and its input. SQLite retains the reported payload. Results that exceed the daemon’s request limit carry a truncation marker. A native command can begin before its notification is saved. After a crash the agent must inspect the worktree or remote operation before retrying work with an unknown outcome. A completed turn stays idle.
+
+### Delegate from a task agent
+
+Start a project task and ask, for example, “Spawn a worker to resolve issue #42. When it has a draft PR, ask it to update the tests.” Claude and Codex can create a child worker, send it follow-up prompts, and list or inspect their workers. Each child gets a board card in the same project. Once a job is accepted by the child, pausing or killing the parent leaves that job under the child’s controls. Start a fresh Codex task to use these tools if its native thread predates the upgrade.
+
+For checkpointed work, the agent can call `devflow_run_worker_script` with a JavaScript module and JSON input. Omitting the worker ID runs the job on the current task. The module runs in a separate workerd process with access to its checkpoint and input. Repository files and network services are available through the project agent according to its permissions. A script can record its next position and a corresponding output in one transaction:
+
+```js
+export default async function (job) {
+  for (let n = (job.checkpoint?.n ?? 0) + 1; n <= job.input.target; n++) {
+    await job.commit({ n }, n)
+  }
+  return job.checkpoint
+}
+```
+
+After an interruption, say **resume**. The agent can use `devflow_list_workers` and `devflow_inspect_worker` to discover the job ID, read the last committed state and page through its outputs. By default an interrupted script pauses when its lease expires. The agent calls `devflow_resume_worker_script` to run the module again with that state. A script submitted with `onInterrupt: "retry"` requeues automatically. An operation between checkpoints can run again. Use the same request key when retrying a submission or child prompt.
+
+The per-worker SQLite database stores job definitions, lease attempts and current state in `worker_script_jobs`. Each row of `worker_script_checkpoints` contains a job ID, version, state and optional output. PostgreSQL’s `worker_orchestration_commands` records the parent task, request key, target and job or prompt ID. It retains a pending script until the supervisor confirms delivery to SQLite.
+
+On an existing installation, run `bun install` and `bun run devflow setup` before starting the updated stack. With the stack running, exercise the board controls and native recovery with local fixtures:
+
+```sh
+DEVFLOW_E2E_BROWSER_CHANNEL=chromium PLAYWRIGHT_BROWSERS_PATH="${DEVFLOW_HOME:-$HOME/.devflow}/browsers" bun run devflow e2e project-workers.spec.ts project-worker-journal.spec.ts project-worker-orchestration.spec.ts
+```
+
 ## Agent VMs
 
 A project whose agents need Docker (or a whole OS) can run them in Lima VMs: Settings → Projects →

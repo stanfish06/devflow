@@ -21,6 +21,8 @@ export const processOpenClaudeSdkSession = Effect.fn('claude.process_open_sdk_se
 
 	yield* observeLiveSessionControls({
 		sessionId,
+		workerRunId: input.prepared.session.worker_run_id,
+		workerObservesStops: input.prepared.worker,
 		collections,
 		sdkSession: input.sdkSession,
 		interruptState: input.prepared.interruptState,
@@ -34,6 +36,7 @@ export const processOpenClaudeSdkSession = Effect.fn('claude.process_open_sdk_se
 
 	yield* processClaudeEvents({
 		session: input.prepared.session,
+		recoverWorkerTranscriptId: input.prepared.recoverWorkerTranscriptId,
 		sdkSession: input.sdkSession,
 		interruptState: input.prepared.interruptState,
 		onResult,

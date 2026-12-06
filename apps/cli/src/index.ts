@@ -2,7 +2,7 @@
 process.env.NODE_USE_SYSTEM_CA ??= '1'
 
 import 'zod/compile'
-import { Command } from 'commander'
+import { Command, Option } from 'commander'
 
 import { registerApiCommand } from './api'
 import { automationRunCommand } from './commands/automation-run'
@@ -44,7 +44,7 @@ const automation = program.command('automation').description('Run bounded task a
 automation
 	.command('run')
 	.description('Prepare and run one Cloud-visible session in the current checkout')
-	.requiredOption('--pat <value>', 'devflow personal access token')
+	.addOption(new Option('--pat <value>', 'devflow personal access token').env('DEVFLOW_PAT').makeOptionMandatory())
 	.option('--ensure-task <slug>', 'Use an active task by slug, creating it when absent')
 	.option('--use-task <id-or-slug>', 'Use an existing task by ID or slug')
 	.option('--task-name <name>', 'Task name required when ensuring a task')
@@ -60,6 +60,8 @@ automation
 	.option('--inactivity <duration>', 'Inactivity window, for example 2m', '2m')
 	.option('--on-failure <mode>', 'Failure mode: inactivity or stop', 'inactivity')
 	.action(async (options) => {
+		// Commander has captured the token. Child agents inherit the process environment.
+		delete process.env.DEVFLOW_PAT
 		const envName = getEnv()
 		const envConfig = resolveEnvironmentConfig(envName)
 		const exitCode = await automationRunCommand(envName, envConfig, options)

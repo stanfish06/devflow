@@ -295,6 +295,14 @@ function ProjectMenu({ group }: { group: ProjectGroup }) {
 				{projectId ? (
 					<>
 						<MenuItem
+							label="New worker"
+							onSelect={() => {
+								setOpen(false)
+								closeSidebarOnNarrow()
+								void navigate({ to: '/', search: { project: projectId, worker: true } })
+							}}
+						/>
+						<MenuItem
 							label="Edit project"
 							onSelect={() => {
 								setOpen(false)

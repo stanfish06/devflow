@@ -1,7 +1,10 @@
 import { approvals } from '@devflow/db/tables/approvals'
 import { onlineHosts } from '@devflow/db/tables/online-hosts'
+import { projects } from '@devflow/db/tables/projects'
 import { DAEMON_ACTIVE_SESSION_STATUSES, sessions } from '@devflow/db/tables/sessions'
-import { and, asc, eq, inArray, lt, or } from 'drizzle-orm'
+import { tasks } from '@devflow/db/tables/tasks'
+import { workspaces } from '@devflow/db/tables/workspaces'
+import { and, asc, eq, exists, inArray, lt, notExists, or } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 
 export const STALE_DAEMON_AFTER_MS = 120_000
@@ -89,6 +92,52 @@ export async function sweepStaleDaemonBatch(db: Database, cutoff: bigint): Promi
 		}
 
 		const now = BigInt(Date.now())
+		// A worker can reopen a lost conversation when its host returns. Approval and usage waits need operator input.
+		await tx
+			.update(sessions)
+			.set({
+				status: 'lost',
+				error_message: 'Worker host timed out. Waiting for it to reconnect.',
+				updated_at: now,
+			})
+			.where(
+				and(
+					sessionFilter,
+					inArray(sessions.status, ['launching', 'running', 'resuming']),
+					exists(
+						tx
+							.select({ id: tasks.id })
+							.from(tasks)
+							.innerJoin(projects, eq(projects.id, tasks.project_id))
+							.innerJoin(workspaces, eq(workspaces.id, tasks.workspace_id))
+							.where(
+								and(
+									eq(tasks.id, sessions.task_id),
+									eq(tasks.organization_id, sessions.organization_id),
+									eq(tasks.worker_state, 'running'),
+									eq(tasks.worker_session_id, sessions.id),
+									eq(tasks.archived, false),
+									eq(projects.archived, false),
+									eq(projects.organization_id, tasks.organization_id),
+									or(
+										eq(projects.private, false),
+										eq(projects.resource_owner_user_id, tasks.resource_owner_user_id),
+									),
+									eq(workspaces.organization_id, tasks.organization_id),
+									eq(workspaces.project_id, projects.id),
+									eq(workspaces.resource_owner_user_id, tasks.resource_owner_user_id),
+									eq(workspaces.archived, false),
+								),
+							),
+					),
+					notExists(
+						tx
+							.select({ id: approvals.id })
+							.from(approvals)
+							.where(and(eq(approvals.session_id, sessions.id), eq(approvals.status, 'pending'))),
+					),
+				),
+			)
 		const failedSessions = await tx
 			.update(sessions)
 			.set({

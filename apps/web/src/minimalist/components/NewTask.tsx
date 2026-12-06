@@ -31,6 +31,7 @@ import { DraftMark } from '@/minimalist/components/TaskItem'
 import { TASK_STATUS_META } from '@/minimalist/components/TaskStatusIcon'
 import { WiredTaskNavigation } from '@/minimalist/components/WiredTaskNavigation'
 import { withAttachments } from '@/minimalist/lib/attachments'
+import { useStoredTarget } from '@/minimalist/lib/comment-drafts'
 import {
 	DAEMON_START_COMMAND,
 	useHosts,
@@ -51,6 +52,7 @@ import {
 	resolveGithubAccount,
 	useGithubAccounts,
 } from '@/minimalist/lib/github-accounts'
+import type { StartTaskInput } from '@/minimalist/lib/launch'
 import {
 	defaultTarget,
 	ensureRepositorySources,
@@ -85,6 +87,7 @@ import { useWorkingHost } from '@/minimalist/lib/use-working-host'
 import { useApi } from '@/orpc/client'
 
 type NewTaskProps = {
+	worker?: boolean
 	existingTaskId?: string
 	projectId?: string
 	directory?: string
@@ -123,6 +126,7 @@ function LaunchPage({
 	projectId,
 	directory,
 	hostId: requestedHostId,
+	worker,
 	status,
 	mode,
 	existing,
@@ -136,16 +140,30 @@ function LaunchPage({
 	const { recent } = useTaskTree()
 	/** A new session in a task, as opposed to a task that hasn't launched yet. */
 	const inTask = mode === 'session'
+	const [openedWorkerDraft] = useState(() => mode === 'draft' && existing.task?.worker_state === 'draft')
+	const durableWorker = mode === 'new' ? Boolean(worker) : openedWorkerDraft
 	// A draft opens with what it saved, read once: later syncs of the row never overwrite the editor.
 	const [opened] = useState(() => (mode === 'draft' && existing.task ? fromDraftLaunch(existing.task) : null))
-	const [ids] = useState(() => ({
-		taskId: mode === 'draft' && existing.task ? existing.task.id : uuidv7(),
-		sessionId: uuidv7(),
-		eventId: uuidv7(),
-	}))
+	const [pendingWorker, setPendingWorker] = useStoredTarget<StartTaskInput['ids']>(
+		`devflow:worker-launch:${existingTaskId ?? projectId ?? 'board'}`,
+	)
+	const [ids] = useState(() => {
+		if (
+			durableWorker &&
+			typeof pendingWorker?.taskId === 'string' &&
+			typeof pendingWorker?.sessionId === 'string' &&
+			typeof pendingWorker?.eventId === 'string'
+		)
+			return pendingWorker
+		return {
+			taskId: mode === 'draft' && existing.task ? existing.task.id : uuidv7(),
+			sessionId: uuidv7(),
+			eventId: uuidv7(),
+		}
+	})
 	const form = useLaunchForm({
 		seed: opened?.seed ?? null,
-		textKey: newTaskDraftKey(existingTaskId),
+		textKey: durableWorker ? `new-worker:${projectId ?? 'board'}` : newTaskDraftKey(existingTaskId),
 		hostId: requestedHostId,
 		uploads: { taskId: inTask && existingTaskId ? existingTaskId : ids.taskId, existing: inTask },
 	})
@@ -233,7 +251,7 @@ function LaunchPage({
 	const effectiveTarget =
 		picked ??
 		requested ??
-		(awaitingProject || mode === 'draft'
+		(awaitingProject || mode === 'draft' || durableWorker
 			? null
 			: defaultTarget({ latest: recent[0], directory: directories[0], project: projects.data?.[0] }))
 	const targetProject =
@@ -243,7 +261,10 @@ function LaunchPage({
 	// The account a new task pushes as: the one you pick here, else the project's default, else yours.
 	// Only a pick is sent, so an untouched task keeps following the defaults if they change later.
 	const githubAccounts = useGithubAccounts()
-	const [accountPick, setAccountPick] = useState<{ pick: GithubAccountPick } | null>(null)
+	const [accountPick, setAccountPick] = useState<{ pick: GithubAccountPick } | null>(() => {
+		const saved = opened?.seed.githubAccountId
+		return saved === undefined ? null : { pick: saved }
+	})
 	const projectDefaultId =
 		effectiveTarget?.kind === 'project' ? githubAccounts.projectDefaults[effectiveTarget.projectId] : undefined
 	const account = resolveGithubAccount({
@@ -253,7 +274,12 @@ function LaunchPage({
 		defaultAccountId: githubAccounts.defaultAccountId,
 	})
 	// Without any accounts there is nothing to choose but each host's own login, as before.
-	const showAccount = !existingTaskId && (githubAccounts.accounts.length > 0 || accountPick !== null)
+	const missingWorkerAccount = durableWorker && typeof accountPick?.pick === 'string' && account.source !== 'task'
+	let accountLabel = githubAccountLabel(account)
+	if (missingWorkerAccount)
+		accountLabel = githubAccounts.isReady ? 'Unavailable GitHub account' : 'Saved GitHub account'
+	const showAccount =
+		(!existingTaskId || durableWorker) && (githubAccounts.accounts.length > 0 || accountPick !== null)
 	const workspace: LoadedTarget | null =
 		effectiveTarget?.kind === 'directory'
 			? effectiveTarget
@@ -295,6 +321,7 @@ function LaunchPage({
 		mode === 'draft'
 			? draftStartBlocker({ hostId: form.hostId, target: form.target }, hosts, projects.data)
 			: launchBlocker({ host, needsTarget: !inTask, target: effectiveTarget })
+	if (durableWorker && effectiveTarget?.kind !== 'project') blocker = 'Choose a project for this worker'
 	if (opened?.error) blocker = opened.error
 	else if (!hostsReady || awaitingProject) blocker = 'Loading…'
 	else if (existingTaskId && !existing.isReady) blocker = 'Loading task…'
@@ -315,23 +342,29 @@ function LaunchPage({
 	// target by id, so it still saves while its project loads or after it's gone, and the settings
 	// picked for it, which Start then fits to what the host can run.
 	const snapshotTarget = mode === 'draft' ? form.target : effectiveTarget && draftTarget(effectiveTarget)
-	const snapshot = snapshotTarget
-		? toDraftLaunch({
-				text: form.text,
-				target: snapshotTarget,
-				hostId: host?.host.host_id ?? form.hostId ?? '',
-				settings: mode === 'draft' ? form.settings : settings,
-				taskSize: form.taskSize,
-				smallAutoAdvance: form.smallAutoAdvance,
-				vmScope: form.vmScope,
-				...form.vmSizing,
-				attachments: attachments.metadata,
-			})
-		: null
+	const snapshot =
+		snapshotTarget && (!durableWorker || snapshotTarget.kind === 'project')
+			? toDraftLaunch({
+					durableWorker,
+					githubAccountId: accountPick?.pick,
+					text: form.text,
+					target: snapshotTarget,
+					hostId: host?.host.host_id ?? form.hostId ?? '',
+					settings: mode === 'draft' ? form.settings : settings,
+					taskSize: durableWorker ? 'unknown' : form.taskSize,
+					smallAutoAdvance: durableWorker ? false : form.smallAutoAdvance,
+					vmScope: form.vmScope,
+					...form.vmSizing,
+					attachments: attachments.metadata,
+				})
+			: null
+	let submitLabel = 'Start'
+	if (inTask) submitLabel = 'Start session'
+	else if (durableWorker) submitLabel = 'Start worker'
 	const hasContent = Boolean(form.text.trim() || attachments.metadata.length > 0 || (ticket && !inTask))
 	// A snapshot from a newer version opens blank: saving would overwrite what it can't read.
 	const autosave = useDraftAutosave(
-		mode === 'draft' && existing.task && !opened?.error ? ids.taskId : null,
+		mode === 'draft' && existing.task?.is_draft && !opened?.error ? ids.taskId : null,
 		snapshot,
 		{ ticket, status: existing.task?.status ?? 'todo' },
 	)
@@ -343,7 +376,10 @@ function LaunchPage({
 		const hostId = host.host.host_id
 		try {
 			// The row holds exactly what launches, and no save is left to land on a started task.
-			if (mode === 'draft') await autosave.flush()
+			if (mode === 'draft') {
+				const saved = await autosave.flush()
+				if (durableWorker && !saved) throw new Error('Could not save the worker draft')
+			}
 			if (inTask && existingTaskId && existing.task) {
 				if (existingProjectId && hostId !== latestExisting?.host_id)
 					await ensureRepositorySources(api, existingProjectId, hostId)
@@ -367,6 +403,8 @@ function LaunchPage({
 			if (!workspace || !snapshot) throw new Error('project not loaded')
 			// A draft starts in place, with what's on screen, and keeps its column; a new task takes
 			// the column it was created from, and the account picked for it.
+			// Keep the request IDs if the server commits but the browser loses the reply.
+			if (durableWorker) setPendingWorker(ids)
 			await startTask(
 				api,
 				launchInput({
@@ -378,11 +416,12 @@ function LaunchPage({
 					githubAccount: mode === 'new' ? { id: pickOf(account), explicit: accountPick !== null } : undefined,
 				}),
 			)
+			if (durableWorker) setPendingWorker(null)
 			if (mode === 'new') {
 				rememberSettings(settings)
 				form.setText('')
 			}
-			void navigate({ to: '/tasks/$taskId', params: { taskId: ids.taskId } })
+			void navigate(durableWorker ? { to: '/board' } : { to: '/tasks/$taskId', params: { taskId: ids.taskId } })
 		} catch (error) {
 			showToast(launchError(error))
 		} finally {
@@ -391,31 +430,36 @@ function LaunchPage({
 		}
 	}
 
+	const saveNewDraft = async (draft: NonNullable<typeof snapshot>) => {
+		const saved = await api.tasks.saveDraft(
+			draftSaveInput({ taskId: ids.taskId, snapshot: draft, ticket, status: status ?? 'todo' }),
+			{ context: { silent: true } },
+		)
+		if (saved.result !== 'saved') throw new Error('This draft id is already taken')
+		return saved
+	}
+
 	/** Creates the ticket in its column without starting anything; Start comes later, from the board or here. */
 	const saveAsDraft = async () => {
 		if (!hasContent || launchLock.current || attachments.blocked) return
 		if (!snapshot) {
-			showToast(
-				!hostsReady || awaitingProject
-					? 'Still loading. Save the draft again in a moment.'
-					: 'Choose a project or directory for the draft.',
-			)
+			let message = durableWorker
+				? 'Choose a project for this worker.'
+				: 'Choose a project or directory for the draft.'
+			if (!hostsReady || awaitingProject) message = 'Still loading. Save the draft again in a moment.'
+			showToast(message)
 			return
 		}
 		launchLock.current = true
 		setLaunching(true)
 		try {
-			const saved = await api.tasks.saveDraft(
-				// From the plain new-task page a draft is queued work: Todo.
-				draftSaveInput({ taskId: ids.taskId, snapshot, ticket, status: status ?? 'todo' }),
-				{ context: { silent: true } },
-			)
-			if (saved.result !== 'saved') throw new Error('This draft id is already taken')
+			const saved = await saveNewDraft(snapshot)
+			if (durableWorker) setPendingWorker(null)
 			// Wait for the row, so the board shows the card and the draft opens straight away.
 			await confirmTx.tasks(saved.transactionId).catch(() => null)
 			form.setText('')
 			// From a column's +, back to the board; otherwise, to the draft.
-			void navigate(status ? { to: '/board' } : { to: '/', search: { task: ids.taskId } })
+			void navigate(status || durableWorker ? { to: '/board' } : { to: '/', search: { task: ids.taskId } })
 		} catch {
 			showToast('Could not save the draft. Your prompt is still in the composer.')
 		} finally {
@@ -504,16 +548,16 @@ function LaunchPage({
 				<button
 					type="button"
 					ref={accountAnchor}
-					aria-label={`GitHub account: ${githubAccountLabel(account)}`}
-					title={accountTitle(account)}
+					aria-label={`GitHub account: ${accountLabel}`}
+					title={missingWorkerAccount ? `Saved account ${accountPick?.pick}` : accountTitle(account)}
 					onClick={() => setMenu('account')}
 				>
-					{account.account === 'host' ? (
+					{missingWorkerAccount ? null : account.account === 'host' ? (
 						<House className="i sm" strokeWidth={1.6} />
 					) : (
 						<Avatar name={account.account.login} size={14} />
 					)}
-					{githubAccountLabel(account)}
+					{accountLabel}
 					<ChevronDown className="i sm" />
 				</button>
 			) : null}
@@ -524,7 +568,7 @@ function LaunchPage({
 				</span>
 			) : null}
 			{ticket && !inTask ? <IssueChip ticket={ticket} onRemove={() => form.setTicket(null)} /> : null}
-			{inTask ? null : (
+			{inTask || durableWorker ? null : (
 				<TaskSizePicker
 					size={form.taskSize}
 					onPick={form.setTaskSize}
@@ -534,7 +578,7 @@ function LaunchPage({
 			)}
 			{!inTask && targetProject?.sandbox === 'vm' ? (
 				<VmScopePicker
-					scope={form.vmScope ?? defaultVmScope(form.taskSize)}
+					scope={form.vmScope ?? defaultVmScope(durableWorker ? 'unknown' : form.taskSize)}
 					picked={form.vmScope !== null}
 					sizing={form.vmSizing}
 					onPick={(scope) => {
@@ -579,6 +623,10 @@ function LaunchPage({
 				<div className="hero">
 					<h1>New session in {targetName ?? 'this task'}</h1>
 				</div>
+			) : durableWorker ? (
+				<div className="hero">
+					<h1>{targetName ? `Worker in ${targetName}` : 'New worker'}</h1>
+				</div>
 			) : (
 				<Hero name={targetName} onPickTarget={() => setMenu('target')} />
 			)}
@@ -601,7 +649,7 @@ function LaunchPage({
 					disabled={launching}
 					submitDisabled={Boolean(blocker)}
 					attachments={attachments}
-					submitLabel={inTask ? 'Start session' : 'Start'}
+					submitLabel={submitLabel}
 					settings={settings}
 					onSettingsChange={form.setSettings}
 					catalog={catalog}
@@ -623,6 +671,7 @@ function LaunchPage({
 				onClose={() => setMenu(null)}
 				host={host}
 				target={effectiveTarget}
+				projectsOnly={durableWorker}
 				onPick={(next) => {
 					// A VM pick belongs to the project it was made for.
 					form.setVmScope(null)
@@ -647,7 +696,7 @@ function LaunchPage({
 				anchor={accountAnchor}
 				open={menu === 'account'}
 				onClose={() => setMenu(null)}
-				value={pickOf(account)}
+				value={accountPick ? accountPick.pick : pickOf(account)}
 				projectDefaultId={projectDefaultId}
 				hostName={host?.name}
 				onPick={(pick) => setAccountPick({ pick })}

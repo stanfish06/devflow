@@ -24,6 +24,10 @@ import {
 	UpdateDiffCommentsInputSchema,
 } from '../../shared/devflow-tools'
 import type { ToolsApi } from '../../shared/devflow-tools/executors'
+import type { DispatchWorkerAction } from '../../shared/devflow-tools/worker-tools'
+import { createClaudeWorkerTools } from './worker-tools'
+
+export const DEVFLOW_MCP_SERVER = 'devflow'
 
 export interface McpToolsApi extends ToolsApi {
 	readonly runDiffCommentEffect: <A>(effect: Effect.Effect<A, DaemonTaskCapabilityError, DaemonApi>) => Promise<A>
@@ -93,7 +97,7 @@ export function createClaudeDiffCommentTools(orpc: McpToolsApi, taskId: string) 
  */
 export function createMcpServer(
 	orpc: McpToolsApi,
-	options: { taskId: string | null; enableLibraryResearcher: boolean },
+	options: { taskId: string | null; enableLibraryResearcher: boolean; dispatchWorker?: DispatchWorkerAction },
 ): ReturnType<typeof createSdkMcpServer> | null {
 	const { taskId, enableLibraryResearcher } = options
 
@@ -160,7 +164,11 @@ export function createMcpServer(
 	const commentTools = taskId ? [...artifactCommentTools, ...createClaudeDiffCommentTools(orpc, taskId)] : []
 
 	// Build tools array based on what's enabled
-	const tools: Array<(typeof commentTools)[number] | typeof libraryResearcherTool> = [...commentTools]
+	const workerTools = taskId && options.dispatchWorker ? createClaudeWorkerTools(options.dispatchWorker) : []
+	const tools: Array<(typeof commentTools)[number] | (typeof workerTools)[number] | typeof libraryResearcherTool> = [
+		...commentTools,
+		...workerTools,
+	]
 	if (enableLibraryResearcher) tools.unshift(libraryResearcherTool)
 
 	const toolNames = tools.map((t) => t.name)
@@ -183,7 +191,7 @@ export function createMcpServer(
 
 	logger.info({ toolNames }, '[MCP] Creating devflow MCP server with tools')
 	return createSdkMcpServer({
-		name: 'devflow',
+		name: DEVFLOW_MCP_SERVER,
 		tools,
 	})
 }

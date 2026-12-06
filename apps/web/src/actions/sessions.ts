@@ -146,6 +146,8 @@ const SESSION_INSERT_DEFAULTS = {
 	is_compacting: false,
 	summary: null,
 	coding_agent_session_id: null,
+	worker_run_id: null,
+	worker_recovery_run_id: null,
 	total_cost_usd: null,
 	model_usage: null,
 	resolved_model: null,

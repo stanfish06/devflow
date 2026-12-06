@@ -48,6 +48,7 @@
           packages = [
             pkgs.bun
             pkgs.nodejs_24
+            pkgs.python3
             pkgs.caddy
             pkgs.git
             pkgs.gh

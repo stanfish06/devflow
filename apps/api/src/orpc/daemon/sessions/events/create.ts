@@ -1,10 +1,16 @@
 import { conversationEvents } from '@devflow/db/tables/conversation-events'
 import { type SessionStatus, sessions } from '@devflow/db/tables/sessions'
+import { tasks } from '@devflow/db/tables/tasks'
+import { workerJournalEvents } from '@devflow/db/tables/worker-journal-events'
 import { and, eq, sql } from 'drizzle-orm'
 import type { PgUpdateSetSource } from 'drizzle-orm/pg-core'
+import { uuidv7 } from 'uuidv7'
 
 import { getTxId } from '../../../../db/get-tx-id'
 import { canWriteTaskForSession } from '../../../../db/task-auth'
+import { workerBlocksSession } from '../../../../devflow/worker-control'
+import { deliverWorkerJournal } from '../../../../devflow/worker-journal'
+import { checkWorkerRun, workerRunFinished } from '../../../../devflow/worker-run'
 import { stripNullBytes } from '../../../../lib/strip-null-bytes'
 import logger from '../../../../logger'
 import { daemonBase } from '../../../base'
@@ -56,15 +62,19 @@ export const createEventProcedure = daemonBase.sessions.events.create.handler(as
 			const [session] = await tx
 				.select({
 					id: sessions.id,
+					status: sessions.status,
 					task_id: sessions.task_id,
 					created_by: sessions.created_by,
 					resource_owner_user_id: sessions.resource_owner_user_id,
 					host_id: sessions.host_id,
+					workerSessionId: tasks.worker_session_id,
+					worker_run_id: sessions.worker_run_id,
 				})
 				.from(sessions)
+				.leftJoin(tasks, eq(tasks.id, sessions.task_id))
 				.where(and(eq(sessions.id, input.sessionId), eq(sessions.organization_id, organizationId)))
 				.limit(1)
-				.for('no key update')
+				.for('no key update', { of: sessions })
 
 			if (!session) {
 				throw errors.NOT_FOUND()
@@ -80,6 +90,10 @@ export const createEventProcedure = daemonBase.sessions.events.create.handler(as
 			if (!canWrite) {
 				throw errors.FORBIDDEN()
 			}
+			if (session.workerSessionId === session.id) checkWorkerRun(session.worker_run_id, context.headers)
+
+			const eventId = input.eventId ?? uuidv7()
+			const journalTaskId = session.workerSessionId === session.id ? session.task_id : null
 
 			// Insert the event.
 			//
@@ -98,7 +112,7 @@ export const createEventProcedure = daemonBase.sessions.events.create.handler(as
 			const [event] = await tx
 				.insert(conversationEvents)
 				.values({
-					id: input.eventId,
+					id: eventId,
 					session_id: input.sessionId,
 					organization_id: context.auth.organizationId,
 					resource_owner_user_id: session.resource_owner_user_id,
@@ -142,8 +156,16 @@ export const createEventProcedure = daemonBase.sessions.events.create.handler(as
 					taskId: session.task_id,
 					resourceOwnerUserId: session.resource_owner_user_id,
 					duplicate: true,
+					journalTaskId,
 				}
 			}
+
+			if (journalTaskId)
+				await tx.insert(workerJournalEvents).values({
+					event_id: eventId,
+					session_id: session.id,
+					payload: JSON.stringify({ ...input, eventId }),
+				})
 
 			// Build session update fields. Re-read num_events inside the tx so the increment uses the
 			// freshest value; a missing row (e.g. a concurrent delete) is a real error, not a silent crash.
@@ -162,7 +184,12 @@ export const createEventProcedure = daemonBase.sessions.events.create.handler(as
 				last_activity_at: BigInt(Date.now()),
 				num_events: nextNumEvents,
 			}
-			if (provesActiveExecution(input.eventType, input.role)) {
+			if (
+				provesActiveExecution(input.eventType, input.role) &&
+				!workerRunFinished(session.worker_run_id, session.status) &&
+				EVENT_REPAIRABLE_SESSION_STATUSES.includes(session.status) &&
+				!(await workerBlocksSession(tx, session.task_id, session.id))
+			) {
 				sessionUpdateFields.status = sql<SessionStatus>`CASE
 						WHEN ${sessions.status} IN (${sql.join(
 							EVENT_REPAIRABLE_SESSION_STATUSES.map((status) => sql`${status}`),
@@ -221,9 +248,16 @@ export const createEventProcedure = daemonBase.sessions.events.create.handler(as
 				taskId: session.task_id,
 				resourceOwnerUserId: session.resource_owner_user_id,
 				duplicate: false,
+				journalTaskId,
 			}
 		})
 
+		if (txResult.journalTaskId) {
+			// A committed event stays deliverable while workerd is down; the supervisor retries it.
+			await deliverWorkerJournal(db, txResult.journalTaskId, input.sessionId).catch((error) =>
+				logger.warn({ error, sessionId: input.sessionId }, 'Worker journal delivery deferred'),
+			)
+		}
 		return {
 			eventId: txResult.eventId,
 			transactionId: txResult.txid,

@@ -160,6 +160,8 @@ export type StartTaskInput = {
 	workflow: ResolvedTaskWorkflow
 	/** A small task: labeled as implementation, and asked to offer describe-pr when it's done. */
 	directImplementation?: boolean
+	/** Keep the operator's issue or PR reference as the title across worker restarts. */
+	durableWorker?: boolean
 	/**
 	 * Board status, written in the create transaction: a board column's for a new task. Omitted, a
 	 * new task starts in progress and a promoted draft keeps its column.
@@ -204,7 +206,7 @@ export async function startTask(api: ApiClient, input: StartTaskInput): Promise<
 	const firstSession = {
 		id: ids.sessionId,
 		eventId: ids.eventId,
-		title: phase?.title ?? null,
+		title: input.durableWorker ? name : (phase?.title ?? null),
 		text: phase?.prompt ?? text,
 		hostId: input.hostId,
 		...launchFields(input.settings),
@@ -238,12 +240,13 @@ export async function startTask(api: ApiClient, input: StartTaskInput): Promise<
 				sessionId: ids.sessionId,
 				eventId: ids.eventId,
 				projectId: target.project.id,
+				durableWorker: input.durableWorker || undefined,
 				vmScope: input.vmScope,
 				vmCpus: input.vmCpus,
 				vmMemoryGiB: input.vmMemoryGiB,
 				repositories,
 				defaultRepositoryIdentity: repositories.find((repository) => repository.default)?.repositoryIdentity,
-				firstSession,
+				firstSession: input.durableWorker ? { ...firstSession, intent: 'unknown' } : firstSession,
 			},
 			{ context: { silent: true } },
 		)
@@ -259,7 +262,7 @@ export async function startTask(api: ApiClient, input: StartTaskInput): Promise<
 			{ context: { silent: true } },
 		)
 	}
-	if (ticket) return
+	if (ticket || input.durableWorker) return
 	void api.ai
 		.generateTitle({ text })
 		.then(({ title }) => (title.trim() ? api.tasks.update({ taskId: ids.taskId, name: title.trim() }) : null))

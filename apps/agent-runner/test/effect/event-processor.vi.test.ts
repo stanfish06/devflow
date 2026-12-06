@@ -35,6 +35,7 @@ const mockOrpc = {
 }
 
 import { createInterruptState } from '../../src/agents/shared/interrupt-state.service'
+import { transformClaudeContentBlock } from '../../src/effects/services/claude-sessions/event-transformations'
 import { ClaudeSdkError } from '../../src/effects/services/claude-sessions/sdk/claude-sdk-error'
 import type { ClaudeSdkSession } from '../../src/effects/services/claude-sessions/sdk/claude-sdk-session.service'
 import { processClaudeEvents } from '../../src/effects/services/claude-sessions/workflows/process-events'
@@ -68,6 +69,7 @@ async function processEventsWithTestStreamProducer(
 	orpc: SessionORPCClient,
 	closeInputStream?: () => void,
 	interruptState?: InterruptStateService,
+	recoverWorkerTranscriptId?: string,
 ) {
 	const TestWriterLive = Layer.succeed(DurableStreamWriter, {
 		sessionId: session.id,
@@ -97,6 +99,7 @@ async function processEventsWithTestStreamProducer(
 				yield* processClaudeEvents({
 					session,
 					sdkSession,
+					recoverWorkerTranscriptId,
 					closeInputOnResult: closeInputStream !== undefined,
 					interruptState: interruptState ?? (yield* Effect.promise(createInterruptState)),
 				})
@@ -120,6 +123,95 @@ describe('processClaudeEvents', () => {
 			success: true,
 			transactionId: `mock-txid-${Date.now()}`,
 		}))
+	})
+
+	test('signals journal recovery only for the missing worker transcript before execution', async () => {
+		const id = 'worker-native-session'
+		const missing = {
+			type: 'result',
+			subtype: 'error_during_execution',
+			errors: [`No conversation found with session ID: ${id}`],
+		}
+		const run = (events: Parameters<typeof createMockEventIterator>[0], recoveryId?: string) =>
+			processEventsWithTestStreamProducer(
+				createMockEventIterator(events),
+				createTestSession(),
+				mockOrpc as unknown as SessionORPCClient,
+				undefined,
+				undefined,
+				recoveryId,
+			)
+		await expect(run([missing], id)).rejects.toMatchObject({ _tag: 'MissingWorkerTranscript' })
+		expect(mockSessionsUpdate).not.toHaveBeenCalled()
+		await run([missing])
+		await run([{ ...missing, errors: ['Invalid API key'] }], id)
+		await run([{ type: 'system', subtype: 'init', session_id: id, model: 'local' }, missing], id)
+		expect(
+			mockSessionsUpdate.mock.calls.filter(([input]) => (input as { status: string }).status === 'failed'),
+		).toHaveLength(3)
+	})
+
+	test('retains native Bash channels, failure and stable event IDs when the SDK replays a call', async () => {
+		const events = createMockEventIterator([
+			{ type: 'system', subtype: 'init', session_id: 'native', model: 'local' },
+			{
+				type: 'assistant',
+				message: {
+					role: 'assistant',
+					content: [{ type: 'tool_use', id: 'call-1', name: 'Bash', input: { command: 'cat missing' } }],
+				},
+			},
+			{
+				type: 'user',
+				tool_use_result: { stdout: '', stderr: 'file missing', interrupted: false },
+				message: {
+					role: 'user',
+					content: [{ type: 'tool_result', tool_use_id: 'call-1', content: 'file missing', is_error: true }],
+				},
+			},
+		])
+		const session = createTestSession()
+		await processEventsWithTestStreamProducer(events, session, mockOrpc as unknown as SessionORPCClient)
+		await processEventsWithTestStreamProducer(events, session, mockOrpc as unknown as SessionORPCClient)
+		const messages = mockSessionsEventsCreate.mock.calls.map(([input]) => input)
+		expect(messages[0]).toMatchObject({ toolCallId: 'call-1', toolInputJson: { command: 'cat missing' } })
+		expect(messages[1]).toMatchObject({
+			toolResultForId: 'call-1',
+			toolResultContent: 'file missing',
+			toolResultDetails: { status: 'failed', stdout: '', stderrRange: [0, 12] },
+		})
+		expect(messages[0]?.eventId).not.toBe(messages[1]?.eventId)
+		expect(messages.slice(2)).toEqual(messages.slice(0, 2))
+	})
+
+	test('retains a bounded display preview when the rendered tool output alone exceeds the request limit', () => {
+		const text = 'い\n'.repeat(2_400_000)
+		const event = transformClaudeContentBlock({
+			sessionId: 's',
+			codingAgentSessionId: 'a',
+			role: 'user',
+			content: { type: 'tool_result', tool_use_id: 'call', content: text },
+		})
+		expect(Buffer.byteLength(JSON.stringify(event))).toBeLessThan(10 * 1024 * 1024)
+		expect(event?.toolResultContent).toContain(`Original length: ${Buffer.byteLength(text)} bytes.`)
+	})
+
+	test('sends large overlapping Bash output once and bounds escaped native-only bytes', () => {
+		const stdout = '✨'.repeat(2_000_000)
+		const content = 'prefix' + stdout
+		const stderr = '\0'.repeat(2_000_000)
+		const event = transformClaudeContentBlock({
+			sessionId: crypto.randomUUID(),
+			codingAgentSessionId: 'native',
+			role: 'user',
+			content: { type: 'tool_result', tool_use_id: 'call', content },
+			nativeToolResult: { stdout, stderr },
+		})
+		expect(event?.toolResultContent).toBe(content)
+		expect(event?.toolResultDetails?.stdoutRange).toEqual([6, content.length])
+		expect(event?.toolResultDetails?.stdout).toBeUndefined()
+		expect(event?.toolResultDetails?.stderrOriginalBytes).toBe(Buffer.byteLength(stderr))
+		expect(Buffer.byteLength(JSON.stringify(event))).toBeLessThan(10 * 1024 * 1024)
 	})
 
 	test('releases an idle publication worker when the SDK output fails', async () => {

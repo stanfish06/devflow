@@ -5,6 +5,7 @@ import { and, eq, sql } from 'drizzle-orm'
 
 import { checkHostModelSettings } from '../../../db/check-host-model-settings'
 import { getTxId } from '../../../db/get-tx-id'
+import { workerBlocksSession } from '../../../devflow/worker-control'
 import { tryEnsureSessionStreamHydrated } from '../../../effects/services/durable-streams/streams'
 import {
 	getSessionAccessControlLevelForClassicProcedure,
@@ -73,6 +74,9 @@ export const continueSessionProcedure = apiBaseOrgRequired.sessions.continue.han
 					throw errors.FORBIDDEN({ data: { message: 'Write permission required on session' } })
 				}
 
+				if (await workerBlocksSession(tx, session.task_id, sessionId)) {
+					throw errors.BAD_REQUEST({ data: { message: 'The worker has stopped. Use its board controls.' } })
+				}
 				// Codex continues on its selected model. Other classic callers historically default to opus.
 				const effectiveModel = model ?? (session.provider === 'codex' ? session.model : 'opus')
 				const effectiveEffort = effort !== undefined ? effort : session.effort

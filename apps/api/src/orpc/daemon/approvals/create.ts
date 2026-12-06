@@ -1,9 +1,12 @@
 import { approvals } from '@devflow/db/tables/approvals'
 import { sessions } from '@devflow/db/tables/sessions'
+import { ORPCError } from '@orpc/server'
 import { and, eq } from 'drizzle-orm'
 
 import { getTxId } from '../../../db/get-tx-id'
 import { canWriteTaskForSession } from '../../../db/task-auth'
+import { workerBlocksSession } from '../../../devflow/worker-control'
+import { checkWorkerRun } from '../../../devflow/worker-run'
 import { stripNullBytes } from '../../../lib/strip-null-bytes'
 import logger from '../../../logger'
 import { daemonBase } from '../../base'
@@ -36,6 +39,8 @@ export const createApprovalProcedure = daemonBase.approvals.create.handler(async
 					created_by: sessions.created_by,
 					resource_owner_user_id: sessions.resource_owner_user_id,
 					host_id: sessions.host_id,
+					status: sessions.status,
+					workerRunId: sessions.worker_run_id,
 				})
 				.from(sessions)
 				.where(and(eq(sessions.id, sessionId), eq(sessions.organization_id, organizationId)))
@@ -57,6 +62,9 @@ export const createApprovalProcedure = daemonBase.approvals.create.handler(async
 				throw errors.FORBIDDEN()
 			}
 
+			checkWorkerRun(session.workerRunId, context.headers)
+			if (session.status === 'lost' || (await workerBlocksSession(tx, session.task_id, sessionId)))
+				throw new ORPCError('CONFLICT', { message: 'This session no longer accepts approvals.' })
 			// 2. Create the approval record using auth context values
 			const [approval] = await tx
 				.insert(approvals)

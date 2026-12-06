@@ -8,6 +8,7 @@ import type { SessionChangeMessage } from '@/collections/types'
 import { closeCodexAppServer } from '@/devflow/codex-app-server'
 import { ClaudeSessions } from '@/effects/services/claude-sessions/claude-sessions.service'
 import logger from '@/logger'
+import { workerRunContext } from '@/orpc/worker-run'
 
 /**
  * Determine if we should treat an event as a session continuation
@@ -33,8 +34,14 @@ export function continuationKindFor(change: SessionChangeMessage): SessionContin
  * Handler for when a session should be continued.
  * Receives DaemonServices via dependency injection from subscriptions.ts.
  */
-export async function handleContinueSession(change: SessionChangeMessage, services: DaemonServices) {
-	const session = change.value
+export function handleContinueSession(change: SessionChangeMessage, services: DaemonServices) {
+	return workerRunContext.run(change.value.worker_run_id ?? change.value.id, () =>
+		handleContinueSessionRun(change, services),
+	)
+}
+
+async function handleContinueSessionRun(change: SessionChangeMessage, services: DaemonServices) {
+	let session = change.value
 	if (services.automationTargetSessionId !== undefined && session.id !== services.automationTargetSessionId) return
 
 	// Parse the agent against the set the daemon can actually run. Anything outside it — opencode
@@ -53,7 +60,27 @@ export async function handleContinueSession(change: SessionChangeMessage, servic
 	}
 
 	// Claude resumes through its provider session ID; Codex starts a new thread when none is stored.
-	if (launchableAgent.data === 'claude' && !session.coding_agent_session_id) {
+	const worker =
+		!!session.worker_run_id ||
+		(!!session.task_id && services.collections.tasks.get(session.task_id)?.worker_session_id === session.id)
+	const journalRequested =
+		session.worker_recovery_run_id != null && session.worker_recovery_run_id === session.worker_run_id
+	if (worker && (!session.coding_agent_session_id || journalRequested)) {
+		try {
+			const { prompt } = await services.orpc.workers.recoveryContext({ sessionId: session.id })
+			session = { ...session, prompt }
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error)
+			await services.orpc.sessions.update({
+				sessionId: session.id,
+				status: 'failed',
+				errorReason: 'start_failed',
+				errorMessage: 'Could not recover worker context: ' + message,
+			})
+			return
+		}
+	}
+	if (!worker && launchableAgent.data === 'claude' && !session.coding_agent_session_id) {
 		logger.error(`Unable to continue session ${session.id} - no coding_agent_session_id is available`)
 		await services.orpc.sessions.update({
 			sessionId: session.id,
@@ -91,7 +118,7 @@ export async function handleContinueSession(change: SessionChangeMessage, servic
 		return
 	}
 
-	if (launchableAgent.data === 'claude') {
+	if (launchableAgent.data === 'claude' && !worker) {
 		const outcome = await services.daemonRuntime.runPromise(
 			Effect.gen(function* () {
 				const claudeSessions = yield* ClaudeSessions

@@ -3,6 +3,7 @@ import { Server } from 'node:http'
 
 import { serve } from '@hono/node-server'
 
+import { startWorkerSupervisor } from './devflow/worker-supervisor'
 import { appRuntime } from './effects/app-runtime'
 import { logger } from './logger'
 
@@ -24,6 +25,7 @@ async function main(): Promise<void> {
 		throw new Error(`Expected http.Server but got ${server.constructor.name}`)
 	}
 	server.keepAliveTimeout = 0
+	const stopWorkerSupervisor = startWorkerSupervisor()
 
 	let shuttingDown = false
 	const shutdown = async () => {
@@ -31,7 +33,11 @@ async function main(): Promise<void> {
 		shuttingDown = true
 		let failed = false
 		await new Promise<void>((resolve) => {
+			// Long-lived RPC streams can outlast the drain deadline. Close their sockets before stopping workerd.
+			const deadline = setTimeout(() => server.closeAllConnections(), 5_000)
+			deadline.unref()
 			server.close((error) => {
+				clearTimeout(deadline)
 				if (error) {
 					failed = true
 					console.error(error)
@@ -39,6 +45,7 @@ async function main(): Promise<void> {
 				resolve()
 			})
 		})
+		await stopWorkerSupervisor()
 		await appRuntime.dispose()
 		if (failed) process.exitCode = 1
 	}

@@ -1,10 +1,13 @@
+import { projects } from '@devflow/db/tables/projects'
 import { taskOrganizationAcl } from '@devflow/db/tables/task-organization-acl'
 import { tasks } from '@devflow/db/tables/tasks'
-import { and, eq } from 'drizzle-orm'
+import { and, eq, isNull } from 'drizzle-orm'
 import { Effect } from 'effect'
 
 import { getTxId } from '../../../db/get-tx-id'
 import { resolveOrgDefaultTaskShareLevel } from '../../../db/organization-settings'
+import { lockTaskId } from '../../../db/task-id-lock'
+import { projectReadableByActor } from '../../../effects/project-workspace/project-authorization'
 import { mapPostgresErrorToResponse } from '../../../effects/services/postgres/error-mapping'
 import { PostgresDb } from '../../../effects/services/postgres/postgres-db.service'
 import { effectOrpcBaseOrganizationRequired } from '../../effect-base'
@@ -21,6 +24,31 @@ export const saveTaskDraftProcedure = effectOrpcBaseOrganizationRequired.tasks.s
 	return yield* postgres
 		.transaction((tx) =>
 			Effect.gen(function* () {
+				const worker = !!(input.durableWorker || input.draftLaunch.durableWorker)
+				const projectId =
+					worker && input.draftLaunch.target.kind === 'project' ? input.draftLaunch.target.projectId : null
+				if (worker) {
+					if (!projectId)
+						return yield* Effect.fail(
+							errors.BAD_REQUEST({ data: { message: 'A worker requires a project' } }),
+						)
+					const [project] = yield* tx.query(
+						tx.client
+							.select({ id: projects.id })
+							.from(projects)
+							.where(
+								and(
+									eq(projects.id, projectId),
+									projectReadableByActor({ organizationId, userId }),
+									eq(projects.archived, false),
+								),
+							)
+							.for('share'),
+					)
+					if (!project) return yield* Effect.fail(errors.NOT_FOUND())
+				}
+				const snapshot = worker ? { ...input.draftLaunch, durableWorker: true } : input.draftLaunch
+				yield* lockTaskId(tx, input.id)
 				const [task] = yield* tx.query(
 					tx.client
 						.insert(tasks)
@@ -46,7 +74,9 @@ export const saveTaskDraftProcedure = effectOrpcBaseOrganizationRequired.tasks.s
 							auto_advance_worktree_to_implementation: input.autoAdvanceWorktreeToImplementation,
 							auto_advance_implementation_to_pr: input.autoAdvanceImplementationToPr,
 							status: input.status,
-							draft_launch: input.draftLaunch,
+							draft_launch: snapshot,
+							project_id: projectId,
+							worker_state: worker ? 'draft' : null,
 							drafted_at: updatedAt,
 							is_draft: true,
 						})
@@ -70,7 +100,9 @@ export const saveTaskDraftProcedure = effectOrpcBaseOrganizationRequired.tasks.s
 								auto_advance_worktree_to_implementation: input.autoAdvanceWorktreeToImplementation,
 								auto_advance_implementation_to_pr: input.autoAdvanceImplementationToPr,
 								status: input.status,
-								draft_launch: input.draftLaunch,
+								draft_launch: snapshot,
+								project_id: projectId,
+								worker_state: worker ? 'draft' : null,
 								// drafted_at keeps the first save.
 								updated_at: updatedAt,
 							},
@@ -79,6 +111,7 @@ export const saveTaskDraftProcedure = effectOrpcBaseOrganizationRequired.tasks.s
 								eq(tasks.resource_owner_user_id, userId),
 								eq(tasks.is_draft, true),
 								eq(tasks.archived, false),
+								worker ? undefined : isNull(tasks.worker_state),
 							),
 						})
 						.returning(),

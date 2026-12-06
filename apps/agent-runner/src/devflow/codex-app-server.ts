@@ -11,13 +11,14 @@
  * Mapping to devflow's conversation events:
  *   agentMessage -> assistant message; reasoning -> thinking; commandExecution -> `bash` tool call
  *   and result; fileChange -> `apply_patch` call and result per file; mcpToolCall -> `mcp__s__t`;
- *   dynamicToolCall of a task browser tool -> `mcp__browser__<tool>`, as Claude names it.
+ *   dynamicToolCall -> `mcp__browser__<tool>` or `mcp__devflow__<tool>`, as Claude names it.
  * With the user's agentBrowserEnabled experiment, a task's new thread gets the task browser as
  * dynamic tools (browser/codex-adapter.ts); their `item/tool/call` requests run without approval.
  * A commandExecution whose output shows GitHub refusing the session's account stops the turn, and
  * the session fails with the reason the API gives (see GithubCredentials.reportRejection).
  * The Codex thread id is stored as the session's coding_agent_session_id and resumed from there.
  */
+
 import type { ChildProcess } from 'node:child_process'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -29,16 +30,20 @@ import { stripVTControlCharacters } from 'node:util'
 
 import { requestedRpiSkill } from '@devflow/schemas/effect/session/rpi-skill-request'
 import { isSessionStatusAwaitingLaunch } from '@devflow/schemas/effect/session/session-status'
+import { eventUuid } from '@devflow/session-sdk-sessions'
 import { Effect } from 'effect'
+import { uuidv7 } from 'uuidv7'
 
 import { getWorkflowRoutingContext } from '@/agents/claudecode/hooks/workflow-routing-hook'
 import { handleInterruptOutcome, subscribeToSessionInterrupt } from '@/agents/claudecode/interrupts'
+import { callWorkerTool, canOrchestrateWorkers } from '@/agents/shared/devflow-tools/worker-tools'
 import type { ForkMeta, SessionContext, SessionExecutor, SessionForExecution } from '@/agents/shared/run-session'
 import type { BrowserToolContext } from '@/browser/browser-tools'
 import {
 	codexToolFailure,
 	isCodexBrowserTool,
 	recordedBrowserToolCall,
+	recordedDynamicToolCall,
 	runCodexBrowserTool,
 	toDynamicTools,
 } from '@/browser/codex-adapter'
@@ -65,7 +70,10 @@ import { syncShellCreatedArtifacts } from '@/lib/artifact-sync-utils'
 import { normalizePath } from '@/lib/utils'
 import { isInGitWorktree } from '@/lib/workspace/detect-worktree'
 import logger from '@/logger'
+import { WorkerRunId, workerRunContext } from '@/orpc/worker-run'
 import { ensureRpiPluginOnDisk } from '@/plugins/ensure-plugin'
+
+import { codexWorkerTool, codexWorkerToolSpecs } from './codex-worker-tools'
 
 export function isCodexAppServerSession(session: Pick<SessionForExecution, 'provider'>): boolean {
 	return session.provider === 'codex'
@@ -180,8 +188,8 @@ export class AppServerClient {
 		})
 	}
 
-	onNotification(handler: (method: string, params: Record<string, JsonValue>) => void): void {
-		this.notificationHandler = handler
+	onNotification(generation: string, handler: (method: string, params: Record<string, JsonValue>) => void): void {
+		this.notificationHandler = (method, params) => workerRunContext.run(generation, handler, method, params)
 	}
 
 	onExit(handler: (error: Error) => void): void {
@@ -196,8 +204,11 @@ export class AppServerClient {
 		this.requestHandler = null
 	}
 
-	onRequest(handler: (method: string, params: Record<string, JsonValue>) => Promise<JsonValue>): void {
-		this.requestHandler = handler
+	onRequest(
+		generation: string,
+		handler: (method: string, params: Record<string, JsonValue>) => Promise<JsonValue>,
+	): void {
+		this.requestHandler = (method, params) => workerRunContext.run(generation, handler, method, params)
 	}
 
 	request(method: string, params: Record<string, JsonValue>): Promise<RpcMessage['result']> {
@@ -610,12 +621,15 @@ export async function executeCodexAppServer(
 	const { orpc } = services
 	const cwd = normalizePath(session.working_directory)
 	const bypass = session.permissions_mode === 'bypass'
-	const prompt = session.prompt ?? ''
+	let prompt = session.prompt ?? ''
 
 	// Codex sandboxes itself on the host; only a VM task moves it (the Docker sandbox is Claude's).
 	const sandboxTask = session.task_id
 		? await waitForTaskSandbox((id) => services.collections.tasks.get(id), session.task_id)
 		: null
+	const taskRecord = session.task_id ? services.collections.tasks.get(session.task_id) : undefined
+	const projectTools = canOrchestrateWorkers(taskRecord, session)
+	const generation = session.worker_run_id ?? session.id
 	const sandbox = sessionSandbox(sandboxTask)
 	const inVm = isVmSandbox(sandbox)
 	const continuing = resumeSessionId !== undefined
@@ -643,7 +657,22 @@ export async function executeCodexAppServer(
 	const warm = live.threadId !== null
 	let threadId = live.threadId ?? session.coding_agent_session_id ?? ''
 	const emit = (event: Omit<CreateEvent, 'sessionId' | 'codingAgentSessionId'>) =>
-		orpc.sessions.events.create({ ...event, sessionId: session.id, codingAgentSessionId: threadId } as CreateEvent)
+		orpc.sessions.events.create({
+			...event,
+			eventId:
+				event.toolCallId || event.toolResultForId
+					? eventUuid(
+							JSON.stringify([
+								session.id,
+								threadId,
+								event.eventType,
+								event.toolCallId ?? event.toolResultForId,
+							]),
+						)
+					: (event.eventId ?? uuidv7()),
+			sessionId: session.id,
+			codingAgentSessionId: threadId,
+		})
 
 	// Read before the thread starts; a resumed thread keeps the tools it started with, so a call can
 	// still arrive after the user turned the experiment off.
@@ -682,13 +711,62 @@ export async function executeCodexAppServer(
 
 	// Approvals go through devflow's approval rows, so the UI's approval card works unchanged.
 	const abort = new AbortController()
-	client.onRequest(async (method, params) => {
+	client.onRequest(generation, async (method, params) => {
 		const itemId = String(params.itemId ?? '')
 		// Every browser tool is allowed, so its calls never ask for approval.
-		if (method === 'item/tool/call' && isCodexBrowserTool(params.tool)) {
-			return callBrowserTool(params.tool, params.arguments)
+		if (method === 'item/tool/call') {
+			if (isCodexBrowserTool(params.tool)) return callBrowserTool(params.tool, params.arguments)
+			const spec = codexWorkerTool(params.tool)
+			if (spec) {
+				if (!projectTools) return codexToolFailure('Worker tools require a project task.')
+				const callId = params.callId
+				if (typeof callId !== 'string' || !callId)
+					return codexToolFailure('Worker request is missing its native call ID.')
+				const toolName = 'mcp__devflow__' + spec.name
+				// The API can commit the mutation before Codex emits item/completed. Record the retry key first.
+				await enqueue(() =>
+					emit({
+						eventType: 'tool_call',
+						role: 'assistant',
+						toolCallId: callId,
+						toolName,
+						toolInputJson: params.arguments,
+					}),
+				)
+				const result = await callWorkerTool(spec, params.arguments, async (action) => {
+					if (!bypass && action.kind !== 'list' && action.kind !== 'status') {
+						const { kind: _kind, ...toolInput } = action
+						const approval = await services.daemonRuntime.runPromise(
+							requestToolApproval({
+								sessionId: session.id,
+								toolName,
+								toolInput,
+								cwd,
+								signal: abort.signal,
+								toolUseID: callId,
+							}).pipe(Effect.provideService(WorkerRunId, generation)),
+						)
+						if (approval.behavior === 'deny') throw new Error(approval.message)
+					}
+					abort.signal.throwIfAborted()
+					return orpc.workers.orchestrate({ sessionId: session.id, action })
+				})
+				await enqueue(() =>
+					emit({
+						eventType: 'tool_result',
+						role: 'user',
+						toolResultForId: callId,
+						toolResultContent: result.text,
+					}),
+				)
+				reportedWorkerCalls.add(callId)
+				return { success: result.success, contentItems: [{ type: 'inputText', text: result.text }] }
+			}
 		}
 		if (method === 'item/commandExecution/requestApproval') {
+			// This request blocks execution. For commands without approval the native protocol supplies notifications only.
+			if (itemId && typeof params.command === 'string')
+				await recordCommand(itemId, params.command, params.cwd ?? cwd)
 			const result = await services.daemonRuntime.runPromise(
 				requestToolApproval({
 					sessionId: session.id,
@@ -697,7 +775,7 @@ export async function executeCodexAppServer(
 					cwd,
 					signal: abort.signal,
 					toolUseID: itemId,
-				}),
+				}).pipe(Effect.provideService(WorkerRunId, generation)),
 			)
 			return { decision: result.behavior === 'allow' ? 'accept' : 'decline' }
 		}
@@ -710,7 +788,7 @@ export async function executeCodexAppServer(
 					cwd,
 					signal: abort.signal,
 					toolUseID: itemId,
-				}),
+				}).pipe(Effect.provideService(WorkerRunId, generation)),
 			)
 			return { decision: result.behavior === 'allow' ? 'accept' : 'decline' }
 		}
@@ -724,54 +802,77 @@ export async function executeCodexAppServer(
 	client.onExit((error) => resolveTurn({ status: 'failed', error: { message: error.message } }))
 	// Events are written in order; a chain keeps them ordered while notifications arrive.
 	let writes = Promise.resolve()
+	let writeFailure: { cause: unknown } | undefined
 	const enqueue = (write: () => Promise<unknown>) => {
-		writes = writes.then(write).then(
+		const recorded = writes.then(write)
+		writes = recorded.then(
 			() => undefined,
-			(error: unknown) => logger.error({ sessionId: session.id, error }, 'Could not record a Codex event'),
+			(error: unknown) => {
+				writeFailure ??= { cause: error }
+				logger.error({ sessionId: session.id, error }, 'Could not record a Codex event')
+			},
 		)
+		return recorded
 	}
-	client.onNotification((method, params) => {
+	const reportedWorkerCalls = new Set<string>()
+	const startedCommands = new Map<string, Promise<unknown>>()
+	const recordCommand = (id: string, command: unknown, directory: unknown) => {
+		const existing = startedCommands.get(id)
+		if (existing) return existing
+		const write = enqueue(() =>
+			emit({
+				eventType: 'tool_call',
+				role: 'assistant',
+				toolCallId: id,
+				toolName: 'bash',
+				toolInputJson: { command, cwd: directory },
+			}),
+		)
+		startedCommands.set(id, write)
+		return write
+	}
+	client.onNotification(generation, (method, params) => {
 		if (method === 'turn/completed') {
 			resolveTurn((params.turn ?? {}) as Record<string, JsonValue>)
 			return
 		}
-		if (method !== 'item/completed') return
+		if (method !== 'item/started' && method !== 'item/completed') return
 		const item = (params.item ?? {}) as Record<string, JsonValue>
 		const id = String(item.id ?? '')
+		if (item.type === 'commandExecution') void recordCommand(id, item.command, item.cwd)
+		if (method === 'item/started') return
 		switch (item.type) {
 			case 'agentMessage':
 				if (item.text)
-					enqueue(() => emit({ eventType: 'message', role: 'assistant', content: String(item.text) }))
+					void enqueue(() => emit({ eventType: 'message', role: 'assistant', content: String(item.text) }))
 				break
 			case 'reasoning': {
 				const text = [...((item.summary as string[]) ?? []), ...((item.content as string[]) ?? [])].join('\n')
-				if (text.trim()) enqueue(() => emit({ eventType: 'thinking', role: 'assistant', content: text }))
+				if (text.trim()) void enqueue(() => emit({ eventType: 'thinking', role: 'assistant', content: text }))
 				break
 			}
 			case 'commandExecution':
-				enqueue(async () => {
-					await emit({
-						eventType: 'tool_call',
-						role: 'assistant',
-						toolCallId: id,
-						toolName: 'bash',
-						toolInputJson: { command: item.command },
-					})
-					const output = String(item.aggregatedOutput ?? '')
-					const exit =
-						item.exitCode === null || item.exitCode === undefined ? '' : `\n[exit code ${item.exitCode}]`
+				void enqueue(async () => {
+					const output = typeof item.aggregatedOutput === 'string' ? item.aggregatedOutput : ''
+					const exitCode = typeof item.exitCode === 'number' ? item.exitCode : undefined
+					const exit = exitCode === undefined ? '' : `\n[exit code ${exitCode}]`
 					await emit({
 						eventType: 'tool_result',
 						role: 'user',
 						toolResultForId: id,
 						toolResultContent: `${output}${exit}`,
+						toolResultDetails: {
+							status: typeof item.status === 'string' ? item.status : 'completed',
+							exitCode,
+							outputRange: [0, output.length],
+						},
 					})
 				})
 				// In the same ordered chain, so the turn's outcome waits for the verdict.
 				stopOnGithubRejection(textOf(item.command), textOf(item.aggregatedOutput))
 				break
 			case 'fileChange':
-				enqueue(async () => {
+				void enqueue(async () => {
 					const changes =
 						(item.changes as Array<{ path: string; diff: string; kind: { type: string } }>) ?? []
 					for (const [index, change] of changes.entries()) {
@@ -793,7 +894,7 @@ export async function executeCodexAppServer(
 				})
 				break
 			case 'mcpToolCall':
-				enqueue(async () => {
+				void enqueue(async () => {
 					await emit({
 						eventType: 'tool_call',
 						role: 'assistant',
@@ -810,9 +911,13 @@ export async function executeCodexAppServer(
 				})
 				break
 			case 'dynamicToolCall': {
-				const call = recordedBrowserToolCall(item)
+				const workerTool = codexWorkerTool(item.tool)
+				if (workerTool && reportedWorkerCalls.has(id)) break
+				const call = workerTool
+					? recordedDynamicToolCall(item, 'mcp__devflow__' + workerTool.name, 'The worker tool call failed.')
+					: recordedBrowserToolCall(item)
 				if (!call) break
-				enqueue(async () => {
+				void enqueue(async () => {
 					await emit({
 						eventType: 'tool_call',
 						role: 'assistant',
@@ -849,7 +954,7 @@ export async function executeCodexAppServer(
 		if (github.githubEnv === null) return
 		const rejection = matchGithubRejection({ command, output })
 		if (rejection === null) return
-		enqueue(async () => {
+		void enqueue(async () => {
 			const stop = await services.daemonRuntime.runPromise(
 				stopRunOnGithubRejection({ sessionId: session.id, rejection, interruptState }),
 			)
@@ -865,6 +970,7 @@ export async function executeCodexAppServer(
 		if (slot.wasCancelled()) return
 		unsubscribeInterrupt = subscribeToSessionInterrupt({
 			sessionId: session.id,
+			workerRunId: session.worker_run_id,
 			interruptState,
 			eventIterator: { interrupt: interruptTurn },
 			closeInputStream: undefined,
@@ -896,11 +1002,31 @@ export async function executeCodexAppServer(
 			if (threadId) {
 				// Codex stores a thread's dynamic tools with it and restores them here; `thread/resume`
 				// has no field to add them, so a thread started without the browser stays without it.
-				await client.request('thread/resume', { threadId, ...threadSettings, excludeTurns: true })
-			} else {
+				try {
+					await client.request('thread/resume', { threadId, ...threadSettings, excludeTurns: true })
+				} catch (error) {
+					const task = session.task_id ? services.collections.tasks.get(session.task_id) : undefined
+					if (
+						(!session.worker_run_id && task?.worker_session_id !== session.id) ||
+						!(error instanceof Error) ||
+						error.message !== `no rollout found for thread id ${threadId}`
+					)
+						throw error
+					prompt = (await orpc.workers.recoveryContext({ sessionId: session.id })).prompt
+					if (await Effect.runPromise(interruptState.wasInterrupted))
+						throw new Error('Codex worker recovery was interrupted')
+					logger.info({ sessionId: session.id, threadId }, 'Restoring Codex worker from its journal')
+					threadId = ''
+				}
+			}
+			if (!threadId) {
 				// Undefined is left out of the request.
-				const dynamicTools = browserEnabled ? toDynamicTools() : undefined
-				const started = (await client.request('thread/start', { ...threadSettings, dynamicTools })) as {
+				const dynamicTools = browserEnabled ? toDynamicTools() : []
+				if (projectTools) dynamicTools.push(...codexWorkerToolSpecs())
+				const started = (await client.request('thread/start', {
+					...threadSettings,
+					dynamicTools: dynamicTools.length ? dynamicTools : undefined,
+				})) as {
 					thread: { id: string }
 				}
 				threadId = started.thread.id
@@ -953,6 +1079,12 @@ export async function executeCodexAppServer(
 		const turn = await turnDone
 		await writes
 		if (slot.wasCancelled()) return
+		if (
+			writeFailure &&
+			(session.worker_run_id ||
+				(session.task_id && services.collections.tasks.get(session.task_id)?.worker_session_id === session.id))
+		)
+			throw writeFailure.cause
 		if (!(await Effect.runPromise(interruptState.wasInterrupted))) {
 			if (turn.status === 'failed') {
 				const message = (turn.error as { message?: string } | undefined)?.message ?? 'Codex turn failed'

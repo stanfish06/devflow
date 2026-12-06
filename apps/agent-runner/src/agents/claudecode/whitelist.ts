@@ -84,6 +84,8 @@ export function isWhitelisted(toolName: string, input: Record<string, unknown>, 
 		return false
 	}
 
+	if (toolName === 'mcp__devflow__list_workers' || toolName === 'mcp__devflow__inspect_worker') return true
+
 	// devflow comment MCP tools are whitelisted (low-risk, reversible actions)
 	if (
 		toolName === 'mcp__devflow__get_artifact_comments' ||

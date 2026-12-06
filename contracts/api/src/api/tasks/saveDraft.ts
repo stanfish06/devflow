@@ -26,9 +26,17 @@ export const SaveTaskDraftInputSchema = z
 		autoAdvanceWorktreeToImplementation: z.boolean(),
 		autoAdvanceImplementationToPr: z.boolean(),
 		status: z.enum(TASK_STATUSES).describe('The board column the draft sits in'),
+		durableWorker: z.boolean().optional(),
 		draftLaunch: DraftLaunchSchema.describe('The composer snapshot Start launches'),
 	})
 	.superRefine((input, context) => {
+		if ((input.durableWorker || input.draftLaunch.durableWorker) && input.draftLaunch.target.kind !== 'project') {
+			context.addIssue({
+				code: 'custom',
+				path: ['draftLaunch', 'target'],
+				message: 'A worker requires a project',
+			})
+		}
 		const hasConnectionId = input.githubConnectionId !== null
 		const hasRepositoryId = input.ticketRepositoryId !== null
 		const hasRepositoryFullName = input.ticketRepositoryFullName !== null

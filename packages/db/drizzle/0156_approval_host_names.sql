@@ -1,0 +1,1 @@
+ALTER TABLE "approvals" ALTER COLUMN "host_id" SET DATA TYPE text;

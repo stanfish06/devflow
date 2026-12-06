@@ -30,7 +30,7 @@ describe('approvals create: strips null bytes', () => {
 	let organizationId: string
 	let sessionId: string
 	const userId = 'user_approval_null_bytes'
-	const hostId = randomUUID()
+	const hostId = 'Local-Approval-' + randomUUID()
 
 	beforeAll(async () => {
 		const testDb = await createTestDb('approvals_create_null_bytes')

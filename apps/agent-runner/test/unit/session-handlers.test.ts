@@ -22,6 +22,7 @@ import {
 	shouldLaunchSession,
 } from '@/handlers/sessions/on-session-launch'
 import { SyncService } from '@/lib/sync-service'
+import { workerRunContext } from '@/orpc/worker-run'
 
 import { createMockDaemonServices } from '../helpers/create-mock-daemon-services'
 import { hasRealClaudeTestEnv } from '../helpers/real-claude'
@@ -574,6 +575,65 @@ describe('handleContinueSession', () => {
 			),
 		).toBe('ordinary')
 	})
+
+	test.each(['no-native', 'board-recovery', 'ordinary', 'unavailable'])(
+		'applies the authenticated recovery prompt for %s',
+		async (mode) => {
+			const { mockServices, mockSessionsUpdate } = createMockServices()
+			const run = crypto.randomUUID()
+			const requested = mode !== 'ordinary'
+			const change = makeSessionChange({
+				type: 'update',
+				value: {
+					id: crypto.randomUUID(),
+					status: 'resuming',
+					coding_agent: 'codelayer',
+					coding_agent_session_id: mode === 'no-native' ? null : 'existing-native',
+					prompt: 'original batch',
+					worker_run_id: run,
+					worker_recovery_run_id: mode === 'ordinary' ? crypto.randomUUID() : run,
+				},
+				previousValue: { status: 'ready_for_input' },
+			})
+			const seen: Array<string | undefined> = []
+			const recoveryContext = vi.fn(async () => {
+				seen.push(workerRunContext.getStore())
+				if (mode === 'unavailable') throw new Error('journal unavailable')
+				return { prompt: 'Authenticated history with full current turn' }
+			})
+			const services = {
+				...mockServices,
+				orpc: { ...mockServices.orpc, workers: { ...mockServices.orpc.workers, recoveryContext } },
+			}
+			mockSessionsUpdate.mockImplementation(async () => {
+				seen.push(workerRunContext.getStore())
+				return { success: true, transactionId: 'test' }
+			})
+			await handleContinueSession(change, services)
+			expect(recoveryContext).toHaveBeenCalledTimes(requested ? 1 : 0)
+			expect(seen.length).toBeGreaterThan(0)
+			expect(seen.every((id) => id === run)).toBe(true)
+			if (mode === 'unavailable') {
+				expect(mockSessionsUpdate).toHaveBeenCalledWith(
+					expect.objectContaining({
+						status: 'failed',
+						errorMessage: expect.stringContaining('journal unavailable'),
+					}),
+				)
+				expect(services.executors.codelayer).not.toHaveBeenCalled()
+			} else {
+				expect(services.executors.codelayer).toHaveBeenCalledWith(
+					expect.objectContaining({
+						session: expect.objectContaining({
+							prompt: requested ? 'Authenticated history with full current turn' : 'original batch',
+						}),
+					}),
+					change.value.id,
+					undefined,
+				)
+			}
+		},
+	)
 
 	test('waits for a lost Codex process to close before reporting running and delivering recovery', async () => {
 		const { mockServices, mockSessionsUpdate } = createMockServices()

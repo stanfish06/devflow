@@ -28,6 +28,8 @@ import { workspaces } from './workspaces'
 // Setup status type for bootstrap progress tracking
 export type SetupStatus = 'pending' | 'in_progress' | 'completed' | 'failed'
 export type TicketProvider = 'linear' | 'jira' | 'github'
+export const WORKER_STATES = ['draft', 'running', 'paused', 'killed'] as const
+export type WorkerState = (typeof WORKER_STATES)[number]
 export const tasks = pgTable(
 	'tasks',
 	{
@@ -73,6 +75,9 @@ export const tasks = pgTable(
 		 * validates it, and readers parse it, so a newer client's snapshot never breaks a sync.
 		 */
 		draft_launch: jsonb('draft_launch'),
+		worker_state: text().$type<WorkerState>(),
+		/** The session the worker supervises throughout its lifetime. */
+		worker_session_id: uuid(),
 		/** When the task was first saved as a draft; kept when the draft launches. */
 		drafted_at: bigint('drafted_at', { mode: 'bigint' }),
 
@@ -121,6 +126,9 @@ export const tasks = pgTable(
 		slack_notifications_muted: boolean('slack_notifications_muted').default(false).notNull(),
 	},
 	(t) => [
+		index('tasks_running_workers_idx')
+			.on(t.id)
+			.where(sql`${t.worker_state} = 'running'`),
 		index('tasks_org_resource_owner_idx').on(t.organization_id, t.resource_owner_user_id),
 		index('tasks_org_project_workspace_idx').on(t.organization_id, t.project_id, t.workspace_id),
 		unique('tasks_organization_id_id_unique').on(t.organization_id, t.id),
@@ -128,6 +136,8 @@ export const tasks = pgTable(
 )
 
 export const taskSelectSchema = createSelectSchema(tasks, {
+	worker_state: z.enum(WORKER_STATES).nullable().default(null),
+	worker_session_id: z.uuid().nullable().default(null),
 	setup_status: z.enum(['pending', 'in_progress', 'completed', 'failed']).nullable(),
 	ticket_provider: z.enum(['linear', 'jira', 'github']).nullable(),
 	workflow_type: z.enum(TASK_WORKFLOW_TYPES),

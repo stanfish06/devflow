@@ -9,6 +9,7 @@ import { setShutdownExitCode } from '@/lib/shutdown-exit-code'
 import logger from '@/logger'
 
 import { getHttpStatus, shouldRetryORPCRequest } from './retry-policy'
+import { workerRunContext } from './worker-run'
 
 const MAX_RETRIES = 5
 
@@ -27,9 +28,12 @@ export function createDaemonORPCClient(apiOrigin: string, token: string): ORPCCl
 	const rpcBaseUrl = `${apiOrigin}/rpc/daemon/v1`
 	const link = new OpenAPILink(DaemonApiContract, {
 		url: rpcBaseUrl,
-		headers: () => ({
-			'x-daemon-authorization': token,
-		}),
+		headers: () => {
+			const headers: Record<string, string> = { 'x-daemon-authorization': token }
+			const generation = workerRunContext.getStore()
+			if (generation) headers['x-devflow-worker-run'] = generation
+			return headers
+		},
 		interceptors: [
 			onError((error) => {
 				if (isDefinedError(error)) {

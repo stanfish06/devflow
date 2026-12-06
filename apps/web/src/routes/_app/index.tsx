@@ -10,6 +10,7 @@ import { NewTask } from '@/minimalist/components/NewTask'
 // `project` and `dir` preselect where the minimalist home launches, from a sidebar project's pencil.
 const indexSearchSchema = sessionsSearchSchema.extend({
 	project: z.string().optional(),
+	worker: z.literal(true).optional(),
 	dir: z.string().optional(),
 	host: z.string().optional(),
 	status: z.enum(TASK_STATUSES).optional(),
@@ -21,12 +22,13 @@ export const Route = createFileRoute('/_app/')({
 })
 
 function AppIndexRoute() {
-	const { tab, task, project, dir, host, status } = Route.useSearch()
+	const { tab, task, project, dir, host, status, worker } = Route.useSearch()
 	const minimalist = useMinimalistLayout()
 	if (minimalist)
 		return (
 			<NewTask
-				key={task ?? project ?? dir ?? 'new'}
+				key={JSON.stringify([task, project, dir, worker])}
+				worker={worker}
 				existingTaskId={task}
 				projectId={project}
 				directory={dir}

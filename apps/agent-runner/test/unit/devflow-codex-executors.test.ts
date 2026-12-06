@@ -22,6 +22,7 @@ import {
 import { type VmLease, vmManager } from '@/devflow/vm-sandbox'
 import { BrowserService } from '@/effects/services/browser/browser.service'
 import { GithubCredentials } from '@/effects/services/github-credentials/github-credentials.service'
+import { workerRunContext } from '@/orpc/worker-run'
 
 import { makeFakeBrowserService } from '../mocks/browser.mock'
 
@@ -131,7 +132,7 @@ require('node:fs').writeFileSync('launch.json', JSON.stringify({
 	}
 })
 
-function installTestAppServer(dir: string) {
+function installTestAppServer(dir: string, options: { resumeError?: string; shellCommand?: string } = {}) {
 	// Record the JSON-RPC requests and echo the user input as an assistant reply.
 	writeFileSync(
 		join(dir, 'codex'),
@@ -141,8 +142,19 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
 	if (id === undefined) return
 	require('node:fs').appendFileSync('requests.jsonl', JSON.stringify({ pid: process.pid, method, params }) + '\\n')
 	const send = (message) => console.log(JSON.stringify(message))
-	if (method === 'turn/start') {
+	if (method === 'thread/resume' && ${JSON.stringify(options.resumeError ?? '')}) {
+		send({ id, error: { code: -32600, message: ${JSON.stringify(options.resumeError ?? '')} } })
+	} else if (method === 'turn/start') {
 		send({ id, result: { turn: { id: 'turn' } } })
+		const command = ${JSON.stringify(options.shellCommand ?? '')}
+		if (command) {
+			const item = { id: 'shell-1', type: 'commandExecution', command, cwd: process.cwd() }
+			send({ method: 'item/started', params: { item } })
+			const result = require('node:child_process').spawnSync('bash', ['-c', command], { encoding: 'utf8' })
+			send({ method: 'item/completed', params: { item: { ...item, status: result.status ? 'failed' : 'completed', exitCode: result.status, aggregatedOutput: result.stdout + result.stderr } } })
+			send({ method: 'turn/completed', params: { turn: { status: 'completed' } } })
+			return
+		}
 		send({ method: 'item/completed', params: { item: { type: 'agentMessage', text: params.input.at(-1).text } } })
 		send({ method: 'turn/completed', params: { turn: { status: 'completed' } } })
 	} else {
@@ -159,6 +171,132 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', (l
 }
 
 describe('Codex conversation events', () => {
+	test.each([
+		{ error: 'no rollout found for thread id missing', worker: true, restores: true },
+		{ error: 'no rollout found for thread id missing', worker: false, restores: false },
+		{ error: 'authentication failed', worker: true, restores: false },
+		{
+			error: 'no rollout found for thread id missing',
+			worker: false,
+			generation: crypto.randomUUID(),
+			restores: true,
+		},
+		{ error: 'no rollout found for thread id missing', worker: true, paused: true, restores: false },
+	])(
+		'resumes worker $worker after "$error" only when a journal is available',
+		async ({ error, worker, restores, generation, paused }) => {
+			const dir = mkdtempSync(join(tmpdir(), 'devflow-worker-command-'))
+			try {
+				const command = 'printf hello; printf warning >&2; exit 4'
+				installTestAppServer(dir, { resumeError: error, shellCommand: command })
+				const create = vi.fn(async (_input: { eventType: string }) => ({}))
+				const prompt = 'resume'
+				const savedPrompt = 'Original assignment and journaled results from the authenticated API'
+				const interruptState = await createInterruptState()
+				const recoveryContext = vi.fn(async () => {
+					if (paused) await Effect.runPromise(interruptState.markInterrupted(null))
+					return { prompt: savedPrompt }
+				})
+				const task = { id: 'task', sandbox: 'none', worker_session_id: worker ? 'session' : null }
+				const update = vi.fn()
+				const ctx = {
+					session: {
+						id: 'session',
+						provider: 'codex',
+						task_id: 'task',
+						worker_run_id: generation,
+						working_directory: dir,
+						coding_agent_session_id: 'missing',
+						prompt,
+					},
+					interruptState,
+					services: {
+						shutdown: { isDaemonShuttingDown: () => false },
+						daemonRuntime: { runPromise: vi.fn().mockResolvedValue(null) },
+						orpc: {
+							workers: { recoveryContext },
+							sessions: {
+								update,
+								workflowSkill: async () => ({ skill: null, conversation: [] }),
+								events: { create },
+							},
+						},
+						collections: {
+							tasks: { get: () => task },
+							sessions: { subscribeChanges: () => ({ unsubscribe() {} }) },
+						},
+						syncService: { ensureTaskSync: async () => null },
+					},
+				} as unknown as SessionContext
+				const run = executeCodelayerSlot(ctx, 'session')
+				if (restores || paused) await run
+				else await expect(run).rejects.toThrow(error)
+				const requests = readJsonLines(join(dir, 'requests.jsonl'))
+				expect(requests.filter((rpc) => rpc.method === 'thread/start')).toHaveLength(restores ? 1 : 0)
+				expect(requests.filter((rpc) => rpc.method === 'turn/start')).toHaveLength(restores ? 1 : 0)
+				expect(recoveryContext).toHaveBeenCalledTimes(restores || paused ? 1 : 0)
+				if (paused) expect(update).toHaveBeenCalledWith({ sessionId: 'session', status: 'interrupted' })
+				if (generation)
+					expect(requests.find((r) => r.method === 'thread/start').params.dynamicTools).toEqual(
+						expect.arrayContaining([expect.objectContaining({ name: 'devflow_inspect_worker' })]),
+					)
+				if (restores) {
+					expect(update).toHaveBeenCalledWith({ sessionId: 'session', codingAgentSessionId: 'thread' })
+					expect(requests.find((rpc) => rpc.method === 'turn/start').params.input.at(-1).text).toBe(
+						savedPrompt,
+					)
+					expect(create.mock.calls.map(([event]) => event)).toMatchObject([
+						{
+							eventId: expect.any(String),
+							eventType: 'tool_call',
+							toolCallId: 'shell-1',
+							toolInputJson: { command, cwd: dir },
+						},
+						{
+							eventId: expect.any(String),
+							eventType: 'tool_result',
+							toolResultForId: 'shell-1',
+							toolResultContent: 'hellowarning\n[exit code 4]',
+							toolResultDetails: { status: 'failed', exitCode: 4, outputRange: [0, 12] },
+						},
+					])
+				}
+			} finally {
+				await closeCodexAppServer('session')
+				vi.unstubAllEnvs()
+				rmSync(dir, { recursive: true, force: true })
+			}
+		},
+	)
+
+	test('a native Bash side effect can precede a lost item-start notification write', async () => {
+		const dir = mkdtempSync(join(tmpdir(), 'devflow-worker-unobserved-'))
+		try {
+			installTestAppServer(dir, { shellCommand: 'printf completed > native-effect' })
+			const create = vi.fn().mockRejectedValue(new Error('journal connection lost'))
+			const task = { id: 'task', sandbox: 'none', worker_session_id: 'session' }
+			const ctx = {
+				session: { id: 'session', task_id: task.id, provider: 'codex', working_directory: dir, prompt: 'run' },
+				interruptState: await createInterruptState(),
+				services: {
+					daemonRuntime: { runPromise: vi.fn().mockResolvedValue(null) },
+					orpc: { sessions: { update: vi.fn(), events: { create } } },
+					collections: {
+						tasks: { get: () => task },
+						sessions: { subscribeChanges: () => ({ unsubscribe() {} }) },
+					},
+					syncService: { ensureTaskSync: async () => null },
+				},
+			} as unknown as SessionContext
+			await expect(executeCodelayerSlot(ctx)).rejects.toThrow('journal connection lost')
+			expect(readFileSync(join(dir, 'native-effect'), 'utf8')).toBe('completed')
+		} finally {
+			await closeCodexAppServer('session')
+			vi.unstubAllEnvs()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	})
+
 	test.each([
 		{ thread: null, sandbox: 'none', status: 'launching' },
 		{ thread: 'existing-thread', sandbox: 'none', status: 'running' },
@@ -515,7 +653,11 @@ test('Stop during artifact upload skips the remaining files and the workflow rea
  * `item/tool/call`, logs devflow's replies to tool-replies.jsonl, and reports each call as a
  * completed `dynamicToolCall` item carrying the reply, as Codex does.
  */
-function installBrowserTestAppServer(dir: string, calls: ReadonlyArray<{ tool: string; arguments: unknown }>) {
+function installBrowserTestAppServer(
+	dir: string,
+	calls: ReadonlyArray<{ tool: string; arguments: unknown }>,
+	emitMessage = false,
+) {
 	writeFileSync(
 		join(dir, 'codex'),
 		`#!/usr/bin/env node
@@ -527,7 +669,7 @@ let nextId = 1000
 const callTool = (tool, args) => new Promise((resolve) => {
 	const id = nextId++
 	waiting.set(id, resolve)
-	send({ id, method: 'item/tool/call', params: { threadId: 'thread', turnId: 'turn', callId: 'call-' + id, namespace: null, tool, arguments: args } })
+	send({ id, method: 'item/tool/call', params: { threadId: 'thread', turnId: 'turn', callId: 'call-' + (id - 1000), namespace: null, tool, arguments: args } })
 })
 require('node:readline').createInterface({ input: process.stdin }).on('line', async (line) => {
 	const message = JSON.parse(line)
@@ -537,7 +679,8 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', as
 	fs.appendFileSync('requests.jsonl', JSON.stringify({ method, params }) + '\\n')
 	if (method !== 'turn/start') return send({ id, result: { thread: { id: 'thread' } } })
 	send({ id, result: { turn: { id: 'turn' } } })
-	for (const [index, call] of calls.entries()) {
+	for (const call of calls) {
+		const index = nextId - 1000
 		const reply = await callTool(call.tool, call.arguments)
 		fs.appendFileSync('tool-replies.jsonl', JSON.stringify({ tool: call.tool, reply }) + '\\n')
 		const result = reply.result ?? {}
@@ -546,6 +689,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', as
 			status: reply.error ? 'failed' : 'completed', contentItems: result.contentItems ?? null, success: result.success ?? false,
 		} } })
 	}
+	if (${emitMessage}) send({method:'item/completed',params:{item:{type:'agentMessage',id:'reply',text:'done'}}})
 	send({ method: 'turn/completed', params: { turn: { status: 'completed' } } })
 })
 `,
@@ -741,3 +885,119 @@ describe('Codex task browser', () => {
 		}
 	})
 })
+
+test.each(['bypass', 'request'] as const)(
+	'Codex dispatches worker tools and journals their responses with %s permissions',
+	async (permission) => {
+		const dir = mkdtempSync(join(tmpdir(), 'devflow-codex-workers-'))
+		try {
+			const source = 'export default async function(job) { await job.commit(job.input); return job.input }'
+			const args = { key: 'save-input', source, input: { text: 'sample' } }
+			const workerId = crypto.randomUUID()
+			const jobId = crypto.randomUUID()
+			const sessionId = crypto.randomUUID()
+			const saved = { workerId, jobId }
+			const calls = [
+				{ tool: 'devflow_run_worker_script', arguments: args },
+				{ tool: 'devflow_inspect_worker', arguments: { jobId } },
+				{ tool: 'devflow_resume_worker_script', arguments: { jobId } },
+				{
+					tool: 'devflow_prompt_worker',
+					arguments: {
+						workerId,
+						key: 'followup',
+						prompt: 'Review the result.',
+						sessionId: crypto.randomUUID(),
+					},
+				},
+			]
+			installBrowserTestAppServer(dir, calls, true)
+			vi.stubEnv('HOME', dir)
+			const orchestrate = vi.fn().mockResolvedValue(saved)
+			const approval = vi.fn().mockResolvedValue({ behavior: 'deny', message: 'operator declined' })
+			const eventRuns: Array<string | undefined> = []
+			const create = vi.fn().mockImplementation(async () => {
+				eventRuns.push(workerRunContext.getStore())
+				return {}
+			})
+			const generations = [crypto.randomUUID(), crypto.randomUUID()] as const
+			const task = { id: workerId, project_id: crypto.randomUUID(), sandbox: 'none' }
+			const ctx = {
+				session: {
+					id: sessionId,
+					worker_run_id: generations[0],
+					task_id: task.id,
+					permissions_mode: permission === 'bypass' ? 'bypass' : 'default',
+					provider: 'codex',
+					working_directory: dir,
+					prompt: 'Schedule a job.',
+				},
+				interruptState: await createInterruptState(),
+				services: {
+					daemonRuntime: { runPromise: approval },
+					orpc: {
+						settings: { get: async () => ({ agentBrowserEnabled: false }) },
+						workers: { orchestrate },
+						sessions: { update: vi.fn(), events: { create } },
+					},
+					collections: {
+						tasks: { get: () => task },
+						sessions: {
+							get: () => ({ status: 'running' }),
+							subscribeChanges: () => ({ unsubscribe: vi.fn() }),
+						},
+					},
+					syncService: { ensureTaskSync: async () => null },
+				},
+			} as unknown as SessionContext
+			try {
+				for (const generation of generations) {
+					await workerRunContext.run(generation, () =>
+						executeCodelayerSlot({ ...ctx, session: { ...ctx.session, worker_run_id: generation } }),
+					)
+				}
+			} finally {
+				await closeCodexAppServer(sessionId)
+			}
+			const records = readJsonLines(join(dir, 'requests.jsonl'))
+			expect(records.filter((r) => r.method === 'thread/start')).toHaveLength(1)
+			expect(records.filter((r) => r.method === 'turn/start')).toHaveLength(2)
+			const opened = records.find((request) => request.method === 'thread/start')
+			expect(opened.params.dynamicTools.map((spec: { name: string }) => spec.name)).toEqual(
+				expect.arrayContaining([
+					'devflow_spawn_worker',
+					'devflow_prompt_worker',
+					'devflow_inspect_worker',
+					'devflow_resume_worker_script',
+					'devflow_run_worker_script',
+					'devflow_list_workers',
+				]),
+			)
+			const allowedActions = [
+				{ sessionId, action: { ...args, kind: 'run_script' } },
+				{ sessionId, action: { jobId, kind: 'status' } },
+				{ sessionId, action: { jobId, kind: 'resume_script' } },
+			]
+			expect(orchestrate.mock.calls.map(([request]) => request)).toEqual(
+				generations.flatMap(() => (permission === 'bypass' ? allowedActions : [allowedActions[1]])),
+			)
+			expect(eventRuns).toEqual(generations.flatMap((gen) => Array(2 * calls.length + 1).fill(gen)))
+			expect(create.mock.invocationCallOrder[0]).toBeLessThan(orchestrate.mock.invocationCallOrder[0]!)
+			const replies = readJsonLines(join(dir, 'tool-replies.jsonl'))
+			expect(replies.map((reply) => reply.reply.result.success)).toEqual(
+				generations.flatMap(() =>
+					permission === 'bypass' ? [true, true, true, false] : [false, true, false, false],
+				),
+			)
+			expect(create).toHaveBeenCalledWith(
+				expect.objectContaining({ toolName: 'mcp__devflow__run_worker_script', toolInputJson: args }),
+			)
+			expect(create).toHaveBeenCalledWith(
+				expect.objectContaining({ eventType: 'tool_result', toolResultContent: JSON.stringify(saved) }),
+			)
+		} finally {
+			vi.unstubAllEnvs()
+			rmSync(dir, { recursive: true, force: true })
+		}
+	},
+)

@@ -22,12 +22,15 @@ RUN bun install --frozen-lockfile --production --filter @devflow/api
 
 # Stage 3: Final runtime image
 FROM node:24-slim AS runner
+RUN apt-get update && apt-get install -y --no-install-recommends python3-minimal && rm -rf /var/lib/apt/lists/*
 WORKDIR /usr/src/app/apps/api
-RUN groupadd --system --gid 1001 nodejs && useradd --system --uid 1001 hono
+RUN groupadd --system --gid 1001 nodejs && useradd --system --create-home --uid 1001 hono
 
 COPY --from=prod-deps --chown=hono:nodejs /usr/src/app /usr/src/app
 COPY --from=builder --chown=hono:nodejs /usr/src/app/apps/api/dist ./dist
 
+RUN install -d -m 0700 -o hono -g nodejs /home/hono/.devflow/workers
+VOLUME ["/home/hono/.devflow/workers"]
 USER hono
 ENV NODE_ENV=production PORT=8700
 EXPOSE 8700

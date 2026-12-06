@@ -25,9 +25,9 @@ export const CreateTaskV2FirstSessionInputSchema = z.object({
 	effort: z.string().nullish(),
 	fastMode: z.boolean().nullish(),
 	permissionsMode: PermissionsModeSchema,
-	intent: TaskIntentSchema.exclude(['unknown'])
-		.optional()
-		.describe('What the first session does, when the launcher knows; skips the server-side guess'),
+	intent: TaskIntentSchema.optional().describe(
+		'An explicit intent skips classification. Project workers use unknown for freeform prompts.',
+	),
 })
 
 /**
@@ -44,6 +44,7 @@ export const CreateTaskV2InputSchema = z
 		sessionId: z.uuidv7().optional(),
 		eventId: z.uuidv7().optional(),
 		projectId: z.uuidv7(),
+		durableWorker: z.boolean().optional(),
 		name: z.string().min(1),
 		slug: z
 			.string()

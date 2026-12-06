@@ -14,6 +14,8 @@ import { Effect } from 'effect'
 import { getTxId } from '../../../db/get-tx-id'
 import { rejectPendingApprovals } from '../../../db/reject-pending-approvals'
 import { canWriteTaskForSession } from '../../../db/task-auth'
+import { workerBlocksSession } from '../../../devflow/worker-control'
+import { checkWorkerRun, workerRunFinished } from '../../../devflow/worker-run'
 import { buildAttributedPrompt } from '../../../lib/session-prompt-attribution'
 import logger from '../../../logger'
 import { daemonBase } from '../../base'
@@ -92,6 +94,7 @@ export const updateSessionProcedure = daemonBase.sessions.update.handler(async (
 					model_usage: sessions.model_usage,
 					applied_usage_report_keys: sessions.applied_usage_report_keys,
 					status: sessions.status,
+					workerRunId: sessions.worker_run_id,
 				})
 				.from(sessions)
 				.where(and(eq(sessions.id, input.sessionId), eq(sessions.organization_id, organizationId)))
@@ -125,13 +128,43 @@ export const updateSessionProcedure = daemonBase.sessions.update.handler(async (
 				})
 			}
 
+			checkWorkerRun(session.workerRunId, context.headers)
+			const workerStopped =
+				input.status !== undefined && (await workerBlocksSession(tx, session.task_id, session.id))
+			const finished = workerRunFinished(session.workerRunId, session.status)
+			if (
+				!workerStopped &&
+				finished &&
+				input.status &&
+				input.status !== session.status &&
+				workerRunFinished(session.workerRunId, input.status)
+			) {
+				throw new ORPCError('CONFLICT', { message: 'This worker run already reported its final status.' })
+			}
+			if (
+				(workerStopped || finished) &&
+				(input.status === 'launching' || input.status === 'running' || input.status === 'waiting_for_workspace')
+			) {
+				throw new ORPCError('CONFLICT', {
+					message: 'This worker run stopped before this execution was claimed.',
+				})
+			}
 			// Build update object with only provided fields
 			const updateFields: Record<string, unknown> = {}
 			if (input.codingAgentSessionId !== undefined) {
 				updateFields.coding_agent_session_id = input.codingAgentSessionId
 			}
 			if (input.status !== undefined) {
-				updateFields.status = input.status
+				// A late daemon report must not re-enable a paused or killed supervisor.
+				if (workerStopped) {
+					updateFields.status =
+						session.status === 'interrupted' ||
+						['interrupted', 'failed', 'ready_for_input'].includes(input.status)
+							? 'interrupted'
+							: 'interrupt_requested'
+				} else {
+					updateFields.status = input.status
+				}
 				if (input.status === 'launching' || input.status === 'running') {
 					updateFields.last_activity_at = BigInt(Date.now())
 				}
@@ -218,7 +251,7 @@ export const updateSessionProcedure = daemonBase.sessions.update.handler(async (
 						? ('interrupt' as const)
 						: null
 
-			if (drainMode) {
+			if (drainMode && !workerStopped) {
 				// Batch preference only applies in completion mode
 				let batchDelivery = true
 				if (drainMode === 'completion') {
@@ -349,7 +382,7 @@ export const updateSessionProcedure = daemonBase.sessions.update.handler(async (
 			// Query conversation events for next step extraction
 			let conversationEventsResult: ConversationEventInputWithId[] = []
 
-			if (input.status === 'ready_for_input') {
+			if (input.status === 'ready_for_input' && !workerStopped) {
 				// Fetch root messages only; next-step extraction reads the last assistant message.
 				const rawEvents = await tx
 					.select({

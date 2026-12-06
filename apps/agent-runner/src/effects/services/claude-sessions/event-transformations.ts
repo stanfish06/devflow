@@ -1,4 +1,5 @@
-import { Schema } from 'effect'
+import { eventUuid } from '@devflow/session-sdk-sessions'
+import { Predicate, Schema } from 'effect'
 
 import type { CreateEventInput } from '@/agents/shared/streaming-events'
 
@@ -21,6 +22,7 @@ export const ClaudeContentBlockSchema = Schema.Union([
 	Schema.Struct({
 		type: Schema.Literal('tool_result'),
 		tool_use_id: Schema.String,
+		is_error: Schema.optionalKey(Schema.Boolean),
 		content: Schema.optionalKey(Schema.Union([Schema.String, Schema.Array(Schema.Unknown)])),
 	}),
 	Schema.Struct({
@@ -137,6 +139,8 @@ export interface TransformClaudeContentBlockInput {
 	 * only: the stored result keeps its text, which references the screenshot's task artifact.
 	 */
 	readonly browserToolResult?: boolean
+	/** The SDK sends native tool output separately from the model-facing content block. */
+	readonly nativeToolResult?: unknown
 }
 
 /** The text blocks of a tool result, without its images or any other block. */
@@ -153,6 +157,55 @@ const textOfBlocks = (blocks: ReadonlyArray<unknown>): string =>
 				: [],
 		)
 		.join('\n')
+
+// Leave space for the RPC envelope and event identifiers within the HTTP request limit.
+const toolResultBudget = 10 * 1024 * 1024 - 8192
+
+function clippedJsonString(text: string, budget: number) {
+	if (budget <= 2) return ''
+	let low = 0
+	let high = Math.min(text.length, Math.max(0, budget))
+	while (low < high) {
+		const mid = Math.ceil((low + high) / 2)
+		if (Buffer.byteLength(JSON.stringify(text.slice(0, mid))) <= budget) low = mid
+		else high = mid - 1
+	}
+	if (low && /[\uD800-\uDBFF]/.test(text.charAt(low - 1))) low--
+	return text.slice(0, low)
+}
+
+function boundedDisplay(text: string) {
+	if (Buffer.byteLength(JSON.stringify(text)) <= toolResultBudget) return text
+	const marker = `\n[Output truncated. Original length: ${Buffer.byteLength(text)} bytes.]`
+	return clippedJsonString(text, toolResultBudget - Buffer.byteLength(JSON.stringify(marker))) + marker
+}
+
+/** Keep raw SDK streams recoverable while sending overlapping display text only once. */
+function includeNativeStreams(
+	content: string,
+	details: NonNullable<CreateEventInput['toolResultDetails']>,
+	raw: Record<PropertyKey, unknown>,
+) {
+	let remaining = toolResultBudget - Buffer.byteLength(JSON.stringify(content))
+	for (const stream of ['stdout', 'stderr'] as const) {
+		const text = raw[stream]
+		if (typeof text !== 'string') continue
+		const start = text.length ? content.indexOf(text) : -1
+		if (start >= 0) {
+			details[`${stream}Range`] = [start, start + text.length]
+			continue
+		}
+		const size = Buffer.byteLength(JSON.stringify(text))
+		if (size <= remaining) {
+			details[stream] = text
+			remaining -= size
+			continue
+		}
+		details[stream] = clippedJsonString(text, remaining)
+		details[`${stream}OriginalBytes`] = Buffer.byteLength(text)
+		remaining -= Buffer.byteLength(JSON.stringify(details[stream]))
+	}
+}
 
 /** Projects a parsed Claude content block into the daemon conversation-event contract. */
 export const transformClaudeContentBlock = (input: TransformClaudeContentBlockInput): CreateEventInput | null => {
@@ -179,12 +232,19 @@ export const transformClaudeContentBlock = (input: TransformClaudeContentBlockIn
 		case 'tool_use':
 			return {
 				...common,
+				eventId:
+					common.eventId ??
+					eventUuid(JSON.stringify([input.sessionId, input.codingAgentSessionId, 'call', input.content.id])),
 				eventType: 'tool_call',
 				toolCallId: input.content.id,
 				toolName: input.content.name,
 				toolInputJson: input.content.input,
 			}
 		case 'tool_result': {
+			const raw = Predicate.isObject(input.nativeToolResult) ? input.nativeToolResult : undefined
+			let status = input.content.is_error ? 'failed' : 'completed'
+			if (typeof raw?.backgroundTaskId === 'string') status = 'backgrounded'
+			if (raw?.interrupted === true) status = 'interrupted'
 			const content = input.content.content
 			const result =
 				typeof content === 'string'
@@ -192,11 +252,32 @@ export const transformClaudeContentBlock = (input: TransformClaudeContentBlockIn
 					: input.browserToolResult && content !== undefined
 						? textOfBlocks(content)
 						: (JSON.stringify(content) ?? '')
+			const toolResultContent = result.includes('\0')
+				? `[binary content, ${Buffer.byteLength(result)} bytes]`
+				: boundedDisplay(result)
+			const toolResultDetails: NonNullable<CreateEventInput['toolResultDetails']> = {
+				status,
+				exitCode:
+					typeof raw?.exitCode === 'number' && Number.isSafeInteger(raw.exitCode) ? raw.exitCode : undefined,
+			}
+			if (raw) includeNativeStreams(toolResultContent, toolResultDetails, raw)
+
 			return {
 				...common,
+				eventId:
+					common.eventId ??
+					eventUuid(
+						JSON.stringify([
+							input.sessionId,
+							input.codingAgentSessionId,
+							'result',
+							input.content.tool_use_id,
+						]),
+					),
 				eventType: 'tool_result',
 				toolResultForId: input.content.tool_use_id,
-				toolResultContent: result.includes('\0') ? `[binary content, ${result.length} bytes]` : result,
+				toolResultContent,
+				toolResultDetails,
 			}
 		}
 		default:

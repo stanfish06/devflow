@@ -26,7 +26,7 @@ export const approvals = pgTable(
 		user_id: text().notNull(),
 
 		// Host ID for daemon-specific filtering
-		host_id: uuid().notNull(),
+		host_id: text().notNull(),
 
 		resource_owner_user_id: text('resource_owner_user_id').notNull(),
 

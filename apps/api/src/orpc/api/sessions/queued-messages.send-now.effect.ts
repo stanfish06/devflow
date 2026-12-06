@@ -7,6 +7,7 @@ import { Clock, Effect } from 'effect'
 
 import { getTxId } from '../../../db/get-tx-id'
 import { isSessionActive } from '../../../db/session-statuses'
+import { workerBlocksSession } from '../../../devflow/worker-control'
 import { mapPostgresErrorToResponse } from '../../../effects/services/postgres/error-mapping'
 import { PostgresDb } from '../../../effects/services/postgres/postgres-db.service'
 import {
@@ -67,6 +68,13 @@ export const sendNowQueuedMessageEffectProcedure =
 						return yield* new ORPCForbiddenError()
 					}
 
+					if (
+						yield* tx.run(() =>
+							workerBlocksSession(tx.client, sessionToSendQueuedMessagesInto.task_id, input.sessionId),
+						)
+					) {
+						return yield* new ORPCForbiddenError()
+					}
 					// pull user settings so we can respect the user's batch-delivery preferences
 					const [userSettingsRow] = yield* tx.query(
 						tx.client

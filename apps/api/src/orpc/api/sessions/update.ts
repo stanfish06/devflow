@@ -13,6 +13,7 @@ import { getTxId } from '../../../db/get-tx-id'
 import { validateHostOwnership } from '../../../db/host-auth'
 import { ACTIVE_SESSION_STATUSES } from '../../../db/session-statuses'
 import { checkTaskWritePermission } from '../../../db/task-auth'
+import { workerBlocksSession } from '../../../devflow/worker-control'
 import {
 	getSessionAccessControlLevelForClassicProcedure,
 	hasRequiredSessionAccess,
@@ -136,6 +137,29 @@ export const updateSessionApiProcedure = apiBaseOrgRequired.sessions.update.hand
 					return { success: true, txid }
 				}
 
+				if (
+					session.task_id &&
+					(changedFields.includes('taskId') ||
+						changedFields.includes('hostId') ||
+						(changedFields.includes('archived') && input.archived === true))
+				) {
+					const [worker] = await tx
+						.select({ id: tasks.id })
+						.from(tasks)
+						.where(and(eq(tasks.id, session.task_id), eq(tasks.worker_session_id, session.id)))
+					if (worker)
+						throw errors.BAD_REQUEST({
+							data: {
+								message: 'Use the worker board controls to manage its primary session.',
+							},
+						})
+				}
+				if (
+					changedFields.includes('permissionsMode') &&
+					(await workerBlocksSession(tx, session.task_id, session.id))
+				) {
+					throw errors.BAD_REQUEST({ data: { message: 'The worker has stopped. Use its board controls.' } })
+				}
 				// These fields describe how a session will be launched and only make sense before it
 				// runs. Once a session leaves draft status they are immutable.
 				const draftOnlyFields = ['workingDirectory', 'codingAgent', 'provider'] as const

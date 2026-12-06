@@ -1,0 +1,30 @@
+name: "${DEVFLOW_TEST_COMPOSE_PROJECT:-app_test}"
+
+# Run the production service images on loopback with separate test credentials, ports and volumes.
+services:
+  postgres:
+    extends: { file: docker-compose.yaml, service: postgres }
+    environment:
+      POSTGRES_PASSWORD: "${DEVSTACK_TEST_POSTGRES_PASSWORD:-test_password}"
+    ports: !override ["127.0.0.1:${DEVSTACK_TEST_POSTGRES_PORT:-55432}:5432"]
+  electric:
+    extends: { file: docker-compose.yaml, service: electric }
+    environment:
+      DATABASE_URL: "postgresql://postgres:${DEVSTACK_TEST_POSTGRES_PASSWORD:-test_password}@postgres:5432/electric?sslmode=disable"
+      ELECTRIC_SECRET: "${DEVSTACK_TEST_ELECTRIC_SECRET:-test_secret}"
+      ELECTRIC_REPLICATION_STREAM_ID: "${DEVSTACK_TEST_ELECTRIC_REPLICATION_STREAM_ID:-test}"
+    ports: !override ["127.0.0.1:${DEVSTACK_TEST_ELECTRIC_PORT:-13030}:3000"]
+  redis:
+    extends: { file: docker-compose.yaml, service: redis }
+    ports: !override ["127.0.0.1:${DEVSTACK_TEST_REDIS_PORT:-17000}:6379"]
+  durable-streams:
+    extends: { file: docker-compose.yaml, service: durable-streams }
+    ports: !override ["127.0.0.1:${DEVSTACK_TEST_DURABLE_STREAMS_PORT:-18642}:4437"]
+
+volumes:
+  postgresql_data:
+    name: "${DEVSTACK_TEST_POSTGRES_VOLUME:-devflow_test_postgresql}"
+  redis-data:
+    name: "${DEVSTACK_TEST_REDIS_VOLUME:-devflow_test_redis}"
+  durable-streams-data:
+    name: "${DEVSTACK_TEST_DURABLE_STREAMS_VOLUME:-devflow_test_durable_streams}"

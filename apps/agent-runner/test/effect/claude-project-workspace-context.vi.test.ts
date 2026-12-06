@@ -2,12 +2,14 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
+import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk'
 import * as BunServices from '@effect/platform-bun/BunServices'
 import { describe, it } from '@effect/vitest'
 import { Deferred, Effect, Layer, Stream } from 'effect'
 import * as ConfigProvider from 'effect/ConfigProvider'
 
 import type { DaemonServices } from '@/agents/claudecode/types'
+import { makeInterruptState } from '@/agents/shared/interrupt-state.service'
 import { ClaudeProcessEnvironment } from '@/effects/services/claude-sessions/claude-process-environment'
 import { makeClaudeSessionsLive } from '@/effects/services/claude-sessions/claude-sessions.live'
 import { ClaudeSessions } from '@/effects/services/claude-sessions/claude-sessions.service'
@@ -15,9 +17,11 @@ import {
 	ClaudeSdk,
 	type OpenClaudeSdkSessionInput,
 } from '@/effects/services/claude-sessions/sdk/claude-sdk-session.service'
+import { processClaudeEvents } from '@/effects/services/claude-sessions/workflows/process-events'
 import { DaemonCollections } from '@/effects/services/daemon-collections/daemon-collections.service'
 import { DaemonTaskSync } from '@/effects/services/daemon-task-sync'
 import { DurableStreamFetch } from '@/effects/services/stream-producer/durable-stream-fetch'
+import { DurableStreamWriter, StreamProducerLive } from '@/effects/services/stream-producer/stream-producer.service'
 import { GitRunnerConfigurationLive } from '@/effects/services/task-diff/git-command-runner.layer'
 import { TaskDiffServiceRegistry } from '@/effects/services/task-diff/task-diff-service-registry.service'
 import { HostUsageLimitsLive } from '@/lib/usage-limits/host-usage-limits'
@@ -37,6 +41,7 @@ import { makeMockTaskWorkspaceContextLayer } from '../mocks/task-workspace-conte
 
 const projectTask = {
 	id: FIXTURE_TASK_ID,
+	project_id: 'project',
 	workspace_id: FIXTURE_WORKSPACE_ID,
 	slug: null,
 	ticket_id: null,
@@ -67,13 +72,34 @@ const openWithContext = (
 	workingDirectory: string,
 	context: ReturnType<typeof makeTaskWorkspaceContext> | null,
 	contextReads: string[],
+	recovery?: { id: string; prompt: string; opens: OpenClaudeSdkSessionInput[]; pauseOnClose?: boolean },
+	initialTaskReadsWithoutRow = 0,
 ) =>
 	Effect.gen(function* () {
 		const opened = yield* Deferred.make<OpenClaudeSdkSessionInput>()
+		const session = makeBasicEffectSession({
+			task_id: FIXTURE_TASK_ID,
+			working_directory: workingDirectory,
+			...(recovery && { coding_agent_session_id: recovery.id, prompt: recovery.prompt }),
+		})
 		const collections = {
-			sessions: { subscribeChanges: () => ({ unsubscribe: () => {} }) },
+			sessions: { get: () => session, subscribeChanges: () => ({ unsubscribe: () => {} }) },
 			approvals: { subscribeChanges: () => ({ unsubscribe: () => {} }) },
-			tasks: { toArray: [projectTask] },
+			tasks: {
+				get toArray() {
+					if (initialTaskReadsWithoutRow > 0) {
+						initialTaskReadsWithoutRow--
+						return []
+					}
+					return [
+						{
+							...projectTask,
+							worker_state: recovery ? 'running' : null,
+							worker_session_id: recovery && session.id,
+						},
+					]
+				},
+			},
 			workspaceSetup: { toArray: [] },
 		} as unknown as DaemonServices['collections']
 		const dependencies = Layer.mergeAll(
@@ -84,15 +110,23 @@ const openWithContext = (
 				ConfigProvider.fromUnknown({
 					HOME: tmpdir(),
 					PATH: '/usr/local/bin:/usr/bin:/bin',
-					DEVFLOW_CLAUDE_PATH: '/bin/echo',
+					DEVFLOW_CLAUDE_PATH: process.execPath,
 					DEVFLOW_CLAUDE_SESSION_IDLE_TTL: '10 minutes',
 					DEVFLOW_SYNC_ORIGIN: 'http://127.0.0.1:1',
 				}),
 			),
 			makeMockDaemonApiLayer({
+				workerRecoveryContext: () => Effect.succeed({ prompt: 'The saved assignment and command outputs' }),
 				getSettings: () => Effect.succeed(settings),
 				listEnabledContextShards: () => Effect.succeed({ data: [] }),
-				updateSession: () => Effect.succeed({ success: true, transactionId: 'update-1' }),
+				updateSession: (update) =>
+					Effect.gen(function* () {
+						if (recovery?.pauseOnClose && update.status === 'interrupted') {
+							const first = recovery.opens.at(0)
+							if (first) yield* Deferred.succeed(opened, first)
+						}
+						return { success: true, transactionId: 'update-1' }
+					}),
 				recordUsage: () => Effect.succeed({ recorded: 0 }),
 				ensureConversationStream: (input) =>
 					Effect.succeed({ sessionId: input.sessionId, status: 'exists' as const }),
@@ -136,11 +170,24 @@ const openWithContext = (
 			makeUnusedBrowserService(),
 		).pipe(Layer.provideMerge(BunServices.layer))
 		const sdk = Layer.succeed(ClaudeSdk, {
-			open: (input) =>
-				Deferred.succeed(opened, input).pipe(
+			open: (input) => {
+				recovery?.opens.push(input)
+				const missing = recovery && input.options.resume === recovery.id
+				return (missing ? Effect.void : Deferred.succeed(opened, input)).pipe(
 					Effect.as({
-						output: Stream.never,
-						input: { sendMessage: () => Effect.void, close: Effect.void },
+						output: missing
+							? Stream.make({
+									type: 'result',
+									subtype: 'error_during_execution',
+									errors: [`No conversation found with session ID: ${recovery.id}`],
+								} as SDKMessage)
+							: Stream.never,
+						input: {
+							sendMessage: () => Effect.void,
+							close: Effect.sync(() => {
+								if (missing && recovery.pauseOnClose) session.status = 'interrupt_requested'
+							}),
+						},
 						controls: {
 							interrupt: Effect.void,
 							setModel: () => Effect.void,
@@ -150,17 +197,35 @@ const openWithContext = (
 						},
 						markCompleted: Effect.void,
 					}),
-				),
+				)
+			},
 		})
-		const layer = makeClaudeSessionsLive((input) => input.onResult ?? Effect.void).pipe(
-			Layer.provideMerge(sdk),
-			Layer.provideMerge(dependencies),
-		)
-		const session = makeBasicEffectSession({ task_id: FIXTURE_TASK_ID, working_directory: workingDirectory })
+		const layer = makeClaudeSessionsLive((input) =>
+			recovery
+				? processClaudeEvents({
+						session: input.prepared.session,
+						recoverWorkerTranscriptId: input.prepared.recoverWorkerTranscriptId,
+						interruptState: input.prepared.interruptState,
+						sdkSession: input.sdkSession,
+					}).pipe(
+						Effect.provide(StreamProducerLive),
+						Effect.provideService(DurableStreamWriter, {
+							sessionId: session.id,
+							append: () => Effect.void,
+							flush: () => Effect.void,
+						}),
+					)
+				: (input.onResult ?? Effect.void),
+		).pipe(Layer.provideMerge(sdk), Layer.provideMerge(dependencies))
 		return yield* Effect.gen(function* () {
 			const sessions = yield* ClaudeSessions
 			yield* sessions.executeClaudeSession({
-				context: makeSessionContext(session),
+				context: {
+					...makeSessionContext(session),
+					interruptState: yield* makeInterruptState,
+					services: { shutdown: { isDaemonShuttingDown: () => false } } as DaemonServices,
+				},
+				resumeSessionId: recovery?.id,
 				setupArtifactPaths: () => Promise.reject(new Error('artifact paths were not expected')),
 			})
 			const input = yield* Deferred.await(opened)
@@ -194,6 +259,49 @@ const contextFor = (
 	})
 
 describe('Claude Code project workspace context', () => {
+	it.live(
+		'opens one fresh Claude session with the journal after its native resume reports a missing transcript',
+		({ expect }) =>
+			Effect.gen(function* () {
+				const directories = yield* makeWorkspaceDirectories
+				const recovery = {
+					id: 'missing-native',
+					prompt: 'resume',
+					opens: [] as OpenClaudeSdkSessionInput[],
+				}
+				yield* openWithContext(directories.api, contextFor(directories), [], recovery)
+				expect(recovery.opens.map((input) => input.options.resume)).toEqual([recovery.id, undefined])
+				expect(recovery.opens.map((input) => input.prompt)).toEqual([
+					recovery.prompt,
+					'The saved assignment and command outputs',
+				])
+			}).pipe(Effect.scoped),
+	)
+
+	it.live('honors a board pause during finalization of a missing Claude transcript', ({ expect }) =>
+		Effect.gen(function* () {
+			const directories = yield* makeWorkspaceDirectories
+			const recovery = {
+				id: 'missing-native',
+				prompt: 'resume',
+				opens: [] as OpenClaudeSdkSessionInput[],
+				pauseOnClose: true,
+			}
+			yield* openWithContext(directories.api, contextFor(directories), [], recovery)
+			expect(recovery.opens.map((input) => input.options.resume)).toEqual([recovery.id])
+		}).pipe(Effect.scoped),
+	)
+
+	it.live('advertises the worker tool when the project task syncs after its session', ({ expect }) =>
+		Effect.gen(function* () {
+			const directories = yield* makeWorkspaceDirectories
+			const options = yield* openWithContext(directories.api, contextFor(directories), [], undefined, 1)
+			expect(options.systemPrompt).toMatchObject({
+				append: expect.stringContaining('mcp__devflow__spawn_worker'),
+			})
+		}).pipe(Effect.scoped),
+	)
+
 	it.live('hands every sibling worktree to Claude Code with the workspace prompt block', ({ expect }) =>
 		Effect.gen(function* () {
 			const directories = yield* makeWorkspaceDirectories

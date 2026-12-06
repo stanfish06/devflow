@@ -30,6 +30,7 @@ export class DaemonAgentCommandsReportError extends Data.TaggedError('DaemonAgen
 }> {}
 
 export class DaemonTaskCapabilityError extends Data.TaggedError('DaemonTaskCapabilityError')<{
+	readonly message?: string
 	readonly cause: unknown
 }> {}
 

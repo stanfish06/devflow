@@ -8,6 +8,8 @@ import { contractBuilder } from '../../contract-builder'
 // .max/reject, which would drop the event) so the write still succeeds, and cap both id columns
 // identically so the tool_call ↔ tool_result correlation the index serves is preserved.
 const TOOL_ID_MAX = 256
+// Offsets index UTF-16 code units in toolResultContent. This avoids repeating native output on the wire.
+const outputRange = z.tuple([z.number().int().nonnegative(), z.number().int().nonnegative()])
 const toolId = z.string().transform((s) => s.slice(0, TOOL_ID_MAX))
 
 // Input schema - what the daemon sends
@@ -30,6 +32,20 @@ export const CreateEventInputSchema = z.object({
 	// Tool result fields
 	toolResultForId: toolId.optional(),
 	toolResultContent: z.string().optional(),
+	toolResultDetails: z
+		.object({
+			status: z.string(),
+			exitCode: z.number().int().optional(),
+			stdout: z.string().optional(),
+			stderr: z.string().optional(),
+			output: z.string().optional(),
+			stdoutRange: outputRange.optional(),
+			stderrRange: outputRange.optional(),
+			outputRange: outputRange.optional(),
+			stdoutOriginalBytes: z.number().int().nonnegative().optional(),
+			stderrOriginalBytes: z.number().int().nonnegative().optional(),
+		})
+		.optional(),
 
 	// Token usage fields
 	inputTokens: z.number().int().optional(),

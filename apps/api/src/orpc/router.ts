@@ -180,6 +180,7 @@ import { syncV2TaskWorkspaceSetupForHostProcedure } from './api/sync/v2/task-wor
 import { syncV2TasksProcedure } from './api/sync/v2/tasks'
 import { upsertTaskUserSettingsProcedure } from './api/task-user-settings/upsert.effect'
 import { archiveTaskProcedure } from './api/tasks/archive'
+import { controlWorkerProcedure } from './api/tasks/controlWorker'
 import { createTaskProcedure } from './api/tasks/create'
 import { createTaskDraftEffectProcedure } from './api/tasks/createDraft.effect'
 import { deleteArchivedTasksPreviewProcedure } from './api/tasks/delete-archived-preview.effect'
@@ -248,6 +249,8 @@ import { syncDaemonSessionsProcedure } from './daemon/sync/sessions'
 import { syncDaemonTaskWorkspaceSetupForHostProcedure } from './daemon/sync/task-workspace-setup-for-host'
 import { syncDaemonTasksProcedure } from './daemon/sync/tasks'
 import { setGithubIdentityProcedure } from './daemon/users/set-github-identity.effect'
+import { orchestrateWorkersProcedure } from './daemon/workers/orchestrate'
+import { workerRecoveryContextProcedure } from './daemon/workers/recovery-context'
 import { updateDaemonWorkspaceSetupProcedure } from './daemon/workspace-setup/update'
 
 export const apiRouter = os.router({
@@ -373,6 +376,7 @@ export const apiRouter = os.router({
 		create: createTaskProcedure,
 		createDraft: createTaskDraftEffectProcedure,
 		launchDraft: launchTaskDraftProcedure,
+		controlWorker: controlWorkerProcedure,
 		saveDraft: saveTaskDraftProcedure,
 		update: updateTaskProcedure,
 		reassignOwner: reassignTaskOwnerProcedure,
@@ -576,6 +580,7 @@ export const apiRouter = os.router({
 })
 
 export const daemonRouter = daemonBase.router({
+	workers: { orchestrate: orchestrateWorkersProcedure, recoveryContext: workerRecoveryContextProcedure },
 	workspaceSetup: { update: updateDaemonWorkspaceSetupProcedure },
 	providerLogin: { update: updateDaemonProviderLoginProcedure },
 	hosts: {

@@ -14,10 +14,15 @@ import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { uuidv7 } from 'uuidv7'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 
+import { UserDirectory } from '../../src/auth/directory'
 import { continueSessionV2Procedure as liveContinueSessionV2Procedure } from '../../src/orpc/api/sessions/v2/continue'
 import { updateSessionProcedure } from '../../src/orpc/daemon/sessions/update'
 import { createMockApiAuth, createMockApiContext, createMockDaemonAuth, createMockDaemonContext } from '../mocks'
-import { bindProcedureToRuntime, createRuntimeWithTestPostgresLayer } from '../utils/effect-procedure-test-runtime'
+import {
+	bindProcedureToRuntime,
+	createRuntimeWithTestPostgresLayer,
+	directoryLayer,
+} from '../utils/effect-procedure-test-runtime'
 import { requireExternalTestServices } from '../utils/external-test-services'
 import { createTestDb } from '../utils/test-db'
 
@@ -38,7 +43,10 @@ describe('continueSessionV2Procedure', async () => {
 		const testDb = await createTestDb('sessions_v2_continue')
 		cleanupTestDb = testDb.cleanup
 		db = testDb.db
-		effectRuntime = createRuntimeWithTestPostgresLayer(db)
+		const directory = new UserDirectory()
+		for (const id of [userId, 'user_v2_continue_collaborator'])
+			directory.addUser({ id, firstName: id, email: id + '@example.test' })
+		effectRuntime = createRuntimeWithTestPostgresLayer(db, { directory: directoryLayer(directory) })
 		continueSessionV2Procedure = bindProcedureToRuntime(liveContinueSessionV2Procedure, effectRuntime)
 
 		const [org] = await db

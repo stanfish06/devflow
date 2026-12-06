@@ -1,3 +1,4 @@
+import type { Session } from '@devflow/db/tables/sessions'
 import type { Task } from '@devflow/db/tables/tasks'
 import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -8,9 +9,10 @@ import { toDraftLaunch } from '@/minimalist/lib/launch-form'
 
 import { BoardPage, StageTag } from './BoardPage'
 
-const { navigate, run, hosts, tree } = vi.hoisted(() => ({
+const { navigate, run, controlWorker, hosts, tree } = vi.hoisted(() => ({
 	navigate: vi.fn(),
 	run: vi.fn(),
+	controlWorker: vi.fn(),
 	hosts: { hosts: [{ host: { host_id: 'laptop' }, name: 'laptop', online: true }], isReady: true },
 	tree: { recent: [] as TaskRow[], isReady: true },
 }))
@@ -24,7 +26,7 @@ vi.mock('@/minimalist/lib/data', () => ({
 }))
 vi.mock('@/minimalist/lib/use-card-action', () => ({ useCardAction: () => run }))
 vi.mock('@/minimalist/lib/ui-state', () => ({ useUi: () => ({ showToast: vi.fn(), closeSidebarOnNarrow: vi.fn() }) }))
-vi.mock('@/orpc/client', () => ({ useApi: () => ({ client: { tasks: { update: vi.fn() } } }) }))
+vi.mock('@/orpc/client', () => ({ useApi: () => ({ client: { tasks: { update: vi.fn(), controlWorker } } }) }))
 
 function draft(): TaskRow {
 	return {
@@ -94,6 +96,73 @@ const LABELS: Record<StageId, string> = {
 	implementation: 'Implementation',
 	'in-review': 'In Review',
 }
+
+describe('worker controls', () => {
+	it.each(['board', 'list'] as const)(
+		'uses the primary agent and pauses without interrupting sibling sessions in %s',
+		async (layout) => {
+			const row = draft()
+			Object.assign(row.task, { is_draft: false, worker_state: 'running', worker_session_id: 'primary' })
+			row.sessions = [
+				{ id: 'sibling', status: 'needs_approval' },
+				{ id: 'primary', status: 'running' },
+			] as Session[]
+			tree.recent = [row]
+			render(<BoardPage layout={layout} onLayout={vi.fn()} />)
+			expect(screen.getByText('Worker running')).toBeVisible()
+			expect(screen.getByText('Agent · Running')).toBeVisible()
+			const menu = screen.getByRole('button', { name: 'Worker actions for Retry webhooks' })
+			fireEvent.keyDown(menu, { key: 'Enter' })
+			await act(async () => {
+				fireEvent.click(await screen.findByRole('menuitem', { name: 'Pause worker' }))
+			})
+			expect(controlWorker).toHaveBeenCalledWith({ taskId: 'draft-id', action: 'pause' }, expect.anything())
+			expect(run).not.toHaveBeenCalled()
+		},
+	)
+
+	it.each([
+		['ready_for_input', 'running'],
+		['lost', 'recovering'],
+		['interrupted', 'stopped'],
+		['failed', 'failed'],
+	] as const)('shows the running worker with primary agent %s as %s', (status, expected) => {
+		const row = draft()
+		Object.assign(row.task, { is_draft: false, worker_state: 'running', worker_session_id: 'primary' })
+		row.sessions = [{ id: 'primary', status }] as Session[]
+		tree.recent = [row]
+		render(<BoardPage layout="board" onLayout={vi.fn()} />)
+		expect(screen.getByText(`Worker ${expected}`)).toBeVisible()
+	})
+
+	it('waits for the agent to acknowledge the pause before enabling Resume', async () => {
+		const row = draft()
+		Object.assign(row.task, { is_draft: false, worker_state: 'paused', worker_session_id: 'primary' })
+		row.sessions = [{ id: 'primary', status: 'interrupt_requested' }] as Session[]
+		tree.recent = [row]
+		render(<BoardPage layout="board" onLayout={vi.fn()} />)
+		fireEvent.keyDown(screen.getByRole('button', { name: /Worker actions/ }), { key: 'Enter' })
+		expect(await screen.findByRole('menuitem', { name: 'Resume worker' })).toHaveAttribute('aria-disabled', 'true')
+		expect(screen.getByRole('menuitem', { name: 'Kill worker' })).not.toHaveAttribute('aria-disabled', 'true')
+	})
+
+	it('shows the recorded worker and agent state to a nonowner without controls', () => {
+		const row = draft()
+		Object.assign(row.task, {
+			is_draft: false,
+			worker_state: 'paused',
+			worker_session_id: 'primary',
+			resource_owner_user_id: 'someone-else',
+		})
+		row.sessions = [{ id: 'primary', status: 'interrupted' }] as Session[]
+		tree.recent = [row]
+		render(<BoardPage layout="board" onLayout={vi.fn()} />)
+		expect(screen.getByText('Worker paused')).toBeVisible()
+		expect(screen.getByText('Agent · Interrupted')).toBeVisible()
+		expect(screen.queryByRole('button', { name: /Worker actions/ })).toBeNull()
+		expect(screen.queryByRole('button', { name: /Resume/ })).toBeNull()
+	})
+})
 
 describe('StageTag', () => {
 	it.each(Object.entries(LABELS) as Array<[StageId, string]>)(

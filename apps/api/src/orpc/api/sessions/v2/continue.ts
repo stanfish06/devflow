@@ -9,6 +9,7 @@ import { uuidv7 } from 'uuidv7'
 import { resolveUserDisplayName } from '../../../../auth/directory'
 import { getTxId } from '../../../../db/get-tx-id'
 import { isSessionActive } from '../../../../db/session-statuses'
+import { workerBlocksSession } from '../../../../devflow/worker-control'
 import { mapPostgresErrorToResponse } from '../../../../effects/services/postgres/error-mapping'
 import { PostgresDb } from '../../../../effects/services/postgres/postgres-db.service'
 import {
@@ -76,6 +77,9 @@ export const continueSessionV2Procedure = effectOrpcBaseOrganizationRequired.ses
 							reason: 'forbidden',
 						}),
 					)
+					return { kind: 'rejected' as const, reason: 'forbidden' as const }
+				}
+				if (yield* tx.run(() => workerBlocksSession(tx.client, session.task_id, sessionId))) {
 					return { kind: 'rejected' as const, reason: 'forbidden' as const }
 				}
 				const authorDisplayName = multiplayerPromptingActive ? yield* resolveUserDisplayName(userId) : null

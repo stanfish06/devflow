@@ -266,7 +266,13 @@ describe('deleting a project', () => {
 		data.emptyProjects = [{ name: 'Mine', mine: true, projectId: 'mine-id' }]
 		render(<ProjectList />)
 		fireEvent.click(screen.getByRole('button', { name: 'More for Mine' }))
-		expect(menuItems()).toEqual(['New task in project', 'Edit project', 'Archive project', 'Delete project…'])
+		expect(menuItems()).toEqual([
+			'New task in project',
+			'New worker',
+			'Edit project',
+			'Archive project',
+			'Delete project…',
+		])
 		const remove = screen.getByRole('menuitem', { name: 'Delete project…' })
 		expect(remove).toHaveAttribute('data-danger')
 		fireEvent.click(remove)
@@ -277,7 +283,7 @@ describe('deleting a project', () => {
 		data.emptyProjects = [{ name: 'Shared busy', mine: false, tasks: 1 }]
 		render(<ProjectList />)
 		fireEvent.click(screen.getByRole('button', { name: 'More for Shared busy' }))
-		expect(menuItems()).toEqual(['New task in project', 'Edit project', 'Archive project'])
+		expect(menuItems()).toEqual(['New task in project', 'New worker', 'Edit project', 'Archive project'])
 	})
 
 	it('leaves it out of a folder group, which has no project to delete', () => {

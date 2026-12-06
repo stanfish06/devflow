@@ -16,7 +16,7 @@ interface CreateSessionForLaunchParams {
 	workingDirectory: string
 	hostId: string
 	codingAgent: CodingAgent
-	provider: string
+	provider: string | null
 	model: string | null
 	effort?: string
 	fastMode?: boolean

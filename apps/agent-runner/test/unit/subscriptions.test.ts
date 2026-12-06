@@ -8,6 +8,7 @@ import type { DaemonServices } from '@/agents/claudecode/types'
 import type { SessionChangeMessage } from '@/collections/types'
 import { SessionRunRegistry, SessionRunRegistryLive } from '@/effects/services/session-runs/session-run-registry'
 import type { ORPCClient } from '@/orpc/client'
+import { workerRunContext } from '@/orpc/worker-run'
 import { forkSessionRun, initializeSubscriptions, launchWorkspaceSession } from '@/subscriptions'
 
 import { createMockDaemonServices } from '../helpers/create-mock-daemon-services'
@@ -341,8 +342,8 @@ describe('initializeSubscriptions', () => {
 
 			yield* Effect.scoped(
 				Effect.gen(function* () {
-					yield* forkSessionRun(services, 'session-1', run)
-					yield* forkSessionRun(services, 'session-1', run)
+					yield* forkSessionRun(services, { id: 'session-1', worker_run_id: 'subscribed-generation' }, run)
+					yield* forkSessionRun(services, { id: 'session-1', worker_run_id: 'subscribed-generation' }, run)
 					yield* Deferred.await(started)
 					expect(execute).toHaveBeenCalledTimes(1)
 					expect(yield* registry.isSessionRunInFlight({ sessionId: 'session-1' })).toBe(true)
@@ -364,8 +365,16 @@ describe('initializeSubscriptions', () => {
 
 			yield* Effect.scoped(
 				Effect.gen(function* () {
-					yield* forkSessionRun(services, 'session-1', firstRun)
-					yield* forkSessionRun(services, 'session-2', secondRun)
+					yield* forkSessionRun(
+						services,
+						{ id: 'session-1', worker_run_id: 'subscribed-generation' },
+						firstRun,
+					)
+					yield* forkSessionRun(
+						services,
+						{ id: 'session-2', worker_run_id: 'subscribed-generation' },
+						secondRun,
+					)
 					yield* Deferred.await(firstStarted)
 					yield* Deferred.await(secondStarted)
 					expect(yield* registry.isSessionRunInFlight({ sessionId: 'session-1' })).toBe(true)
@@ -387,12 +396,17 @@ describe('initializeSubscriptions', () => {
 				failureRecorded = resolve
 			})
 			;(services.orpc.sessions.update as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+				expect(workerRunContext.getStore()).toBe('subscribed-generation')
 				failureRecorded()
 			})
 
 			yield* Effect.scoped(
 				Effect.gen(function* () {
-					yield* forkSessionRun(services, 'session-1', Effect.fail(new Error('agent failed')))
+					yield* forkSessionRun(
+						services,
+						{ id: 'session-1', worker_run_id: 'subscribed-generation' },
+						Effect.fail(new Error('agent failed')),
+					)
 					yield* Effect.promise(() => recorded)
 				}),
 			)
@@ -418,7 +432,7 @@ describe('initializeSubscriptions', () => {
 
 			yield* Effect.scoped(
 				Effect.gen(function* () {
-					yield* forkSessionRun(services, 'session-1', run)
+					yield* forkSessionRun(services, { id: 'session-1', worker_run_id: 'subscribed-generation' }, run)
 					yield* Effect.promise(() => started)
 				}),
 			)

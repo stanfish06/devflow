@@ -156,6 +156,7 @@ vi.mock('@/minimalist/components/IssueDialog', () => ({ IssueDialog: () => null 
 beforeEach(() => {
 	vi.clearAllMocks()
 	localStorage.clear()
+	sessionStorage.clear()
 	launchInTask.mockResolvedValue(undefined)
 	startTask.mockResolvedValue(undefined)
 	saveDraft.mockImplementation(async (input: { id: string }) => ({
@@ -669,6 +670,17 @@ describe('picking the GitHub account a new task pushes as', () => {
 		expect(await startNewTask()).toMatchObject({ githubAccount: { id: null, explicit: true } })
 	})
 
+	it('saves a worker draft with its explicit host login even when the project uses a different account', async () => {
+		render(<NewTask worker projectId="project" />)
+		fireEvent.click(screen.getByRole('button', { name: 'GitHub account: stan-work' }))
+		fireEvent.click(screen.getByRole('button', { name: /^Host's own gh login/ }))
+		fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Update PR #14' } })
+		fireEvent.click(screen.getByRole('button', { name: 'Save as draft' }))
+		await waitFor(() => expect(saveDraft).toHaveBeenCalledOnce())
+		expect(saveDraft.mock.calls[0]?.[0]?.draftLaunch).toMatchObject({ durableWorker: true, githubAccountId: null })
+		expect(startTask).not.toHaveBeenCalled()
+	})
+
 	it('offers no account chip for a new session in a task', () => {
 		useTask.mockReturnValue({
 			task: { id: 'task', name: 'Fix tab shortcuts', project_id: 'project', workspace_id: 'workspace' },
@@ -677,6 +689,41 @@ describe('picking the GitHub account a new task pushes as', () => {
 		})
 		render(<NewTask existingTaskId="task" />)
 		expect(screen.queryByRole('button', { name: /^GitHub account/ })).not.toBeInTheDocument()
+	})
+})
+
+describe('project workers', () => {
+	it('starts the project worker with its prompt in one request', async () => {
+		localStorage.setItem('hl-min-task-size', JSON.stringify('large'))
+		render(<NewTask worker projectId="project" />)
+		expect(screen.getByRole('heading', { name: 'Worker in devflow' })).toBeVisible()
+		expect(screen.queryByRole('button', { name: /Task size:/ })).toBeNull()
+		fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Update the release PR' } })
+		fireEvent.click(screen.getByRole('button', { name: 'Start worker' }))
+		await waitFor(() => expect(navigate).toHaveBeenCalledWith({ to: '/board' }))
+		expect(saveDraft).not.toHaveBeenCalled()
+		expect(startTask.mock.calls[0]?.[1]).toMatchObject({
+			durableWorker: true,
+			draft: 'Update the release PR',
+			directImplementation: false,
+			workflow: { workflowType: 'oneshot', autoAdvance: false },
+		})
+	})
+
+	it('retries the same worker after a lost reply and composer reload', async () => {
+		startTask.mockRejectedValueOnce(new Error('offline'))
+		const page = render(<NewTask worker projectId="project" />)
+		fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Review the new migration' } })
+		fireEvent.click(screen.getByRole('button', { name: 'Start worker' }))
+		await waitFor(() => expect(showToast).toHaveBeenCalled())
+		expect(startTask).toHaveBeenCalledOnce()
+		expect(screen.getByRole('textbox')).toHaveValue('Review the new migration')
+		const firstIds = startTask.mock.calls[0]?.[1].ids
+		page.unmount()
+		render(<NewTask worker projectId="project" />)
+		fireEvent.click(screen.getByRole('button', { name: 'Start worker' }))
+		await waitFor(() => expect(navigate).toHaveBeenCalledWith({ to: '/board' }))
+		expect(startTask.mock.calls[1]?.[1].ids).toEqual(firstIds)
 	})
 })
 
@@ -776,6 +823,31 @@ describe('an opened draft', () => {
 		useTask.mockReturnValue({ task: draftTask, sessions: [], isReady: true })
 	})
 
+	it('keeps a removed worker account id when starting a reopened draft', async () => {
+		const projectId = '11111111-1111-4111-8111-111111111111'
+		const githubAccountId = '22222222-2222-4222-8222-222222222222'
+		useProjects.mockReturnValue({ data: [{ id: projectId, name: 'app', repositories: [] }] })
+		useTask.mockReturnValue({
+			task: {
+				...draftTask,
+				worker_state: 'draft',
+				draft_launch: {
+					...draftTask.draft_launch,
+					durableWorker: true,
+					githubAccountId,
+					target: { kind: 'project', projectId },
+				},
+			},
+			sessions: [],
+			isReady: true,
+		})
+		render(<NewTask existingTaskId={draftId} />)
+		expect(screen.getByRole('button', { name: 'GitHub account: Unavailable GitHub account' })).toBeVisible()
+		fireEvent.click(screen.getByRole('button', { name: 'Start worker' }))
+		await waitFor(() => expect(startTask).toHaveBeenCalledOnce())
+		expect(startTask.mock.calls[0]?.[1]?.githubAccount).toEqual({ id: githubAccountId, explicit: true })
+	})
+
 	it('reopens the composer with what it saved, and Start launches it in place, keeping its column', async () => {
 		render(<NewTask existingTaskId={draftId} />)
 		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('What should we work on in app?')
@@ -813,7 +885,7 @@ describe('an opened draft', () => {
 
 	it('says so instead of guessing when a newer version saved it', () => {
 		useTask.mockReturnValue({
-			task: { ...draftTask, draft_launch: { ...draftTask.draft_launch, version: 3 } },
+			task: { ...draftTask, draft_launch: { ...draftTask.draft_launch, version: 4 } },
 			sessions: [],
 			isReady: true,
 		})

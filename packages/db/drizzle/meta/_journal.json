@@ -1072,6 +1072,41 @@
       "when": 1795666917881,
       "tag": "0152_task_vm_resources",
       "breakpoints": true
+    },
+    {
+      "idx": 153,
+      "version": "7",
+      "when": 1796493663330,
+      "tag": "0153_project_workers",
+      "breakpoints": true
+    },
+    {
+      "idx": 154,
+      "version": "7",
+      "when": 1796498685082,
+      "tag": "0154_worker_orchestration",
+      "breakpoints": true
+    },
+    {
+      "idx": 155,
+      "version": "7",
+      "when": 1796499876196,
+      "tag": "0155_worker_journal_delivery",
+      "breakpoints": true
+    },
+    {
+      "idx": 156,
+      "version": "7",
+      "when": 1796500734367,
+      "tag": "0156_approval_host_names",
+      "breakpoints": true
+    },
+    {
+      "idx": 157,
+      "version": "7",
+      "when": 1796501400550,
+      "tag": "0157_worker_journal_order",
+      "breakpoints": true
     }
   ]
 }
